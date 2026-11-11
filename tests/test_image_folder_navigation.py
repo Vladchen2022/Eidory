@@ -46,7 +46,7 @@ def test_context_command_opens_folder_and_locates_later_page(window, library):
     assert window.grid_view.selected_image_ids() == [target.id]
     assert [im.file_name for im in window.grid_view.images()] == sorted(im.file_name for im in images)
     assert window.center_result_stack.currentWidget() is window.grid_view
-    assert window.workspace_chrome.navigation_tabs.currentIndex() == 0
+    assert window.workspace_chrome.library_navigation.property("workspaceCurrent")
     assert window.collection_tree.currentItem().parent().isExpanded()
 
 

@@ -8,7 +8,7 @@ from eidory.core.search_filters import FilterGroup, FilterPlan, SearchFilter
 from eidory.ui.main_window import MainWindow, LEFT_SIDEBAR_WIDTH, RIGHT_SIDEBAR_WIDTH
 
 
-def test_navigation_preserves_project_filters_and_selection(window, app):
+def test_project_picker_preserves_search_and_library_navigation_resets_it(window, app):
     w = window
     pid, node = project(w)
     plan = FilterPlan(include=(FilterGroup((SearchFilter('keyword', 'plane'),)),))
@@ -17,19 +17,22 @@ def test_navigation_preserves_project_filters_and_selection(window, app):
     before = w.grid_view.selected_image_ids()
     chrome = w.workspace_chrome
     assert w.root_splitter.widget(0).isAncestorOf(w.creative_node_tree)
-    assert chrome.manage_projects_button.parentWidget() is w.root_splitter.widget(0)
-    assert chrome.manage_projects_button.y() > chrome.navigation_tabs.geometry().bottom()
     assert w.creative_project_combo.isHidden()
-    for index in (0, 1, 0):
-        chrome.navigation_tabs.setCurrentIndex(index)
-        app.processEvents()
-        assert w.current_creative_project_id == pid
-        assert w.current_creative_node_id == node.id
-        assert w.filter_workflow.plan() == plan
-        assert w.grid_view.selected_image_ids() == before
-        assert chrome.manage_projects_button.isVisible() and not chrome.project_picker.isVisible()
-    w.creative_workspace.refresh()
-    assert chrome.navigation_tabs.currentIndex() == 0
+    chrome.project_navigation.click()
+    assert chrome.project_picker.isVisible()
+    chrome.close_project_picker_button.click()
+    assert w.current_creative_project_id == pid and w.current_creative_node_id == node.id
+    assert w.filter_workflow.plan() == plan and w.grid_view.selected_image_ids() == before
+    chrome.library_navigation.click()
+    app.processEvents()
+    assert w.current_creative_project_id is None and w.current_creative_node_id is None
+    assert w.center_result_stack.currentWidget() is w.grid_view and w.current_result_mode == 'library'
+    assert w.filter_workflow.plan() == FilterPlan() and not w.grid_view.selected_image_ids()
+    assert chrome.library_navigation.property("workspaceCurrent") and w.collection_tree.isVisible()
+    assert w.collection_tree.currentItem() is w.collection_tree.topLevelItem(0)
+    apply(w, plan)
+    chrome.library_navigation.click()
+    assert w.current_result_mode == 'library' and w.filter_workflow.plan() == FilterPlan()
 
 
 def test_sidebars_can_be_restored_from_header_in_focus_mode(window, app):
@@ -235,15 +238,16 @@ def test_stage_navigation_reflects_current_work_and_recovers_from_board(window, 
     w.creative_flow.show_planning()
     w.creative_flow.document_search.click()
     w._poll_events()
-    chrome.project_board_button.click()
+    w.creative_flow.search_back.click()
+    chrome.node_board_button.click()
     assert chrome.board_tools.isVisible()
     w._set_board_focus_mode(True)
-    assert chrome.project_board_button.isVisible()
-    chrome.project_board_button.click()
+    assert chrome.return_to_planning_button.isVisible()
+    chrome.return_to_planning_button.click()
     app.processEvents()
     assert not w._board_focus_mode
-    assert w.center_result_stack.currentWidget() is w.grid_view
-    assert chrome.selection_bar.isVisible()
+    assert w.center_result_stack.currentWidget() is w.creative_workspace.planning_scroll
+    assert chrome.node_board_button.isVisible() and not chrome.selection_bar.isVisible()
 
 
 def test_header_stays_compact_when_window_grows(window, app):

@@ -7,7 +7,7 @@ from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer
 from PySide6.QtGui import QIcon, QKeySequence, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QHBoxLayout, QLabel, QMenu, QPushButton,
-    QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTabWidget, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from eidory.ui.theme import apply_theme
@@ -33,7 +33,6 @@ class WorkspaceChrome(QObject):
     def __init__(self, window):
         super().__init__(window)
         self._window = ref(window)
-        self._last_project = window.current_creative_project_id
         self._has_project_context = False
         self._collection_history = []
         self._dialogs = {}
@@ -41,11 +40,13 @@ class WorkspaceChrome(QObject):
         self._build_navigation()
         self._build_header()
         self._build_selection_bar()
+        self._build_workspace_footer()
         self._build_board_tools()
         self._build_global_panels()
         self._refine_planning()
         window.root_splitter.splitterMoved.connect(self.sync_sidebars)
         window.center_result_stack.currentChanged.connect(self.refresh)
+        window.creative_content_tabs.currentChanged.connect(self.refresh)
         window.grid_view.selectionChanged.connect(self.refresh_selection)
         window.project_board_view.selectionChanged.connect(self.refresh_selection)
         self.retranslate()
@@ -89,9 +90,16 @@ class WorkspaceChrome(QObject):
             widget = item.widget()
             if widget:
                 widget.setParent(self.adapters)
-        self.navigation_tabs = QTabWidget()
-        self.navigation_tabs.setObjectName("navigationTabs")
-        layout.addWidget(self.navigation_tabs, 1)
+        actions_row = QHBoxLayout()
+        actions_row.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.library_navigation = self._button("图库", self.open_library, actions_row)
+        self.project_navigation = self._button("项目 ▾", self.open_project_picker, actions_row)
+        for control in (self.library_navigation, self.project_navigation):
+            control.setProperty("variant", "navigation")
+        layout.addLayout(actions_row)
+        self.navigation_pages = QStackedWidget()
+        self.navigation_pages.setObjectName("navigationPages")
+        layout.addWidget(self.navigation_pages, 1)
         library = QWidget()
         lib = QVBoxLayout(library)
         lib.setContentsMargins(0, 8, 0, 0)
@@ -108,7 +116,7 @@ class WorkspaceChrome(QObject):
         actions.addWidget(imports)
         lib.addWidget(w.collection_tree, 1)
         w.collection_tree.show()
-        self.navigation_tabs.addTab(library, "图库")
+        self.navigation_pages.addWidget(library)
 
         projects = QWidget()
         project_layout = QVBoxLayout(projects)
@@ -128,11 +136,7 @@ class WorkspaceChrome(QObject):
         project_layout.addWidget(self.project_context_label, 1)
         # The stage strip already names the active content and reference count.
         w.creative_node_status_label.hide()
-        self.navigation_tabs.addTab(projects, "项目")
-        self.navigation_tabs.currentChanged.connect(self._navigation_changed)
-        self.manage_projects_button = self._button("管理项目…", self.open_project_picker, layout)
-        self.manage_projects_button.setObjectName("manageProjectsButton")
-        self.manage_projects_button.hide()
+        self.navigation_pages.addWidget(projects)
 
         # The right side now concerns the current reference, not project navigation.
         side = cw.sidebar.layout()
@@ -174,14 +178,12 @@ class WorkspaceChrome(QObject):
         # user-facing selector beside the saved-project list.
         w.creative_project_combo.setParent(self.adapters)
         w.creative_project_combo.hide()
-        self.project_board_button = self._button("项目看板", self.toggle_context_board, row)
-        self.project_board_button.hide()
         self.project_picker = QDialog(w)
         self.project_picker.setWindowTitle("选择项目或参考集")
         self.project_picker.setWindowModality(Qt.WindowModality.WindowModal)
         picker_layout = QVBoxLayout(self.project_picker)
         picker_actions = QHBoxLayout()
-        self.library_button = self._button("独立图库", self._close_picker_or_return_to_library, picker_actions)
+        self.close_project_picker_button = self._button("关闭", self.project_picker.reject, picker_actions)
         self.new_project_button = self._button("＋ 新建项目", self.choose_project_type, picker_actions)
         self.import_project_button = self._button("导入项目包…", lambda: w.workflow_upgrade.import_package(), picker_actions)
         picker_layout.addLayout(picker_actions)
@@ -197,7 +199,7 @@ class WorkspaceChrome(QObject):
         w.temp_project_list.itemClicked.connect(self._activate_project)
         w.temp_project_list.itemActivated.connect(self._activate_project)
         w.temp_project_list.installEventFilter(self)
-        self.library_button.setAutoDefault(False)
+        self.close_project_picker_button.setAutoDefault(False)
         self.new_project_button.setAutoDefault(False)
         self.import_project_button.setAutoDefault(False)
         self.project_type_picker = QDialog(self.project_picker)
@@ -226,25 +228,8 @@ class WorkspaceChrome(QObject):
         w.root_splitter.widget(2).setObjectName("referenceSidebar")
         w.root_splitter.setHandleWidth(6)
 
-    def _navigation_changed(self, index):
-        if index != 1 or self._has_project_context:
-            return
-        # The library keeps its folder view behind the chooser.
-        self.navigation_tabs.setCurrentIndex(0)
-        self.open_project_picker()
-
-    def _close_picker_or_return_to_library(self):
-        if self._has_project_context:
-            self.open_library()
-        else:
-            self.project_picker.reject()
-
     def open_project_picker(self):
-        english = self.w.current_language == "en"
-        if self._has_project_context:
-            self.library_button.setText("Library" if english else "独立图库")
-        else:
-            self.library_button.setText("Close" if english else "关闭")
+        self._sync_navigation_page()
         screen = self.w.screen().availableGeometry()
         self.project_picker.resize(min(480, screen.width() - 16), min(470, screen.height() - 40))
         if not any(self.w.project_sidebar_expanded_sections.values()):
@@ -283,15 +268,28 @@ class WorkspaceChrome(QObject):
 
     def open_library(self):
         self.project_picker.hide()
-        self.w._load_creative_project(None)
-        self.navigation_tabs.setCurrentIndex(0)
+        w = self.w
+        w._save_pending_note()
+        w.simple_search.pending = None
+        w.simple_search.timer.stop()
+        w._load_creative_project(None, reset_library=True)
+        w.grid_view.verticalScrollBar().setValue(0)
+        w.right_tab_widget.setCurrentIndex(0)
         self.refresh()
 
-    def toggle_context_board(self):
-        if self.w.current_creative_project_id:
-            self.w.creative_flow.toggle_project_board()
-        else:
-            self.w._toggle_semantic_workspace_board()
+    def _build_workspace_footer(self):
+        w = self.w
+        self.workspace_footer = QWidget()
+        self.workspace_footer.setObjectName("workspaceFooter")
+        row = QHBoxLayout(self.workspace_footer)
+        row.setContentsMargins(0, 4, 0, 4)
+        row.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.node_board_button = self._button("进入看板", lambda: w.creative_flow.show_node_board(), row)
+        self.return_to_planning_button = self._button("返回构思", lambda: w.creative_flow.show_planning(), row)
+        self.semantic_board_button = self._button("已收集", w._toggle_semantic_workspace_board, row)
+        layout = w.center_result_stack.parentWidget().layout()
+        layout.insertWidget(layout.indexOf(w.center_result_stack) + 1, self.workspace_footer)
+        self.workspace_footer.hide()
 
     def choose_project_type(self):
         self.project_type_picker.resize(min(420, self.project_picker.screen().availableGeometry().width() - 16), 0)
@@ -434,10 +432,13 @@ class WorkspaceChrome(QObject):
 
     def retranslate(self):
         english = self.w.current_language == "en"
-        self.navigation_tabs.setTabText(0, "Library" if english else "图库")
-        self._update_project_tab_label()
-        self.manage_projects_button.setText("Manage Projects…" if english else "管理项目…")
-        self.manage_projects_button.setToolTip("Switch, create, or import projects" if english else "切换项目、新建项目或导入项目包")
+        self.library_navigation.setText("Library" if english else "图库")
+        self.project_navigation.setText("Projects ▾" if english else "项目 ▾")
+        self.project_navigation.setToolTip("Open, create, or import a project" if english else "打开、新建或导入项目")
+        self.close_project_picker_button.setText("Close" if english else "关闭")
+        self.node_board_button.setText("Open Board" if english else "进入看板")
+        self.node_board_button.setToolTip("Open the current node’s board" if english else "打开当前节点的看板")
+        self.return_to_planning_button.setText("Back to Planning" if english else "返回构思")
         self.new_project_button.setText("＋ New Project" if english else "＋ 新建项目")
         self.import_project_button.setText("Import Project…" if english else "导入项目包…")
         self.project_type_picker.setWindowTitle("Choose Project Type" if english else "选择项目类型")
@@ -643,11 +644,11 @@ class WorkspaceChrome(QObject):
         linked_board = bool(is_board and semantic_id and w._current_board_temp_project_id == semantic_id and
                             (w._temporary_project_state_payload(semantic_id) or {}).get("inspiration_id"))
         semantic = w.store.get_temporary_project(semantic_id) if semantic_id and (exploring or linked_board) else None
-        has_context = bool(project_id or exploring or linked_board or w.current_temp_project_id is not None)
-        if self._has_project_context != has_context:
-            self._has_project_context = has_context
-            self._update_project_tab_label()
-        self.manage_projects_button.setVisible(has_context)
+        flow = getattr(w, 'creative_flow', None)
+        creating = bool(flow and not project_id and w.center_result_stack.currentWidget() is flow.home)
+        has_context = bool(project_id or creating or exploring or linked_board or w.current_temp_project_id is not None)
+        self._has_project_context = has_context
+        self._sync_navigation_page()
         self.node_heading.setVisible(bool(project_id))
         w.creative_node_tree.setVisible(bool(project_id))
         self.project_context_label.setVisible(has_context and not project_id)
@@ -655,14 +656,11 @@ class WorkspaceChrome(QObject):
             title = w.creative_project_combo.currentText()
             if semantic:
                 title = semantic.name
+            elif creating:
+                title = "New Project" if w.current_language == "en" else "新建项目"
             elif exploring:
                 title = "Semantic Probe Project" if w.current_language == "en" else "语义探针项目"
             self.project_context_label.setText(title)
-        if project_id != self._last_project:
-            self._last_project = project_id
-            self.navigation_tabs.setCurrentIndex(1 if project_id else 0)
-        elif not has_context:
-            self.navigation_tabs.setCurrentIndex(0)
         phase = 3 if is_board else 0 if not is_gallery else 2 if w.current_result_mode == "creative_node" else 1
         for index, button in enumerate(self.stage_buttons):
             previous = button.blockSignals(True)
@@ -681,13 +679,17 @@ class WorkspaceChrome(QObject):
         self.stage_buttons[3].setToolTip("" if can_show_board else "先选择创作项目或参考集，再使用看板")
         for index, button in enumerate(self.stage_buttons):
             button.setVisible(not project_id and not linked_board and index in (1, 3))
-        self.project_board_button.setVisible(bool(project_id or semantic))
+        on_planning = bool(flow and (w.center_result_stack.currentWidget() is flow.home or (
+            w.center_result_stack.currentWidget() is cw.planning_scroll and w.creative_content_tabs.currentIndex() == 0)))
+        show_node_board = bool(project_id and w.current_creative_node_id and on_planning)
+        show_return = bool(project_id and is_board and w._current_board_node_id is not None)
+        self.node_board_button.setVisible(show_node_board)
+        self.return_to_planning_button.setVisible(show_return)
+        self.semantic_board_button.setVisible(bool(semantic))
+        self.workspace_footer.setVisible(show_node_board or show_return or bool(semantic))
         if semantic:
-            self.project_board_button.setText("← 返回探索灵感" if linked_board else f"已收集 · {semantic.image_count} 张")
+            self.semantic_board_button.setText("← 返回探索灵感" if linked_board else f"已收集 · {semantic.image_count} 张")
         if project_id:
-            previous = w.creative_flow._board_return if hasattr(w, 'creative_flow') else None
-            from_search = bool(previous and previous[0] == project_id and previous[2])
-            self.project_board_button.setText(('← 返回搜图' if from_search else '← 返回构思') if is_board else '项目看板')
             cw.context_label.setText("看板" if is_board else "找参考" if is_gallery else "构思")
         cw.navigation.setVisible(not exploring and not linked_board)
         self.selection_bar.setVisible(is_gallery and not exploring)
@@ -702,12 +704,17 @@ class WorkspaceChrome(QObject):
         if hasattr(w, 'creative_flow'):
             w.creative_flow.refresh()
 
-    def _update_project_tab_label(self):
-        english = self.w.current_language == "en"
-        title = "Projects" if english else "项目"
-        self.navigation_tabs.setTabText(1, title if self._has_project_context else title + " ▾")
-        self.navigation_tabs.setTabToolTip(1, "" if self._has_project_context else (
-            "Open, create, or import a project" if english else "打开、新建或导入项目"))
+    def _sync_navigation_page(self):
+        self.navigation_pages.setCurrentIndex(int(self._has_project_context))
+        current = self.project_navigation if self._has_project_context else self.library_navigation
+        for button in (self.library_navigation, self.project_navigation):
+            selected = button is current
+            if button.property("workspaceCurrent") != selected:
+                button.setProperty("workspaceCurrent", selected)
+                style = button.style()
+                style.unpolish(button)
+                style.polish(button)
+                button.update()
 
     def _sync_temporary_context(self):
         # A reference set has its own board. Never label that context as the

@@ -143,7 +143,7 @@ def test_project_tools_show_only_inside_a_project_and_import_stays_available(win
     chrome, tools = w.workspace_chrome, w.workflow_upgrade.tools
     assert not tools.isVisible()
     assert all(not action.isEnabled() for action in w.workflow_upgrade.project_actions)
-    chrome.navigation_tabs.setCurrentIndex(1)
+    chrome.project_navigation.click()
     assert chrome.import_project_button.isVisible()
     with patch.object(QFileDialog, 'getOpenFileName', return_value=('', '')) as choose_file:
         chrome.import_project_button.click()

@@ -72,48 +72,48 @@ def test_picker_keyboard_requires_activation_and_escape_keeps_context(window, ap
     pid, node, _ = make_project(w)
     chrome = w.workspace_chrome
     chrome.open_library()
-    tabs = chrome.navigation_tabs
-    tab_bar = tabs.tabBar()
-    assert chrome.manage_projects_button.isHidden()
-    assert tabs.currentIndex() == 0 and tabs.tabText(1) == '项目 ▾'
-    QTest.mouseClick(tab_bar, Qt.MouseButton.LeftButton, pos=tab_bar.tabRect(1).center())
-    assert chrome.project_picker.isVisible() and chrome.library_button.text() == '关闭'
-    assert tabs.currentIndex() == 0 and w.collection_tree.isVisible()
+    assert chrome.library_navigation.property("workspaceCurrent")
+    QTest.mouseClick(chrome.project_navigation, Qt.MouseButton.LeftButton)
+    assert chrome.project_picker.isVisible() and chrome.close_project_picker_button.text() == '关闭'
+    assert chrome.library_navigation.property("workspaceCurrent") and w.collection_tree.isVisible()
     w.temp_project_list.setCurrentItem(project_item(w, pid))
     assert w.current_creative_project_id is None
     QTest.keyClick(w.temp_project_list, Qt.Key.Key_Escape)
     assert not chrome.project_picker.isVisible()
     assert w.current_creative_project_id is None
-    assert tabs.currentIndex() == 0 and w.collection_tree.isVisible()
-    tab_bar.setFocus()
-    QTest.keyClick(tab_bar, Qt.Key.Key_Right)
+    assert chrome.library_navigation.property("workspaceCurrent") and w.collection_tree.isVisible()
+    chrome.project_navigation.setFocus()
+    QTest.keyClick(chrome.project_navigation, Qt.Key.Key_Space)
     assert chrome.project_picker.isVisible()
     w.temp_project_list.setCurrentItem(project_item(w, pid))
     QTest.keyClick(w.temp_project_list, Qt.Key.Key_Return)
     assert w.current_creative_project_id == pid
     assert not chrome.project_picker.isVisible()
-    assert chrome.manage_projects_button.isVisible()
-    assert tabs.currentIndex() == 1 and tabs.tabText(1) == '项目' and w.creative_node_tree.isVisible()
+    assert chrome.project_navigation.property("workspaceCurrent") and w.creative_node_tree.isVisible()
     assert w.current_creative_node_id == node.id
     assert w.center_result_stack.currentWidget() is w.creative_workspace.planning_scroll
-    chrome.manage_projects_button.click()
-    assert chrome.project_picker.isVisible() and chrome.library_button.text() == '独立图库'
-    chrome.library_button.click()
+    chrome.project_navigation.click()
+    assert chrome.project_picker.isVisible()
+    assert not any(b.text() == '独立图库' for b in chrome.project_picker.findChildren(QPushButton))
+    chrome.close_project_picker_button.click()
+    assert w.current_creative_project_id == pid and w.current_creative_node_id == node.id
+    chrome.library_navigation.click()
     assert w.current_creative_project_id is None
     assert w.current_creative_node_id is None
     assert w.center_result_stack.currentWidget() is w.grid_view
-    assert chrome.manage_projects_button.isHidden() and tabs.currentIndex() == 0
+    assert chrome.library_navigation.property("workspaceCurrent") and w.collection_tree.isVisible()
     assert not chrome.stage_buttons[3].isEnabled()
 
 
 def test_document_search_and_project_board_have_one_visible_entry(window, app):
     w = window
-    _, node, _ = make_project(w)
+    _, node, nodes = make_project(w)
     flow, chrome = w.creative_flow, w.workspace_chrome
     flow.show_planning()
     visible = [b.text() for b in w.findChildren(QPushButton) if b.isVisible()]
     assert visible.count('用这 1 个关键词找参考') == 1
-    assert visible.count('项目看板') == 1
+    assert visible.count('进入看板') == 1
+    assert not chrome.header.isAncestorOf(chrome.node_board_button)
     assert not any(button.isVisible() for button in chrome.stage_buttons)
     assert w.generate_creative_details_button.isVisible()
     flow.change_target('core', query='旧找图关键词')
@@ -135,15 +135,21 @@ def test_document_search_and_project_board_have_one_visible_entry(window, app):
     images = w.grid_view.images()
     w.grid_view.select_image_ids([images[0].id])
     w.creative_workspace.collect_button.click()
-    chrome.project_board_button.click()
+    assert not chrome.node_board_button.isVisible()
+    flow.search_back.click()
+    chrome.node_board_button.click()
     assert w.center_result_stack.currentWidget() is w.project_board_view
     assert images[0].id in w.project_board_view._image_items
-    assert w._current_board_node_id == w.store.creative_root_node_id(node.project_id)
-    assert w.project_board_view.layout_payload()['sections']
-    assert chrome.project_board_button.text() == '← 返回搜图'
-    chrome.project_board_button.click()
-    assert w.center_result_stack.currentWidget() is w.grid_view
-    flow.search_back.click()
+    assert w._current_board_node_id == node.id
+    other = next(n for n in nodes if n.parent_id is not None and n.id != node.id)
+    w.creative_node_tree.setCurrentItem(w._find_creative_node_tree_item(other.id))
+    assert w.center_result_stack.currentWidget() is w.project_board_view
+    assert w._current_board_node_id == other.id and not w.project_board_view._image_items
+    assert chrome.return_to_planning_button.isVisible()
+    chrome.return_to_planning_button.click()
+    assert w.center_result_stack.currentWidget() is w.creative_workspace.planning_scroll
+    assert w.current_creative_node_id == other.id
+    w.creative_node_tree.setCurrentItem(w._find_creative_node_tree_item(node.id))
     assert w.center_result_stack.currentWidget() is w.creative_workspace.planning_scroll
     assert w.current_creative_node_id == node.id
 
@@ -206,10 +212,9 @@ def test_semantic_project_is_a_separate_new_project_route(window):
     assert w.current_creative_project_id is None and w.current_creative_node_id is None
     assert w.center_result_stack.currentWidget() is cw.inspiration_scroll
     assert w.inspiration_brief_input.toPlainText() == ''
-    chrome.navigation_tabs.setCurrentIndex(1)
     assert chrome.project_context_label.isVisible()
     assert chrome.project_context_label.text() == '语义探针项目'
-    assert chrome.manage_projects_button.isVisible() and not chrome.project_picker.isVisible()
+    assert chrome.project_navigation.property("workspaceCurrent") and not chrome.project_picker.isVisible()
     assert not w.creative_node_tree.isVisible() and not cw.navigation.isVisible()
     assert not w.open_creative_copy_button.isVisible()
     assert w.store.get_creative_node(node.id).note == '先保存这条手写设定'
@@ -237,10 +242,10 @@ def test_semantic_project_is_a_separate_new_project_route(window):
     assert w.center_result_stack.currentWidget() is cw.inspiration_scroll
     assert w.inspiration_brief_input.toPlainText() == '低光环境中的玻璃温室'
     assert w.inspiration_draft_project_id == draft_id
-    chrome.project_board_button.click()
+    chrome.semantic_board_button.click()
     assert w.center_result_stack.currentWidget() is w.project_board_view
     assert w._current_board_temp_project_id == semantic_id
-    chrome.project_board_button.click()
+    chrome.semantic_board_button.click()
     assert w.center_result_stack.currentWidget() is cw.inspiration_scroll
     chrome.open_project_picker()
     w._expand_project_sidebar_section("creative")

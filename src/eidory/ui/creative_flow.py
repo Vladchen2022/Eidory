@@ -81,7 +81,6 @@ class CreativeFlow(QObject):
         self._last_project = window.current_creative_project_id
         self._search_dirty_node = None
         self._result_node_id = None
-        self._board_return = None
         self._removed = None
         self._inline = None
         self._inline_key = None
@@ -220,9 +219,7 @@ class CreativeFlow(QObject):
         w.creative_ai_project_button.click()
 
     def browse_library(self):
-        self.w.workspace_chrome.navigation_tabs.setCurrentIndex(0)
-        self.w._show_gallery_view()
-        self.w.right_tab_widget.setCurrentIndex(0)
+        self.w.workspace_chrome.open_library()
 
     def _refine_editor(self):
         w, cw = self.w, self.cw
@@ -557,7 +554,7 @@ class CreativeFlow(QObject):
         elif current is self.w.grid_view:
             self.cw.show_collected()
         elif current is self.w.project_board_view:
-            self.cw.show_board()
+            self.show_node_board()
         elif current is self.search_empty:
             self.show_planning()
         if keep_tree_focus:
@@ -945,37 +942,25 @@ class CreativeFlow(QObject):
         w = self.w
         root = w.store.creative_root_node_id(w.current_creative_project_id) if w.current_creative_project_id else None
         if root:
-            first_layout = w._creative_node_board_layout_payload(root) is None
             self.select_node(root)
-            w._show_creative_board_for_node(root)
-            if first_layout and w._current_board_image_ids:
-                w.project_board_view.arrange_by_labels()
-                w._save_current_board_layout_if_needed(force=True)
-            w.right_tab_widget.setCurrentIndex(self.reference_index)
+            self.show_node_board()
 
     @batch_navigation_refresh
-    def toggle_project_board(self):
+    def show_node_board(self):
         w = self.w
-        page = w.center_result_stack.currentWidget()
-        if page is w.project_board_view:
-            previous, self._board_return = self._board_return, None
-            if previous and previous[0] == w.current_creative_project_id:
-                _, node_id, from_search = previous
-                self.select_node(node_id)
-                if from_search:
-                    if w.current_result_mode == 'search_chain' and self.cw.search_node_id == node_id:
-                        w._show_gallery_view()
-                    else:
-                        self.cw.show_candidates()
-                    return
-            self.show_planning()
+        node = w._current_creative_node()
+        if not node:
             return
-        self._board_return = (w.current_creative_project_id, w.current_creative_node_id,
-                              page is w.grid_view and w.current_result_mode == 'search_chain')
         w.simple_search.pending = None
         w.simple_search.timer.stop()
         self.cw.save_search()
-        self.show_project_board()
+        self.board_inspector.flush_note()
+        first_root_layout = node.parent_id is None and w._creative_node_board_layout_payload(node.id) is None
+        w._show_creative_board_for_node(node.id)
+        if first_root_layout and w._current_board_image_ids:
+            w.project_board_view.arrange_by_labels()
+            w._save_current_board_layout_if_needed(force=True)
+        w.right_tab_widget.setCurrentIndex(self.reference_index)
 
     def eventFilter(self, obj, event):
         if obj is getattr(self, 'search_brief', None) and event.type() in (QEvent.Type.Resize, QEvent.Type.FontChange):

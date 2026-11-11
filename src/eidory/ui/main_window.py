@@ -8212,6 +8212,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self.statusBar().showMessage("该图片所属的文件夹已不存在，请刷新图库后重试")
             return
         self._save_pending_note()
+        if self.workspace_chrome._has_project_context:
+            self.workspace_chrome.open_library()
         self.filter_workflow.remember()
         self.filter_workflow.reset_library_scope()
         previous = self.collection_tree.blockSignals(True)
@@ -8224,12 +8226,12 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._reload_images(reveal_image_id=image.id)
         self.grid_view.select_image_id(image.id)
         self.grid_view.setFocus()
-        self.workspace_chrome.navigation_tabs.setCurrentIndex(0)
         self.workspace_chrome.refresh()
 
-    def _clear_search(self) -> None:
+    def _clear_search(self, *, restore_duplicate_dialog: bool = True) -> None:
         should_restore_duplicate_dialog = (
-            self.current_result_mode == "duplicate_group"
+            restore_duplicate_dialog
+            and self.current_result_mode == "duplicate_group"
             and self._duplicate_results_dialog is not None
         )
         self.semantic_search_revision += 1
@@ -14816,6 +14818,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         select_node_id: int | None = None,
         show_board: bool = False,
         save_current_editor: bool = True,
+        reset_library: bool = False,
     ) -> None:
         exploring = hasattr(self, "creative_workspace") and self.creative_workspace.is_exploring_inspiration()
         if exploring and project_id is not None:
@@ -14867,11 +14870,15 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                 self.creative_workspace.search_node_id = None
                 self.creative_workspace.restore_position = None
                 self.creative_workspace.active_search_names = None
-            if leaving_context:
+            if leaving_context or reset_library:
                 self.filter_workflow.reset_library_scope()
+                if reset_library:
+                    self._apply_tags_from_payload([])
+                    self.filter_workflow.set_plan(FilterPlan())
+                    self.grid_view.select_image_ids([])
                 self.filter_workflow.history.clear()
                 self.filter_panel.undo_button.setEnabled(False)
-                self._clear_search()
+                self._clear_search(restore_duplicate_dialog=not reset_library)
             self._refresh_creative_template_preview_tree()
             self._sync_creative_node_panel()
             if hasattr(self, "reference_generation"):

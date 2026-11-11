@@ -114,7 +114,9 @@ _STYLESHEET = """
         QPushButton[variant="primary"]:pressed { background: @accent_pressed@; }
         QPushButton[variant="navigation"] { background: transparent; border-color: transparent; color: @muted@; padding: 5px 12px; }
         QPushButton[variant="navigation"]:hover { background: @button@; color: @text@; }
-        QPushButton[variant="navigation"]:checked { background: @selection@; border-color: @selection@; color: @selection_text@; }
+        QPushButton[variant="navigation"]:checked, QPushButton[variant="navigation"][workspaceCurrent="true"] {
+            background: @selection@; border-color: @selection@; color: @selection_text@;
+        }
         QPushButton:disabled, QComboBox:disabled, QPushButton[variant="primary"]:disabled {
             background: @raised@; color: @disabled@; border-color: @hover@;
         }
@@ -157,7 +159,7 @@ _STYLESHEET = """
         QWidget#workspaceHeader QPushButton:hover { background: @hover@; border-color: @border@; }
         QWidget#workspaceHeader QPushButton:checked { background: @button@; color: @link@; }
         QWidget#navigationSidebar, QWidget#referenceSidebar { background: @window@; }
-        QTabWidget#navigationTabs QTreeWidget, QTabWidget#navigationTabs QListWidget { background: @window@; border: 0; }
+        QStackedWidget#navigationPages QTreeWidget, QStackedWidget#navigationPages QListWidget { background: @window@; border: 0; }
         QWidget#selectionActions { border-top: 1px solid @border@; }
         QWidget#selectionActions QLabel { border: 0; }
         QWidget#boardTools { background: @window@; }

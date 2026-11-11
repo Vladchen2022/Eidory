@@ -245,7 +245,7 @@ class CreativeWorkspace(QObject):
             stage = "board"
             board = w.project_board_view
             data.update(board_node=w._current_board_node_id, selected=board.selected_image_ids(),
-                        viewport=board.viewport_state(), board_return=w.creative_flow._board_return)
+                        viewport=board.viewport_state())
         elif view is w.grid_view:
             if w.current_result_mode == "search_chain" and self.search_node_id == node.id:
                 stage = "search"
@@ -264,14 +264,13 @@ class CreativeWorkspace(QObject):
         w = self.w
         state = decode_state(w.store.get_setting(f"ui.project_resume.{project_id}")) or {}
         node_ids = {n.id for n in w.store.list_creative_nodes(project_id)}
-        node_id = state.get("node")
-        w._load_creative_project(project_id, select_node_id=node_id if node_id in node_ids else None)
         stage = state.get("stage")
-        if stage == "board" and state.get("board_node") in node_ids:
-            w._show_creative_board_for_node(state["board_node"])
-            previous = state.get("board_return")
-            w.creative_flow._board_return = (tuple(previous) if isinstance(previous, list) and len(previous) == 3
-                                             and previous[0] == project_id and previous[1] in node_ids else None)
+        board_node = state.get("board_node")
+        reopen_board = stage == "board" and board_node in node_ids
+        node_id = board_node if reopen_board else state.get("node")
+        w._load_creative_project(project_id, select_node_id=node_id if node_id in node_ids else None)
+        if reopen_board:
+            w._show_creative_board_for_node(board_node)
             board = w.project_board_view
             board.select_image_ids(state.get("selected", []))
             board.restore_viewport_state(state.get("viewport"))
@@ -413,7 +412,6 @@ class CreativeWorkspace(QObject):
         if (w.current_creative_project_id is not None or w.current_temp_project_id is not None
                 or w.center_result_stack.currentWidget() is w.project_board_view):
             w._load_creative_project(None)
-        w.workspace_chrome.navigation_tabs.setCurrentIndex(0)
 
     def is_exploring_inspiration(self):
         w = self.w

@@ -114,18 +114,15 @@ def test_tray_remove_undo_keeps_grade_purpose_and_note(window, library):
     assert w.creative_workspace.store.reference_note(node.id,image.id) == '只参考关节'
 
 
-def test_start_sidebar_is_restored_and_active_filter_boxes_cannot_collapse(window):
+def test_start_sidebar_is_restored_and_both_filter_cards_stay_visible(window):
     w, f = window, window.creative_flow
     f.show_planning()
     assert not w._sidebar_visible[2] and w._sidebar_visible[0]
     f.browse_library()
     assert w._sidebar_visible[2] and w._sidebar_visible[0]
     panel = w.filter_panel
-    assert not panel.section_boxes['include'].isVisible()
-    panel.expand_button.click()
-    assert panel.section_boxes['include'].isVisible()
+    assert all(b.isVisible() for b in panel.section_boxes.values())
     panel.put_condition('exclude',0,SearchFilter('keyword','car'))
-    assert not panel.expand_button.isVisible()
     assert all(b.isVisible() for b in panel.section_boxes.values())
 
 

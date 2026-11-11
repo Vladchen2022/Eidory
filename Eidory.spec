@@ -62,8 +62,8 @@ app = BUNDLE(
     info_plist={
         "CFBundleName": "Eidory",
         "CFBundleDisplayName": "Eidory",
-        "CFBundleShortVersionString": "0.1.17",
-        "CFBundleVersion": "20261111.6",
+        "CFBundleShortVersionString": "0.1.18",
+        "CFBundleVersion": "20261111.7",
         "NSHighResolutionCapable": "True",
     },
 )

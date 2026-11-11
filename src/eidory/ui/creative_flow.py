@@ -398,10 +398,6 @@ class CreativeFlow(QObject):
         self.target_overview.setCheckable(True)
         self.target_overview.clicked.disconnect()
         self.target_overview.toggled.connect(lambda checked: self.select_target_view(None) if checked else None)
-        self.advanced_targets = button('组合筛选 ▸', self.toggle_advanced_targets, self.target_actions)
-        self.advanced_targets.setCheckable(True)
-        self.advanced_targets.clicked.disconnect()
-        self.advanced_targets.toggled.connect(lambda _: self.toggle_advanced_targets())
         self.w.filter_panel.strengthChanged.connect(lambda _: self.refresh_target_controls())
 
 
@@ -413,10 +409,6 @@ class CreativeFlow(QObject):
             combo.setCurrentIndex(index)
         self.refresh_target_controls()
 
-    def toggle_advanced_targets(self):
-        self.advanced_targets.setText('收起组合筛选 ▾' if self.advanced_targets.isChecked() else '组合筛选 ▸')
-        self.refresh_target_controls()
-
     def refresh_target_controls(self):
         w = self.w
         node = w._current_creative_node()
@@ -424,8 +416,6 @@ class CreativeFlow(QObject):
         w.workflow_upgrade.results_bar.setVisible(w.current_result_mode == 'search_chain' and w.center_result_stack.currentWidget() is w.grid_view and not active)
         if self.is_phrase_search():
             return
-        for box in w.filter_panel.section_boxes.values():
-            box.setVisible(not active or self.search_options.isChecked() or self.advanced_targets.isChecked())
         if not active:
             return
         if self.is_document_search() and not self.search_options.isChecked():

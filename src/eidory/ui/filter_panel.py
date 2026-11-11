@@ -21,6 +21,7 @@ from eidory.core.search_filters import (
     FilterGroup, FilterPlan, SearchFilter, SCORED_FILTER_KINDS,
     file_type_filter_label, orientation_filter_label, size_filter_label,
 )
+from eidory.ui.wrapping_layout import WrappingLayout
 
 
 class ConditionNameButton(QPushButton):
@@ -231,7 +232,7 @@ class FilterPanel(QWidget):
         self.error = ""
         self.strength_sliders: dict[tuple[str, int, int], QSlider] = {}
         self.section_boxes: dict[str, QWidget] = {}
-        self.section_headers: dict[str, QHBoxLayout] = {}
+        self.section_headers: dict[str, WrappingLayout] = {}
         self.section_scrolls: dict[str, QScrollArea] = {}
         self.section_layouts: dict[str, QVBoxLayout] = {}
         self.condition_rows: dict[tuple[str, int, int], QWidget] = {}
@@ -239,8 +240,9 @@ class FilterPanel(QWidget):
         set_theme_style(self, """
             FilterPanel QPushButton { padding: 3px 7px; min-height: 20px; }
             FilterPanel QComboBox { padding: 3px 20px 3px 6px; min-height: 20px; }
-            QWidget#includeFilterBox { background: @raised@; border: 1px solid @border@; border-radius: 6px; }
-            QWidget#excludeFilterBox { background: @raised@; border: 1px solid @border@; border-radius: 6px; }
+            QWidget#includeFilterBox, QWidget#excludeFilterBox {
+                background: @raised@; border: 1px solid @border@; border-radius: 8px;
+            }
             QWidget#filterSectionHeader, QWidget#filterSectionContent { background: transparent; }
             QWidget#includeFilterBox QLabel, QWidget#excludeFilterBox QLabel { background: transparent; }
             QWidget#filterCondition { background: transparent; border: none; border-radius: 4px; }
@@ -265,18 +267,29 @@ class FilterPanel(QWidget):
         self.scope_limits.setProperty("role", "muted")
         self.scope_limits.hide()
         self.scope_row.addWidget(self.scope_limits)
-        self._show_empty_conditions = False
-        self.expand_button = QPushButton('更多条件')
-        self.expand_button.clicked.connect(self._toggle_empty_conditions)
-        self.scope_row.addWidget(self.expand_button)
         self.scope_row.addStretch(1)
         outer.addWidget(self.scope_bar)
 
-        quick_row = QHBoxLayout()
         self.quick_fields = {}
+        columns = QHBoxLayout()
+        columns.setSpacing(10)
+        columns.setAlignment(Qt.AlignmentFlag.AlignTop)
         for section, title in (("include", "保留"), ("exclude", "排除")):
+            box = QWidget()
+            box.setObjectName(section + "FilterBox")
+            box.setAccessibleName(title + "条件区域")
+            box.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            box.setMinimumWidth(0)
+            layout = QVBoxLayout(box)
+            layout.setContentsMargins(8, 7, 8, 7)
+            layout.setSpacing(5)
+
             line = QHBoxLayout()
-            line.addWidget(QLabel(title))
+            line.setSpacing(6)
+            title_label = QLabel(title)
+            title_label.setProperty("role", "filterExclude" if section == "exclude" else "filterInclude")
+            title_label.setToolTip("从结果中移除符合条件的图片" if section == "exclude" else "留下符合条件的图片")
+            line.addWidget(title_label)
             mode = QComboBox()
             mode.setAccessibleName(title + "搜索方式")
             mode.addItem("文件名", "filename")
@@ -284,34 +297,20 @@ class FilterPanel(QWidget):
             mode.setToolTip("文件名仅匹配名称；语义按已索引的画面内容匹配。")
             field = QLineEdit()
             field.setAccessibleName(title + "搜索")
-            field.setPlaceholderText("输入" + title + "条件，按回车搜索")
+            field.setPlaceholderText("输入搜索词，按回车")
+            field.setMinimumWidth(48)
             field.setClearButtonEnabled(True)
             field.textChanged.connect(lambda _text, side=section: self._quick_edited(side))
             mode.currentIndexChanged.connect(lambda _index, side=section: self._quick_edited(side))
             field.returnPressed.connect(self._apply_draft)
             line.addWidget(field, 1)
             line.addWidget(mode)
-            quick_row.addLayout(line, 1)
+            layout.addLayout(line)
             self.quick_fields[section] = (field, mode)
-        outer.addLayout(quick_row)
 
-        columns = QHBoxLayout()
-        columns.setSpacing(10)
-        columns.setAlignment(Qt.AlignmentFlag.AlignTop)
-        for section in ("include", "exclude"):
-            box = QWidget()
-            box.setObjectName(section + "FilterBox")
-            box.setAccessibleName("保留条件区域" if section == "include" else "排除条件区域")
-            box.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-            box.setMinimumWidth(0)
-            layout = QVBoxLayout(box)
-            layout.setContentsMargins(8, 6, 8, 6)
-            layout.setSpacing(4)
             header = QWidget()
             header.setObjectName("filterSectionHeader")
-            header_layout = QHBoxLayout(header)
-            header_layout.setContentsMargins(0, 0, 0, 0)
-            header_layout.setSpacing(4)
+            header_layout = WrappingLayout(header, spacing=5)
             layout.addWidget(header)
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
@@ -397,9 +396,8 @@ class FilterPanel(QWidget):
         self.context_button.setVisible(not active and bool(self._context_actions))
         self.clear_button.setText('清除细筛' if active else '清除')
         self.clear_button.setToolTip('清除所有保留和排除条件，恢复节点候选图' if active else '清除后自动更新图片墙')
-        for section, (field, _) in self.quick_fields.items():
-            title = '保留' if section == 'include' else '排除'
-            field.setPlaceholderText(f'在结果中{title}，按回车' if active else f'输入{title}条件，按回车搜索')
+        for field, _ in self.quick_fields.values():
+            field.setPlaceholderText('在结果中搜索，按回车' if active else '输入搜索词，按回车')
             field.setToolTip('只筛选本次节点关键词搜到的候选图。' if active else '')
         self._render()
 
@@ -413,8 +411,13 @@ class FilterPanel(QWidget):
         maximum = max(166, min(360, int(self.window().height() * .35) - 48))
         for section, layout in self.section_layouts.items():
             layout.invalidate()
-            height = layout.sizeHint().height()
-            self.section_scrolls[section].setFixedHeight(min(maximum, height))
+            box = self.section_boxes[section]
+            margins = box.layout().contentsMargins()
+            width = max(1, box.width() - margins.left() - margins.right())
+            height = layout.heightForWidth(width) if layout.hasHeightForWidth() else layout.sizeHint().height()
+            scroll = self.section_scrolls[section]
+            scroll.setFixedHeight(min(maximum, max(0, height)))
+            scroll.setVisible(height > 0)
 
     @staticmethod
     def _clear_layout(layout):
@@ -512,18 +515,6 @@ class FilterPanel(QWidget):
         self._reflow_conditions()
         self._layout_timer.start(0)
         self._update_status()
-        self._sync_empty_conditions()
-
-    def _toggle_empty_conditions(self):
-        self._show_empty_conditions = not self._show_empty_conditions
-        self._sync_empty_conditions()
-
-    def _sync_empty_conditions(self):
-        active = any(group.filters for plan in (self.draft, self.applied) for section in ('include', 'exclude') for group in getattr(plan, section))
-        for box in self.section_boxes.values():
-            box.setVisible(self.reference_mode or active or self._show_empty_conditions)
-        self.expand_button.setVisible(not self.reference_mode and not active)
-        self.expand_button.setText('收起更多条件' if self._show_empty_conditions else '更多条件')
 
     def _render_group(self, section, index, group):
         rows = self.section_layouts[section]
@@ -532,26 +523,25 @@ class FilterPanel(QWidget):
         else:
             header_widget = QWidget()
             header_widget.setObjectName("filterSectionHeader")
-            header = QHBoxLayout(header_widget)
-            header.setContentsMargins(0, 4, 0, 0)
-            header.setSpacing(4)
+            header = WrappingLayout(header_widget, spacing=5)
             rows.addWidget(header_widget)
-        title = ("保留" if section == "include" else "排除") + (f" {index+1}" if index else "")
-        title_label = QLabel(title)
-        title_label.setProperty("role", "filterExclude" if section == "exclude" else "filterInclude")
-        title_label.setToolTip("从保留结果中移除命中的图片" if section == "exclude" else "留下命中条件的图片")
-        header.addWidget(title_label)
+        title = "保留" if section == "include" else "排除"
+        grouped = len(self._groups(section)) > 1
+        if grouped:
+            caption = QLabel(f"第 {index + 1} 组")
+            caption.setProperty("role", "muted")
+            header.addWidget(caption)
+        group_title = f"{title}第 {index + 1} 组" if grouped else title + "组"
         mode = QComboBox()
         mode.addItem("全部满足", "all")
         mode.addItem("任一满足", "any")
         mode.setCurrentIndex(mode.findData(group.match_mode))
-        mode.setAccessibleName(f"{title}组匹配方式")
+        mode.setAccessibleName(group_title + "匹配方式")
         mode.setToolTip("全部：同时满足本组所有条件。任一：满足其中一个就命中。不同组的命中图片会合并。")
         mode.currentIndexChanged.connect(lambda value, s=section, i=index, combo=mode: self.set_group_mode(s, i, combo.currentData()))
         header.addWidget(mode)
-        header.addStretch(1)
         add = QPushButton("＋ 条件")
-        add.setAccessibleName("添加" + title + "条件")
+        add.setAccessibleName("添加" + (group_title if index else title) + "条件")
         add.clicked.connect(lambda checked=False, s=section, i=index: self.edit_condition(s, i))
         header.addWidget(add)
         if index == 0:
@@ -564,10 +554,10 @@ class FilterPanel(QWidget):
             header.addWidget(add_group)
         remove = QPushButton("×")
         remove.setFixedWidth(22)
-        remove.setAccessibleName("删除" + title + "组")
+        remove.setAccessibleName("删除" + group_title)
         remove.setToolTip("删除本组条件")
         remove.clicked.connect(lambda checked=False, s=section, i=index: self.remove_group(s, i))
-        remove.setVisible(bool(group.filters) or len(self._groups(section)) > 1)
+        remove.setVisible(bool(group.filters) or grouped)
         header.addWidget(remove)
         for ci, condition in enumerate(group.filters):
             row_widget = QWidget()
@@ -596,7 +586,7 @@ class FilterPanel(QWidget):
                 slider.setMinimumWidth(80)
                 slider.setMaximumWidth(220)
                 slider.setValue(condition.score_threshold or 0)
-                slider.setAccessibleName(f"{title} · {text} · 匹配强度")
+                slider.setAccessibleName(f"{group_title if grouped else title} · {text} · 匹配强度")
                 slider.setProperty("filterSection", section)
                 self.strength_sliders[section, index, ci] = slider
                 row_layout.addWidget(slider, 2)
@@ -616,15 +606,6 @@ class FilterPanel(QWidget):
             row_layout.addWidget(close)
             self.condition_rows[section, index, ci] = row_widget
             rows.addWidget(row_widget)
-        if not group.filters:
-            if section == 'include':
-                label = QLabel('未设条件，保留节点候选图' if self.reference_mode else '未设条件，保留范围内全部图片')
-            else:
-                label = QLabel('未设条件，不排除图片')
-            label.setProperty("role", "muted")
-            label.setFixedHeight(24)
-            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-            rows.addWidget(label)
 
     def _change_strength(self, section, index, condition_index, value):
         groups = self._groups(section)

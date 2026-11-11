@@ -13,7 +13,7 @@ import pytest
 from PIL import Image
 from PySide6.QtCore import QThreadPool, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from eidory.config import AppPaths
 from eidory.core.filter_engine import FilterEngine
@@ -516,14 +516,14 @@ def test_pending_live_adjustment_cannot_replay_after_scope_query_starts(window):
     assert len(window.grid_view.images()) == 1
 
 
-def test_two_filter_boxes_keep_each_condition_on_its_own_row(window):
+def test_two_filter_cards_contain_their_search_and_condition_controls(window):
     window.resize(2352, 1243)
     apply(window, FilterPlan(
         (FilterGroup((SearchFilter("semantic", "破旧墙壁", 70), RED)),),
         (FilterGroup((SearchFilter("keyword", "黑白摄影"),)),),
     ))
     panel = window.filter_panel
-    for width in (2352, 1400):
+    for width in (2352, 1400, 1120):
         window.resize(width, 950)
         QTest.qWait(50)
         left, right = panel.section_boxes["include"], panel.section_boxes["exclude"]
@@ -531,6 +531,13 @@ def test_two_filter_boxes_keep_each_condition_on_its_own_row(window):
         assert left.geometry().right() < right.x()
         assert abs(left.width() - right.width()) <= 1
         assert left.y() == right.y()
+        for section, title, card in (('include', '保留', left), ('exclude', '排除', right)):
+            field, mode = panel.quick_fields[section]
+            assert field.isVisible() and mode.isVisible()
+            assert card.isAncestorOf(field) and card.isAncestorOf(mode)
+            assert [label.text() for label in card.findChildren(QLabel) if label.text() == title] == [title]
+            add = next(button for button in card.findChildren(QPushButton) if button.accessibleName() == f'添加{title}条件')
+            assert add.isVisible() and card.rect().contains(add.mapTo(card, add.rect().bottomRight()))
         first, second = panel.condition_rows["include", 0, 0], panel.condition_rows["include", 0, 1]
         assert first.geometry().bottom() < second.y()
         assert first.width() == second.width()
@@ -541,15 +548,15 @@ def test_two_filter_boxes_keep_each_condition_on_its_own_row(window):
         for slider in panel.strength_sliders.values():
             assert slider.isVisible() and slider.width() >= 80
             assert slider.geometry().right() < slider.parentWidget().width()
-        assert all(field.isVisible() for field, _ in panel.quick_fields.values())
-        assert panel.height() <= 230  # Includes the new row for both quick searches.
+        assert panel.height() <= 230
 
 
 def test_five_condition_rows_grow_and_shrink_without_padding_empty_exclusion_box(window):
     panel = window.filter_panel
     window.resize(1400, 900)
-    panel.expand_button.click()
     QTest.qWait(50)
+    assert all(box.isVisible() for box in panel.section_boxes.values())
+    assert not panel.section_scrolls['exclude'].isVisible()
     empty_right_height = panel.section_boxes["exclude"].height()
     conditions = tuple(SearchFilter("semantic", f"condition {index}", 50) for index in range(5))
     panel.set_plan(FilterPlan((FilterGroup(conditions),)), force=True)

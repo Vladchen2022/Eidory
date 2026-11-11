@@ -2,7 +2,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from PySide6.QtWidgets import QInputDialog
+from PySide6.QtWidgets import QInputDialog, QPushButton
 
 from eidory.core.filter_engine import rank_phrase_results
 from eidory.core.llm_provider import LMStudioProvider
@@ -20,7 +20,7 @@ def test_visible_phrases_override_the_body_and_reopen_with_the_same_query(window
     panel = flow.search_phrases
     w.creative_node_imagination_slider.setValue(82)
     with patch.object(QInputDialog, 'getText', return_value=('旧工作室全景', True)):
-        panel.add.click()
+        panel.edit(primary=True)
     provider = SimpleNamespace(suggest_node_search_phrases=lambda **kwargs: [
         '旧工作室全景', '工作室里的旧铁皮柜', '工作室里的旧木桌'])
     with patch.object(w, '_make_llm_provider', return_value=provider), patch.object(
@@ -59,8 +59,8 @@ def test_visible_phrases_override_the_body_and_reopen_with_the_same_query(window
         panel.remove(phrase)
     flow.document_search.click()
     w._poll_events()
-    assert w.creative_workspace.search_source == 'document'
-    assert [f.value for f in w.filter_workflow.plan().positive_filters] == [node.note]
+    assert w.creative_workspace.search_source == 'phrases'
+    assert [f.value for f in w.filter_workflow.plan().positive_filters] == ['旧工作室全景']
 
 
 def test_phrase_search_prioritizes_the_scene_and_keeps_filtered_results():
@@ -113,6 +113,7 @@ def test_full_keyword_list_can_generate_and_replace_without_overwriting(window):
     panel = flow.search_phrases
     originals = [f'手动保留的关键词 {i}' for i in range(MAX_SEARCH_PHRASES)]
     panel.save(node, originals, set())
+    overview = panel.state(node).primary
     candidate = '天窗透过的强烈光束'
     next_candidate = '被水淹没的检修坑'
     provider = SimpleNamespace()
@@ -121,15 +122,45 @@ def test_full_keyword_list_can_generate_and_replace_without_overwriting(window):
     ) as suggest:
         assert panel.suggest.isEnabled()
         panel.suggest.click()
-        assert panel.values(node.id)[0] == originals
+        assert panel.values(node.id)[0] == [overview, *originals]
         assert panel.alternates == [candidate]
         panel.suggest.click()
-        assert suggest.call_args.kwargs['existing'] == [*originals, candidate]
+        assert suggest.call_args.kwargs['existing'] == [overview, *originals, candidate]
     assert panel.alternates == [next_candidate]
     with patch.object(QInputDialog, 'getItem', return_value=('', False)):
         panel.use_alternate(next_candidate)
-    assert panel.values(node.id)[0] == originals
+    assert panel.values(node.id)[0] == [overview, *originals]
     with patch.object(QInputDialog, 'getItem', return_value=(originals[-1], True)):
         panel.use_alternate(next_candidate)
-    assert panel.values(node.id)[0] == [*originals[:-1], next_candidate]
+    assert panel.values(node.id)[0] == [overview, *originals[:-1], next_candidate]
     assert panel.alternates == []
+
+
+def test_regeneration_preserves_the_required_overview_and_manual_phrases(window):
+    w = window
+    _, node, _ = make_project(w)
+    flow = w.creative_flow
+    flow.show_planning()
+    panel = flow.search_phrases
+    w.creative_node_note_input.setPlainText('一间破旧的实验室，废弃后被改为维修站。')
+    assert panel.values(node.id)[0] == ['破旧的实验室']
+    first_chip = panel.chips.layout().itemAt(0).widget()
+    assert isinstance(first_chip, QPushButton)
+    assert first_chip.accessibleName() == '总体关键词：破旧的实验室'
+    with patch.object(QInputDialog, 'getText', return_value=('靠墙的蓄电池', True)):
+        panel.add.click()
+    provider = SimpleNamespace()
+    with patch.object(w, '_make_llm_provider', return_value=provider), patch.object(
+        provider, 'suggest_node_search_phrases', create=True, side_effect=[
+            ['吊顶上的旧管道', '地面的检修槽'], ['门边的警示灯'],
+            ['照亮工作台的冷光', '地面的检修槽', '观察窗的碎玻璃']]
+    ) as suggest:
+        panel.suggest.click()
+        panel.remove('地面的检修槽')
+        panel.regenerate.click()
+        assert panel.values(node.id)[0] == ['破旧的实验室', '靠墙的蓄电池', '吊顶上的旧管道']
+        assert panel.alternates == ['门边的警示灯']
+        panel.regenerate.click()
+        assert '地面的检修槽' in suggest.call_args.kwargs['removed']
+    assert panel.values(node.id)[0] == ['破旧的实验室', '靠墙的蓄电池', '照亮工作台的冷光', '观察窗的碎玻璃']
+    assert w.store.get_creative_node(node.id).note == '一间破旧的实验室，废弃后被改为维修站。'

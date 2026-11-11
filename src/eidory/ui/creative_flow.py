@@ -23,6 +23,7 @@ from eidory.core.creative_entries import decode_entries, encode_entries, compose
 from eidory.core.creative_templates import CREATIVE_TEMPLATES, TEMPLATE_NOTES
 from eidory.core.search_targets import resolved_targets, target_signature
 from eidory.ui.inline_idea import InlineIdeaEditor, change_html
+from eidory.ui.initial_creative_drafts import InitialCreativeDrafts
 from eidory.ui.node_search_phrases import NodeSearchPhrases
 
 
@@ -86,6 +87,7 @@ class CreativeFlow(QObject):
         self._inline_key = None
         self._target_widgets = {}
         self._start_hides_inspector = False
+        self.initial_drafts = InitialCreativeDrafts(self)
         self._build_home()
         self._refine_editor()
         self._build_reference_panel()
@@ -148,10 +150,12 @@ class CreativeFlow(QObject):
         self.start_extra.hide()
         layout.addWidget(self.start_extra)
         actions = QHBoxLayout()
-        self.create_button = button('开始构思', self.create_project, actions, primary=True)
-        self.create_button.setEnabled(False)
-        self.start_brief.textChanged.connect(lambda: self.create_button.setEnabled(bool(self.start_brief.toPlainText().strip())))
+        self.create_button = button('手动开始构思', self.create_project, actions)
+        self.draft_button = button('AI 生成节点和关键词', self.create_ai_project, actions, primary=True)
+        self.draft_button.setToolTip('按创作类型为各节点写好初稿和找图关键词。每个节点都可以继续编辑。')
+        self.start_brief.textChanged.connect(self.refresh_start_actions)
         button('让 AI 提供主题', self.suggest_project, actions)
+        self.refresh_start_actions()
         actions.addStretch()
         layout.addLayout(actions)
         layout.addStretch(1)
@@ -187,8 +191,22 @@ class CreativeFlow(QObject):
             return
         w = self.w
         w.creative_template_combo.setCurrentIndex(w.creative_template_combo.findData(self.start_template.currentData()))
-        w._create_creative_project_from_seed(title=brief[:40], brief=brief, extra=self.start_extra.toPlainText().strip())
+        project_id = w._create_creative_project_from_seed(title=brief[:40], brief=brief, extra=self.start_extra.toPlainText().strip())
         self.show_overview()
+        return project_id
+
+    def refresh_start_actions(self):
+        ready = bool(self.start_brief.toPlainText().strip())
+        self.create_button.setEnabled(ready)
+        self.draft_button.setEnabled(ready and not self.initial_drafts.is_busy())
+
+    def create_ai_project(self):
+        if self.initial_drafts.is_busy():
+            self.w.statusBar().showMessage('请等待当前 AI 构思任务结束。')
+            return
+        project_id = self.create_project()
+        if project_id is not None:
+            self.initial_drafts.start(project_id)
 
     def resume_project(self, project_id):
         self.w._refresh_creative_projects(select_project_id=project_id)
@@ -592,10 +610,10 @@ class CreativeFlow(QObject):
         node = w._current_creative_node()
         if node is None:
             return
-        phrases, _ = self.search_phrases.values(node.id)
         note = self.planning_note(node)
-        if not phrases and not note:
-            w.statusBar().showMessage('先写下构思，或采用一段 AI 建议，再找参考。')
+        state = self.search_phrases.state(node, note)
+        if not state.primary:
+            w.statusBar().showMessage('先写下构思或填写总体关键词，再找参考。')
             return
         w.simple_search.pending = None
         w.simple_search.timer.stop()
@@ -604,8 +622,7 @@ class CreativeFlow(QObject):
         w.workflow_upgrade.request_recommendation_sort()
         with QSignalBlocker(w.workflow_upgrade.result_mode):
             w.workflow_upgrade.result_mode.setCurrentIndex(0)
-        self.cw.start_node_search(node, note, queries=phrases or [note],
-                                  source='phrases' if phrases else 'document')
+        self.cw.start_node_search(node, note, queries=state.queries, source='phrases')
 
     def targets(self):
         node = self.w._current_creative_node()
@@ -1243,6 +1260,8 @@ class CreativeFlow(QObject):
                 self.home_stack.setCurrentWidget(self.overview if w.current_creative_project_id else self.start)
                 if w.current_creative_project_id:
                     self.refresh_cards()
+                else:
+                    self.refresh_start_actions()
             if is_board:
                 self.target_area.hide()
                 self.search_notice.hide()

@@ -1,4 +1,6 @@
 import json
+import re
+from dataclasses import dataclass
 from hashlib import sha256
 
 from eidory.core.creative_entries import name_key, search_names
@@ -66,6 +68,40 @@ def node_search_phrases(options):
     removed = data.get('removed')
     return (clean_search_phrases(data.get('values')),
             {key for key in removed if isinstance(key, str)} if isinstance(removed, list) else set())
+
+
+def default_search_overview(note):
+    """Take a visible subject from the start of an authored concept."""
+    first = re.split(r'[，。；：！？\n,;:!?]|\.(?=\s|$)', note.strip(), maxsplit=1)[0].strip()
+    first = re.sub(r'^一[间座处片栋幢个艘台辆幅名位只件对所条把]|^(?:an?|the)\s+', '', first, flags=re.I)
+    return first.strip()[:60]
+
+
+@dataclass(frozen=True)
+class NodePhraseState:
+    primary: str
+    fixed: str
+    details: tuple[str, ...]
+    removed: frozenset[str]
+    manual: frozenset[str]
+
+    @property
+    def queries(self):
+        return ([self.primary] if self.primary else []) + [
+            phrase for phrase in self.details if name_key(phrase) != name_key(self.primary)]
+
+
+def node_phrase_state(options, note, *, fallback=''):
+    values, removed = node_search_phrases(options)
+    data = search_target_payload(options).get('phrases')
+    data = data if isinstance(data, dict) else {}
+    fixed = next(iter(clean_search_phrases([data.get('primary')])), '')
+    manual = data.get('manual')
+    primary = fixed or default_search_overview(note) or (fallback if values else '')
+    return NodePhraseState(
+        primary, fixed, tuple(value for value in values if name_key(value) != name_key(primary)), frozenset(removed),
+        frozenset(value for value in manual if isinstance(value, str)) if isinstance(manual, list) else frozenset(),
+    )
 
 
 def resolved_targets(node, entries, options, path=''):

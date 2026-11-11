@@ -4,13 +4,48 @@ from __future__ import annotations
 import json
 
 from eidory.core.creative_entries import decode_entries, encode_entries, composed_note, search_names, name_key, new_entry
-from eidory.core.creative_templates import creative_node_default_format
+from eidory.core.creative_templates import TEMPLATE_NOTES, creative_node_default_format
+from eidory.core.project_state import ProjectStateStore
+from eidory.core.search_targets import clean_search_phrases, search_target_payload
 from eidory.core.time_utils import utc_now_iso
 
 
 class CreativeWorkspaceStore:
     def __init__(self, store):
         self.store = store
+
+    @staticmethod
+    def can_install_initial_draft(node, state, options):
+        return (node.parent_id is not None and (not node.note.strip() or node.note.strip() in TEMPLATE_NOTES)
+                and not any(state[key] for key in ('locked', 'proposal_note', 'proposal_query',
+                                                  'proposal_entries_json', 'entries_json'))
+                and not search_target_payload(options).get('phrases'))
+
+    def install_initial_draft(self, node, *, note, overview, phrases):
+        overview = next(iter(clean_search_phrases([overview])), '')
+        if not note.strip() or note.strip() in TEMPLATE_NOTES or not overview:
+            return False
+        details = [phrase for phrase in clean_search_phrases(phrases) if name_key(phrase) != name_key(overview)]
+        with self.store.connect() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute('''SELECT n.note, n.search_query, n.title, n.parent_id,
+                w.locked, w.proposal_note, w.proposal_query, w.proposal_entries_json, w.entries_json,
+                o.search_targets_json FROM creative_nodes n
+                LEFT JOIN creative_node_workflow w ON w.node_id = n.id
+                LEFT JOIN creative_node_options o ON o.node_id = n.id
+                WHERE n.id = ? AND n.project_id = ?''', (node.id, node.project_id)).fetchone()
+            if (not row or (row['note'], row['search_query'], row['title'], row['parent_id'])
+                    != (node.note, node.search_query, node.title, node.parent_id)
+                    or not self.can_install_initial_draft(node, row, dict(row))):
+                return False
+            now = utc_now_iso()
+            conn.execute('UPDATE creative_nodes SET note=?, search_query=?, updated_at=? WHERE id=?',
+                         (note, overview, now, node.id))
+            conn.execute("UPDATE creative_node_workflow SET search_json='' WHERE node_id=?", (node.id,))
+            ProjectStateStore(self.store).update_search_targets(
+                node.id, conn=conn, phrases={'primary': overview, 'values': details, 'removed': [], 'manual': []})
+            conn.execute('UPDATE creative_projects SET updated_at=? WHERE id=?', (now, node.project_id))
+        return True
 
     def project(self, project_id):
         with self.store.connect() as conn:

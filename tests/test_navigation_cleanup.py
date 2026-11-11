@@ -99,7 +99,7 @@ def test_document_search_and_project_board_have_one_visible_entry(window, app):
     flow, chrome = w.creative_flow, w.workspace_chrome
     flow.show_planning()
     visible = [b.text() for b in w.findChildren(QPushButton) if b.isVisible()]
-    assert visible.count('用这段构思找参考') == 1
+    assert visible.count('用这 1 个关键词找参考') == 1
     assert visible.count('项目看板') == 1
     assert not any(button.isVisible() for button in chrome.stage_buttons)
     assert w.generate_creative_details_button.isVisible()
@@ -107,12 +107,13 @@ def test_document_search_and_project_board_have_one_visible_entry(window, app):
     flow.document_search.click()
     w._poll_events()
     assert w.center_result_stack.currentWidget() is w.grid_view
+    overview = flow.search_phrases.state(node).primary
     assert [condition.value for condition in w.filter_workflow.plan().positive_filters
-            if condition.kind == 'semantic'] == [node.note]
+            if condition.kind == 'semantic'] == [overview]
     assert not flow.target_area.isVisible()
     assert not w.filter_panel.isVisible()
-    assert flow.search_brief.toolTip() == node.note
-    assert flow.search_brief.text().startswith("构思：")
+    assert flow.search_brief.toolTip() == overview
+    assert flow.search_brief.text().startswith("关键词：")
     assert w.store.get_creative_node(node.id).note == node.note
     images = w.grid_view.images()
     w.grid_view.select_image_ids([images[0].id])

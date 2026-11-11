@@ -14002,6 +14002,10 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                 )
             elif kind == "creative_project_seed_error":
                 self._handle_creative_project_seed_error(payload)
+            elif kind == "initial_creative_drafts_done":
+                self.creative_flow.initial_drafts.apply(*payload)
+            elif kind == "initial_creative_drafts_error":
+                self.creative_flow.initial_drafts.failed(payload)
             elif kind == "creative_all_node_notes_done":
                 project_id, selected_node_id, results, errors, model_name = payload
                 self._handle_creative_all_node_notes_done(
@@ -15791,6 +15795,10 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         updated = self._flush_creative_node_editor_draft(node_id, status_message="")
         if updated is not None:
             self._clear_pending_creative_node_details(node_id)
+            if sender is self.creative_node_note_input and hasattr(self, 'creative_flow'):
+                phrases = self.creative_flow.search_phrases
+                if updated.parent_id is not None and updated.id == self.current_creative_node_id and phrases.is_editing():
+                    phrases.refresh(updated)
         self.creative_node_auto_save_timer.stop()
 
     def _clear_pending_creative_node_details(self, node_id: int | None = None) -> None:
@@ -15965,6 +15973,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.creative_template_combo.setEnabled(not creative_generation_busy)
         self.creative_ai_project_button.setEnabled(not creative_generation_busy)
         self.creative_node_imagination_slider.setEnabled(not creative_generation_busy)
+        if hasattr(self, 'creative_flow'):
+            self.creative_flow.refresh_start_actions()
         if status:
             self.creative_node_status_label.setText(status)
             self.statusBar().showMessage(status)

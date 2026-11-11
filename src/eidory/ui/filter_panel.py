@@ -4,7 +4,7 @@ from dataclasses import replace
 from collections.abc import Callable
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QActionGroup, QColor
 from eidory.ui.theme_colors import set_theme_style
 from PySide6.QtWidgets import (
     QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
@@ -240,6 +240,10 @@ class FilterPanel(QWidget):
         set_theme_style(self, """
             FilterPanel QPushButton { padding: 3px 7px; min-height: 20px; }
             FilterPanel QComboBox { padding: 3px 20px 3px 6px; min-height: 20px; }
+            FilterPanel QPushButton#filterGroupMatch { text-align: left; padding-right: 19px; }
+            QPushButton#filterGroupMatch::menu-indicator {
+                subcontrol-origin: padding; subcontrol-position: center right; right: 5px;
+            }
             QWidget#includeFilterBox, QWidget#excludeFilterBox {
                 background: @raised@; border: 1px solid @border@; border-radius: 8px;
             }
@@ -532,25 +536,29 @@ class FilterPanel(QWidget):
             caption.setProperty("role", "muted")
             header.addWidget(caption)
         group_title = f"{title}第 {index + 1} 组" if grouped else title + "组"
-        mode = QComboBox()
-        mode.addItem("全部满足", "all")
-        mode.addItem("任一满足", "any")
-        mode.setCurrentIndex(mode.findData(group.match_mode))
+        mode = QPushButton("任一满足" if group.match_mode == "any" else "全部满足")
+        mode.setObjectName("filterGroupMatch")
         mode.setAccessibleName(group_title + "匹配方式")
         mode.setToolTip("全部：同时满足本组所有条件。任一：满足其中一个就命中。不同组的命中图片会合并。")
-        mode.currentIndexChanged.connect(lambda value, s=section, i=index, combo=mode: self.set_group_mode(s, i, combo.currentData()))
+        mode_menu = QMenu(mode)
+        choices = QActionGroup(mode_menu)
+        for value, label in (("all", "全部满足"), ("any", "任一满足")):
+            action = mode_menu.addAction(label)
+            choices.addAction(action)
+            action.setCheckable(True)
+            action.setChecked(group.match_mode == value)
+            action.triggered.connect(lambda checked=False, s=section, i=index, m=value: self.set_group_mode(s, i, m))
+        mode.setMenu(mode_menu)
         header.addWidget(mode)
         add = QPushButton("＋ 条件")
         add.setAccessibleName("添加" + (group_title if index else title) + "条件")
         add.clicked.connect(lambda checked=False, s=section, i=index: self.edit_condition(s, i))
         header.addWidget(add)
         if index == 0:
-            add_group = QPushButton("更多")
+            add_group = QPushButton("再排除一组条件" if section == "exclude" else "再增加一组条件")
             add_group.setAccessibleName("新增" + title + "组")
             add_group.setToolTip("增加一组独立排除条件，各组分别排除" if section == "exclude" else "增加一组保留条件，合并各组命中结果")
-            menu = QMenu(add_group)
-            menu.addAction("再排除一批图片" if section == "exclude" else "或加一组条件", lambda s=section: self.add_group(s))
-            add_group.setMenu(menu)
+            add_group.clicked.connect(lambda checked=False, s=section: self.add_group(s))
             header.addWidget(add_group)
         remove = QPushButton("×")
         remove.setFixedWidth(22)
@@ -639,6 +647,8 @@ class FilterPanel(QWidget):
 
     def set_group_mode(self, section, index, mode):
         groups = self._groups(section)
+        if groups[index].match_mode == mode:
+            return
         groups[index] = replace(groups[index], match_mode=mode)
         self._set_groups(section, groups)
 

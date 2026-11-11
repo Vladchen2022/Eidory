@@ -536,8 +536,10 @@ def test_two_filter_cards_contain_their_search_and_condition_controls(window):
             assert field.isVisible() and mode.isVisible()
             assert card.isAncestorOf(field) and card.isAncestorOf(mode)
             assert [label.text() for label in card.findChildren(QLabel) if label.text() == title] == [title]
-            add = next(button for button in card.findChildren(QPushButton) if button.accessibleName() == f'添加{title}条件')
-            assert add.isVisible() and card.rect().contains(add.mapTo(card, add.rect().bottomRight()))
+            buttons = {button.accessibleName(): button for button in card.findChildren(QPushButton)}
+            for name in (f'添加{title}条件', f'新增{title}组', f'{title}组匹配方式'):
+                button = buttons[name]
+                assert button.isVisible() and card.rect().contains(button.mapTo(card, button.rect().bottomRight()))
         first, second = panel.condition_rows["include", 0, 0], panel.condition_rows["include", 0, 1]
         assert first.geometry().bottom() < second.y()
         assert first.width() == second.width()

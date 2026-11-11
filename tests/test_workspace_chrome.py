@@ -67,6 +67,7 @@ def test_sidebars_can_be_restored_from_header_in_focus_mode(window, app):
 def test_startup_recovers_legacy_collapsed_sidebars(library, app, saved):
     paths, store, _ = library
     store.set_setting("ui.root_splitter_sizes", saved)
+    store.set_setting("ui.navigation_tab", "1")
     w = MainWindow(paths=paths, store=store)
     try:
         w.resize(1500, 900)

@@ -72,17 +72,28 @@ def test_picker_keyboard_requires_activation_and_escape_keeps_context(window, ap
     pid, node, _ = make_project(w)
     chrome = w.workspace_chrome
     chrome.open_library()
-    chrome.open_project_picker()
+    tabs = chrome.navigation_tabs
+    tab_bar = tabs.tabBar()
+    assert chrome.project_button.isHidden()
+    assert tabs.currentIndex() == 0 and tabs.tabText(1) == '项目 ▾'
+    QTest.mouseClick(tab_bar, Qt.MouseButton.LeftButton, pos=tab_bar.tabRect(1).center())
+    assert chrome.project_picker.isVisible() and chrome.library_button.text() == '关闭'
+    assert tabs.currentIndex() == 0 and w.collection_tree.isVisible()
     w.temp_project_list.setCurrentItem(project_item(w, pid))
     assert w.current_creative_project_id is None
     QTest.keyClick(w.temp_project_list, Qt.Key.Key_Escape)
     assert not chrome.project_picker.isVisible()
     assert w.current_creative_project_id is None
-    chrome.open_project_picker()
+    assert tabs.currentIndex() == 0 and w.collection_tree.isVisible()
+    tab_bar.setFocus()
+    QTest.keyClick(tab_bar, Qt.Key.Key_Right)
+    assert chrome.project_picker.isVisible()
     w.temp_project_list.setCurrentItem(project_item(w, pid))
     QTest.keyClick(w.temp_project_list, Qt.Key.Key_Return)
     assert w.current_creative_project_id == pid
     assert not chrome.project_picker.isVisible()
+    assert chrome.project_button.isVisible()
+    assert tabs.currentIndex() == 1 and tabs.tabText(1) == '项目' and w.creative_node_tree.isVisible()
     assert w.current_creative_node_id == node.id
     assert w.center_result_stack.currentWidget() is w.creative_workspace.planning_scroll
     chrome.open_project_picker()
@@ -90,6 +101,7 @@ def test_picker_keyboard_requires_activation_and_escape_keeps_context(window, ap
     assert w.current_creative_project_id is None
     assert w.current_creative_node_id is None
     assert w.center_result_stack.currentWidget() is w.grid_view
+    assert chrome.project_button.isHidden() and tabs.currentIndex() == 0
     assert not chrome.stage_buttons[3].isEnabled()
 
 

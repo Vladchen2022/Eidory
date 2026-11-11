@@ -536,10 +536,11 @@ def test_two_filter_cards_contain_their_search_and_condition_controls(window):
             assert field.isVisible() and mode.isVisible()
             assert card.isAncestorOf(field) and card.isAncestorOf(mode)
             assert [label.text() for label in card.findChildren(QLabel) if label.text() == title] == [title]
-            buttons = {button.accessibleName(): button for button in card.findChildren(QPushButton)}
-            for name in (f'添加{title}条件', f'新增{title}组', f'{title}组匹配方式'):
+            buttons = {button.accessibleName() or button.text(): button for button in card.findChildren(QPushButton) if button.isVisible()}
+            for name in (f'{title}第 1 组：添加筛选项', f'新建{title}组', f'{title}第 1 组匹配方式'):
                 button = buttons[name]
                 assert button.isVisible() and card.rect().contains(button.mapTo(card, button.rect().bottomRight()))
+            assert buttons[f'新建{title}组'].mapTo(card, buttons[f'新建{title}组'].rect().topLeft()).y() > panel.section_scrolls[section].geometry().bottom()
         first, second = panel.condition_rows["include", 0, 0], panel.condition_rows["include", 0, 1]
         assert first.geometry().bottom() < second.y()
         assert first.width() == second.width()
@@ -550,15 +551,19 @@ def test_two_filter_cards_contain_their_search_and_condition_controls(window):
         for slider in panel.strength_sliders.values():
             assert slider.isVisible() and slider.width() >= 80
             assert slider.geometry().right() < slider.parentWidget().width()
-        assert panel.height() <= 230
+        # The new-group action takes one footer row below the conditions.
+        assert panel.height() <= 265
 
 
 def test_five_condition_rows_grow_and_shrink_without_padding_empty_exclusion_box(window):
     panel = window.filter_panel
     window.resize(1400, 900)
+    # Quick search is independent of grouped rules, even when it has a value.
+    panel.set_plan(FilterPlan(quick_exclude=SearchFilter("filename", "blue")), force=True)
     QTest.qWait(50)
     assert all(box.isVisible() for box in panel.section_boxes.values())
     assert not panel.section_scrolls['exclude'].isVisible()
+    assert not any(footer.isVisible() for footer in panel.section_footers.values())
     empty_right_height = panel.section_boxes["exclude"].height()
     conditions = tuple(SearchFilter("semantic", f"condition {index}", 50) for index in range(5))
     panel.set_plan(FilterPlan((FilterGroup(conditions),)), force=True)
@@ -567,6 +572,8 @@ def test_five_condition_rows_grow_and_shrink_without_padding_empty_exclusion_box
     assert len(panel.condition_rows) == 5
     assert panel.section_scrolls["include"].verticalScrollBar().maximum() == 0
     assert panel.section_boxes["exclude"].height() == empty_right_height
+    assert panel.section_footers['include'].isVisible()
+    assert not panel.section_footers['exclude'].isVisible()
     for _ in range(4):
         panel.remove_condition("include", 0, 1)
     QTest.qWait(50)
@@ -575,7 +582,10 @@ def test_five_condition_rows_grow_and_shrink_without_padding_empty_exclusion_box
     panel.put_condition("exclude", 0, RED)
     assert panel.draft.exclude[0].filters == (RED,)
     assert panel.section_boxes["exclude"].isAncestorOf(panel.condition_rows["exclude", 0, 0])
+    panel.section_footers['exclude'].findChild(QPushButton).click()
+    assert panel.draft.exclude == (FilterGroup((RED,)), FilterGroup())
     panel.remove_condition("exclude", 0, 0)
     QTest.qWait(50)
     assert panel.section_boxes["exclude"].isVisible()
+    assert not panel.section_footers['exclude'].isVisible()
     assert panel.section_boxes["exclude"].height() == empty_right_height

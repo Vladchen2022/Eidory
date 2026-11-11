@@ -235,6 +235,7 @@ class FilterPanel(QWidget):
         self.section_headers: dict[str, WrappingLayout] = {}
         self.section_scrolls: dict[str, QScrollArea] = {}
         self.section_layouts: dict[str, QVBoxLayout] = {}
+        self.section_footers: dict[str, QWidget] = {}
         self.condition_rows: dict[tuple[str, int, int], QWidget] = {}
         self._context_actions = []
         set_theme_style(self, """
@@ -248,6 +249,7 @@ class FilterPanel(QWidget):
                 background: @raised@; border: 1px solid @border@; border-radius: 8px;
             }
             QWidget#filterSectionHeader, QWidget#filterSectionContent { background: transparent; }
+            QWidget#filterGroupFooter { background: transparent; border-top: 1px solid @border@; }
             QWidget#includeFilterBox QLabel, QWidget#excludeFilterBox QLabel { background: transparent; }
             QWidget#filterCondition { background: transparent; border: none; border-radius: 4px; }
             QWidget#filterCondition QPushButton { border: none; background: transparent; padding: 2px 3px; }
@@ -330,11 +332,23 @@ class FilterPanel(QWidget):
             rows.setAlignment(Qt.AlignmentFlag.AlignTop)
             scroll.setWidget(content)
             layout.addWidget(scroll)
+
+            footer = QWidget()
+            footer.setObjectName("filterGroupFooter")
+            footer_row = QHBoxLayout(footer)
+            footer_row.setContentsMargins(0, 5, 0, 0)
+            footer_row.addStretch(1)
+            add_group = QPushButton(f"新建{title}组")
+            add_group.setToolTip("添加一组独立的排除条件" if section == "exclude" else "添加一组独立的保留条件")
+            add_group.clicked.connect(lambda checked=False, side=section: self.add_group(side))
+            footer_row.addWidget(add_group)
+            layout.addWidget(footer)
             columns.addWidget(box, 1, Qt.AlignmentFlag.AlignTop)
             self.section_boxes[section] = box
             self.section_headers[section] = header_layout
             self.section_scrolls[section] = scroll
             self.section_layouts[section] = rows
+            self.section_footers[section] = footer
         outer.addLayout(columns)
         self._layout_timer = QTimer(self)
         self._layout_timer.setSingleShot(True)
@@ -514,13 +528,16 @@ class FilterPanel(QWidget):
         for section in ("include", "exclude"):
             self._clear_layout(self.section_headers[section])
             self._clear_layout(self.section_layouts[section])
-            for index, group in enumerate(getattr(self.draft, section) or (FilterGroup(),)):
-                self._render_group(section, index, group)
+            groups = self._groups(section)
+            show_groups = any(group.filters for group in groups)
+            self.section_footers[section].setVisible(show_groups)
+            for index, group in enumerate(groups):
+                self._render_group(section, index, group, show_groups=show_groups)
         self._reflow_conditions()
         self._layout_timer.start(0)
         self._update_status()
 
-    def _render_group(self, section, index, group):
+    def _render_group(self, section, index, group, *, show_groups):
         rows = self.section_layouts[section]
         if index == 0:
             header = self.section_headers[section]
@@ -530,12 +547,28 @@ class FilterPanel(QWidget):
             header = WrappingLayout(header_widget, spacing=5)
             rows.addWidget(header_widget)
         title = "保留" if section == "include" else "排除"
-        grouped = len(self._groups(section)) > 1
-        if grouped:
+        if show_groups:
             caption = QLabel(f"第 {index + 1} 组")
             caption.setProperty("role", "muted")
             header.addWidget(caption)
-        group_title = f"{title}第 {index + 1} 组" if grouped else title + "组"
+        group_title = f"{title}第 {index + 1} 组" if show_groups else title + "组"
+        if group.filters:
+            header.addWidget(self._match_mode_button(section, index, group, group_title))
+        add = QPushButton("添加筛选项…")
+        add.setAccessibleName(f"{group_title}：添加筛选项" if show_groups else f"{title}：添加筛选项")
+        add.clicked.connect(lambda checked=False, s=section, i=index: self.edit_condition(s, i))
+        header.addWidget(add)
+        if show_groups:
+            remove = QPushButton("×")
+            remove.setFixedWidth(22)
+            remove.setAccessibleName("删除" + group_title)
+            remove.setToolTip("删除本组条件")
+            remove.clicked.connect(lambda checked=False, s=section, i=index: self.remove_group(s, i))
+            header.addWidget(remove)
+        for ci, condition in enumerate(group.filters):
+            self._render_condition(rows, section, index, ci, condition, group_title)
+
+    def _match_mode_button(self, section, index, group, group_title):
         mode = QPushButton("任一满足" if group.match_mode == "any" else "全部满足")
         mode.setObjectName("filterGroupMatch")
         mode.setAccessibleName(group_title + "匹配方式")
@@ -549,71 +582,55 @@ class FilterPanel(QWidget):
             action.setChecked(group.match_mode == value)
             action.triggered.connect(lambda checked=False, s=section, i=index, m=value: self.set_group_mode(s, i, m))
         mode.setMenu(mode_menu)
-        header.addWidget(mode)
-        add = QPushButton("＋ 条件")
-        add.setAccessibleName("添加" + (group_title if index else title) + "条件")
-        add.clicked.connect(lambda checked=False, s=section, i=index: self.edit_condition(s, i))
-        header.addWidget(add)
-        if index == 0:
-            add_group = QPushButton("再排除一组条件" if section == "exclude" else "再增加一组条件")
-            add_group.setAccessibleName("新增" + title + "组")
-            add_group.setToolTip("增加一组独立排除条件，各组分别排除" if section == "exclude" else "增加一组保留条件，合并各组命中结果")
-            add_group.clicked.connect(lambda checked=False, s=section: self.add_group(s))
-            header.addWidget(add_group)
-        remove = QPushButton("×")
-        remove.setFixedWidth(22)
-        remove.setAccessibleName("删除" + group_title)
-        remove.setToolTip("删除本组条件")
-        remove.clicked.connect(lambda checked=False, s=section, i=index: self.remove_group(s, i))
-        remove.setVisible(bool(group.filters) or grouped)
-        header.addWidget(remove)
-        for ci, condition in enumerate(group.filters):
-            row_widget = QWidget()
-            row_widget.setObjectName("filterCondition")
-            row_widget.setFixedHeight(30)
-            row_layout = QHBoxLayout(row_widget)
-            row_layout.setContentsMargins(4, 0, 2, 0)
-            row_layout.setSpacing(4)
-            if condition.kind == "color":
-                swatch = QLabel()
-                swatch.setFixedSize(12, 12)
-                swatch.setStyleSheet(f"background: {QColor(*condition.value).name()}; border-radius: 2px;")
-                row_layout.addWidget(swatch)
-            text = self.label_for(condition)
-            edit = ConditionNameButton(text)
-            edit.setObjectName("filterConditionName")
-            edit.setMinimumWidth(24)
-            edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            edit.setToolTip(text + "\n点击编辑此条件")
-            edit.clicked.connect(lambda checked=False, s=section, i=index, c=ci: self.edit_condition(s, i, c))
-            row_layout.addWidget(edit, 3)
-            if condition.kind in SCORED_FILTER_KINDS:
-                row_layout.addWidget(QLabel("宽松"))
-                slider = QSlider(Qt.Orientation.Horizontal)
-                slider.setRange(0, 100)
-                slider.setMinimumWidth(80)
-                slider.setMaximumWidth(220)
-                slider.setValue(condition.score_threshold or 0)
-                slider.setAccessibleName(f"{group_title if grouped else title} · {text} · 匹配强度")
-                slider.setProperty("filterSection", section)
-                self.strength_sliders[section, index, ci] = slider
-                row_layout.addWidget(slider, 2)
-                row_layout.addWidget(QLabel("严格"))
-                number = QLabel(str(slider.value()))
-                number.setFixedWidth(24)
-                number.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                row_layout.addWidget(number)
-                slider.valueChanged.connect(lambda value, label=number: label.setText(str(value)))
-                slider.valueChanged.connect(lambda value, s=section, i=index, c=ci: self._change_strength(s, i, c, value))
-                slider.sliderReleased.connect(self.strengthFinished)
-                slider.setEnabled(not self._busy)
-            close = QPushButton("×")
-            close.setFixedWidth(20)
-            close.setAccessibleName("移除" + text)
-            close.clicked.connect(lambda checked=False, s=section, i=index, c=ci: self.remove_condition(s, i, c))
-            row_layout.addWidget(close)
-            self.condition_rows[section, index, ci] = row_widget
-            rows.addWidget(row_widget)
+        return mode
+
+    def _render_condition(self, rows, section, index, ci, condition, group_title):
+        row_widget = QWidget()
+        row_widget.setObjectName("filterCondition")
+        row_widget.setFixedHeight(30)
+        row_layout = QHBoxLayout(row_widget)
+        row_layout.setContentsMargins(4, 0, 2, 0)
+        row_layout.setSpacing(4)
+        if condition.kind == "color":
+            swatch = QLabel()
+            swatch.setFixedSize(12, 12)
+            swatch.setStyleSheet(f"background: {QColor(*condition.value).name()}; border-radius: 2px;")
+            row_layout.addWidget(swatch)
+        text = self.label_for(condition)
+        edit = ConditionNameButton(text)
+        edit.setObjectName("filterConditionName")
+        edit.setMinimumWidth(24)
+        edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        edit.setToolTip(text + "\n点击编辑此条件")
+        edit.clicked.connect(lambda checked=False, s=section, i=index, c=ci: self.edit_condition(s, i, c))
+        row_layout.addWidget(edit, 3)
+        if condition.kind in SCORED_FILTER_KINDS:
+            row_layout.addWidget(QLabel("宽松"))
+            slider = QSlider(Qt.Orientation.Horizontal)
+            slider.setRange(0, 100)
+            slider.setMinimumWidth(80)
+            slider.setMaximumWidth(220)
+            slider.setValue(condition.score_threshold or 0)
+            slider.setAccessibleName(f"{group_title} · {text} · 匹配强度")
+            slider.setProperty("filterSection", section)
+            self.strength_sliders[section, index, ci] = slider
+            row_layout.addWidget(slider, 2)
+            row_layout.addWidget(QLabel("严格"))
+            number = QLabel(str(slider.value()))
+            number.setFixedWidth(24)
+            number.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            row_layout.addWidget(number)
+            slider.valueChanged.connect(lambda value, label=number: label.setText(str(value)))
+            slider.valueChanged.connect(lambda value, s=section, i=index, c=ci: self._change_strength(s, i, c, value))
+            slider.sliderReleased.connect(self.strengthFinished)
+            slider.setEnabled(not self._busy)
+        close = QPushButton("×")
+        close.setFixedWidth(20)
+        close.setAccessibleName("移除" + text)
+        close.clicked.connect(lambda checked=False, s=section, i=index, c=ci: self.remove_condition(s, i, c))
+        row_layout.addWidget(close)
+        self.condition_rows[section, index, ci] = row_widget
+        rows.addWidget(row_widget)
 
     def _change_strength(self, section, index, condition_index, value):
         groups = self._groups(section)
@@ -626,7 +643,7 @@ class FilterPanel(QWidget):
 
     def _groups(self, section):
         groups = list(getattr(self.draft, section))
-        return groups or [FilterGroup()]
+        return groups if any(group.filters for group in groups) else groups[:1] or [FilterGroup()]
 
     def _set_groups(self, section, groups):
         self.strengthFinished.emit()
@@ -637,8 +654,13 @@ class FilterPanel(QWidget):
 
     def add_group(self, section):
         groups = self._groups(section)
+        if not any(group.filters for group in groups):
+            return
         groups.append(FilterGroup())
         self._set_groups(section, groups)
+        scroll = self.section_scrolls[section]
+        bar = scroll.verticalScrollBar()
+        QTimer.singleShot(0, scroll, lambda: bar.setValue(bar.maximum()))
 
     def remove_group(self, section, index):
         groups = self._groups(section)

@@ -186,8 +186,9 @@ class SimpleSearch(QObject):
         result, plan = w.current_chain_result, w.filter_workflow.plan()
         matches = {f: {im.id for im in threshold_matches(f, raw)} for f, raw in result.filter_matches.items()}
         base = {im.id for im in result.ranked_scope_images or ()}
+        overview = next(iter(result.reference_matches), None)
         def count(candidate):
-            keep, exclude = matching_plan_ids(candidate, matches, base)
+            keep, exclude = matching_plan_ids(candidate, matches, base, reference_matches=result.reference_matches)
             return len(keep - exclude - w.result_excluded_image_ids - w.result_excluded_collection_image_ids)
         options = []
         for section in ('include', 'exclude'):
@@ -198,6 +199,8 @@ class SimpleSearch(QObject):
                 options.append((n, f'清除「{w._filter_label(condition)}」 · 可保留 {n} 张', candidate))
             for gi, group in enumerate(getattr(plan, section)):
                 for fi, condition in enumerate(group.filters):
+                    if section == 'include' and condition == overview:
+                        continue
                     groups = list(getattr(plan, section))
                     groups[gi] = replace(group, filters=tuple(f for j, f in enumerate(group.filters) if j != fi))
                     candidate = replace(plan, **{section: tuple(groups)})

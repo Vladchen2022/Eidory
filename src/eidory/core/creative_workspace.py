@@ -43,7 +43,8 @@ class CreativeWorkspaceStore:
                          (note, overview, now, node.id))
             conn.execute("UPDATE creative_node_workflow SET search_json='' WHERE node_id=?", (node.id,))
             ProjectStateStore(self.store).update_search_targets(
-                node.id, conn=conn, phrases={'primary': overview, 'values': details, 'removed': [], 'manual': []})
+                node.id, conn=conn, phrases={'primary': overview, 'primary_origin': 'ai',
+                                            'values': details, 'removed': [], 'manual': []})
             conn.execute('UPDATE creative_projects SET updated_at=? WHERE id=?', (now, node.project_id))
         return True
 

@@ -53,7 +53,8 @@ def test_project_start_installs_editable_notes_and_search_terms_for_the_chosen_t
     for node in children:
         if node.id not in edited:
             assert node.note == f'旧实验室里的{node.title}设定'
-            assert flow.search_phrases.values(node.id)[0] == [f'维修站的{node.title}全景', '维修站的落地灯', '维修站地面走线']
+            overview = node.note if node.title == '地点' else f'维修站的{node.title}全景'
+            assert flow.search_phrases.values(node.id)[0] == [overview, '维修站的落地灯', '维修站地面走线']
     target = next(node for node in children if node.id not in edited)
     flow.select_node(target.id)
     flow.show_planning()
@@ -61,4 +62,5 @@ def test_project_start_installs_editable_notes_and_search_terms_for_the_chosen_t
     assert not w.creative_node_note_input.isReadOnly()
     flow.document_search.click()
     w._poll_events()
-    assert w.filter_workflow.plan().positive_filters[0].value == f'维修站的{target.title}全景'
+    expected = target.note if target.title == '地点' else f'维修站的{target.title}全景'
+    assert w.filter_workflow.plan().positive_filters[0].value == expected

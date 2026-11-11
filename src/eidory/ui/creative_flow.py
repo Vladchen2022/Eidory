@@ -1187,7 +1187,9 @@ class CreativeFlow(QObject):
             target = self.w.workflow_upgrade.result_mode.currentData()
             if self.is_document_search() and not self.search_options.isChecked():
                 source = '关键词' if phrases else '正文'
-                self.search_context.setText(f'按「{node.title}」{source}匹配 · {len(self.w.grid_view._images)} 张')
+                count = len(self.w.grid_view._images)
+                self.search_context.setText(f'按「{node.title}」{source}匹配 · {count} 张' if count or not phrases
+                                            else '没有足够相关的参考图，可以返回构思调整关键词。')
             elif target and target != '__toolbar__':
                 self.search_context.setText(f'仅看「{target}」 · {len(self.w.grid_view._images)} 张')
             else:

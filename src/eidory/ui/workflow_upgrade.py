@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog
 
 from eidory.core.project_state import ProjectStateStore, REFERENCE_STATUSES, PURPOSES, capture_project
 from eidory.core.search_targets import resolved_targets, target_signature
-from eidory.core.filter_engine import rank_phrase_results, threshold_matches
+from eidory.core.filter_engine import rank_phrase_results, result_filter_matches
 from eidory.ui.wrapping_layout import WrappingLayout
 
 
@@ -256,15 +256,23 @@ class WorkflowUpgrade(QObject):
         allowed = {im.id for im in self.w.current_chain_filtered_images}
         self.match_badges = {}
         self.match_ids = {}
+        self.match_reasons = {}
+        self.match_result = result
         for f in result.evaluated_plan.positive_filters if result.evaluated_plan else ():
             if f.kind != 'semantic':
                 continue
-            ids = {im.id for im in threshold_matches(f, result.filter_matches.get(f, ()))} & allowed
             key = str(f.value)
+            matches = [im for im in result_filter_matches(result, f) if im.id in allowed]
+            ids = {im.id for im in matches}
             self.match_ids[key] = ids
             self.result_mode.addItem(f'{key[:32]} · {len(ids)} 张', key)
-            for image_id in ids:
-                self.match_badges.setdefault(image_id, []).append('命中：'+key[:20])
+            for im in matches:
+                self.match_reasons.setdefault(im.id, {})[key] = im.score
+        badge_prefix = '相关：' if result.reference_matches else '命中：'
+        for image_id, reasons in self.match_reasons.items():
+            ordered = sorted(reasons.items(), key=lambda hit: (-(hit[1] or 0), hit[0]))
+            self.match_reasons[image_id] = ordered
+            self.match_badges[image_id] = [badge_prefix + key[:20] for key, _ in ordered]
         # Folder/tag/size filters have no recommendation rank to choose from.
         if not self.match_ids:
             current = '__toolbar__'
@@ -272,6 +280,9 @@ class WorkflowUpgrade(QObject):
         self.result_mode.blockSignals(False)
         self.display_results()
         self.refresh()
+
+    def semantic_reasons(self, image_id, result):
+        return self.match_reasons.get(image_id, ()) if getattr(self, 'match_result', None) is result else ()
 
     def request_toolbar_sort(self):
         self._toolbar_sort_requested = True
@@ -309,7 +320,9 @@ class WorkflowUpgrade(QObject):
         scores = {}
         if target and target != '__toolbar__':
             images = [im for im in images if im.id in self.match_ids.get(target, set())]
-            scores = {im.id: im.score for f, matches in self.w.current_chain_result.filter_matches.items() if str(f.value) == target for im in matches}
+            scores = {im.id: im.score for f in self.w.current_chain_result.evaluated_plan.positive_filters
+                      if f.kind == 'semantic' and str(f.value) == target
+                      for im in result_filter_matches(self.w.current_chain_result, f)}
         if toolbar_order:
             if scores and self.w.current_sort_key == 'score':
                 images = [replace(im, score=scores.get(im.id)) for im in images]
@@ -318,9 +331,7 @@ class WorkflowUpgrade(QObject):
             images = sorted(images, key=lambda im: (-(scores.get(im.id) or 0), im.id))
         else:
             result = self.w.current_chain_result
-            flow = self.w.creative_flow
-            phrases = flow.cw.active_search_names if flow.is_document_search() and flow.cw.search_source == 'phrases' else []
-            images = rank_phrase_results(images, result, phrases)
+            images = rank_phrase_results(images, result)
         if not toolbar_order and hasattr(self.w, "simple_search"):
             images = self.w.simple_search.sort(images)
         badges = self.w.store.creative_node_image_badges(self.w.current_creative_project_id) if self.w.current_creative_project_id else {}
@@ -330,7 +341,9 @@ class WorkflowUpgrade(QObject):
             badges.setdefault(image_id, []).extend(reasons)
         self.w.grid_view.set_images(images, badges_by_image_id=badges)
         self.w.grid_view.select_image_ids(selected)
-        self.result_hint.setText(f'当前视图 {len(images)} 张 · 分别检索，合并去重；命中标记不代表识别概率')
+        guidance = ('总体场景优先；细节图也须与总体场景相关' if self.w.current_chain_result.reference_matches
+                    else '分别检索，合并去重')
+        self.result_hint.setText(f'当前视图 {len(images)} 张 · {guidance}')
         if hasattr(self.w, 'creative_flow'):
             self.w.creative_flow.refresh_search_status()
 

@@ -2,7 +2,9 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QInputDialog, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
 
 from eidory.core.creative_entries import name_key
-from eidory.core.search_targets import MAX_SEARCH_PHRASES, clean_search_phrases, node_phrase_state
+from eidory.core.search_targets import (
+    MAX_SEARCH_PHRASES, clean_search_phrases, node_phrase_state, search_phrase_fits_role, search_phrase_node_scope,
+)
 from eidory.ui.edit_history import undoable
 from eidory.ui.wrapping_layout import WrappingLayout
 
@@ -72,7 +74,12 @@ class NodeSearchPhrases(QWidget):
     def state(self, node, note=None):
         if note is None:
             note = self.flow.planning_note(node)
-        return node_phrase_state(self.w.workflow_upgrade.state.options(node.id), note, fallback=node.title)
+        role, _ = self.role(node)
+        return node_phrase_state(self.w.workflow_upgrade.state.options(node.id), note, fallback=node.title,
+                                 role=role, base_query=node.search_query)
+
+    def role(self, node):
+        return search_phrase_node_scope(node.title, self.w._creative_node_path_text(node.id))
 
     def refresh(self, node):
         self.setVisible(bool(node))
@@ -90,11 +97,13 @@ class NodeSearchPhrases(QWidget):
         busy = self.pending and self.pending[0] == node.id
         self.suggest.setText('正在追加…' if busy and not self.pending[2] else 'AI 追加关键词')
         self.regenerate.setText('正在重新生成…' if busy and self.pending[2] else '重新生成关键词')
-        if self.rendered == (node.id, state.queries):
+        if self.rendered == (node.id, state):
             return
-        self.rendered = (node.id, state.queries)
+        self.rendered = (node.id, state)
         self.hint.setText('总体词固定排第一，参与每次搜图。点词可改，点 × 移除其他词。' if state.primary
                           else '写下构思后会提取首条总体词，也可以点击「总体」手动填写。')
+        if state.inactive:
+            self.hint.setText(self.hint.text() + f' 有 {len(state.inactive)} 条旧 AI 词超出节点范围，已跳过。')
         chips = self.chips.layout()
         while chips.count():
             widget = chips.takeAt(0).widget()
@@ -113,9 +122,10 @@ class NodeSearchPhrases(QWidget):
             row.setContentsMargins(0, 0, 0, 0)
             row.setSpacing(2)
             edit = QPushButton(phrase)
-            edit.setText(edit.fontMetrics().elidedText(phrase, Qt.TextElideMode.ElideRight, 240))
-            edit.setAccessibleName(phrase)
-            edit.setToolTip(phrase)
+            caption = ('已跳过 · ' if phrase in state.inactive else '') + phrase
+            edit.setText(edit.fontMetrics().elidedText(caption, Qt.TextElideMode.ElideRight, 240))
+            edit.setAccessibleName(caption)
+            edit.setToolTip(caption)
             edit.clicked.connect(lambda _, value=phrase: self.edit(value))
             row.addWidget(edit)
             remove = QPushButton('×')
@@ -174,10 +184,13 @@ class NodeSearchPhrases(QWidget):
     def save(self, node, values, removed, *, primary=None, manual=None):
         state = self.state(node)
         detail_keys = {name_key(value) for value in values}
+        fields = {'values': list(values), 'removed': sorted(removed),
+                  'primary': state.fixed if primary is None else primary,
+                  'manual': sorted((state.manual if manual is None else manual) & detail_keys)}
+        if primary is not None:
+            fields['primary_origin'] = 'manual'
         self.w.workflow_upgrade.state.update_search_targets(
-            node.id, phrases={'values': list(values), 'removed': sorted(removed),
-                              'primary': state.fixed if primary is None else primary,
-                              'manual': sorted((state.manual if manual is None else manual) & detail_keys)})
+            node.id, phrases=fields)
         self.flow.cw.invalidate_entry_search(node.id)
         self.flow.refresh()
 
@@ -245,6 +258,7 @@ class NodeSearchPhrases(QWidget):
         language = w.current_language
         state = self.state(node, note)
         existing = [*state.queries, *self.alternates]
+        node_path = w._creative_node_path_text(node.id)
         self.pending = (node.id, state, regenerate)
         self.refresh(node)
         self.message('')
@@ -252,7 +266,7 @@ class NodeSearchPhrases(QWidget):
         def work():
             try:
                 result = provider.suggest_node_search_phrases(
-                    node_title=node.title, note=note, imagination_level=imagination,
+                    node_title=node.title, node_path=node_path, note=note, imagination_level=imagination,
                     existing=existing, removed=state.removed, regenerate=regenerate, language=language)
             except Exception as error:
                 result = error
@@ -293,8 +307,10 @@ class NodeSearchPhrases(QWidget):
         # Reuse search phrases supplied with accepted writing suggestions.
         # Explicit AI suggestions use this same merge after their task returns.
         state = self.state(node)
-        blocked = {name_key(value) for value in state.queries} | state.removed
-        additions = [value for value in clean_search_phrases(suggestions) if name_key(value) not in blocked]
+        blocked = {name_key(value) for value in (state.primary, *state.details)} | state.removed
+        role, _ = self.role(node)
+        additions = [value for value in clean_search_phrases(suggestions)
+                     if name_key(value) not in blocked and search_phrase_fits_role(value, role)]
         if not additions:
             if report_empty:
                 self.message('没有新的关键词建议。')

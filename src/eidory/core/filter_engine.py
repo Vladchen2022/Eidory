@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 from collections.abc import Sequence
+from math import ceil, isfinite
+
+import numpy as np
 
 from eidory.core.media_types import SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_VIDEO_EXTENSIONS
 from eidory.core.metadata_store import MetadataStore
@@ -59,21 +62,68 @@ def threshold_matches(condition: SearchFilter, images: Sequence[ImageItem]) -> l
     return [image for image in images if image.score is not None and image.score >= threshold]
 
 
-def rank_phrase_results(images, result, phrases):
+def _reference_tail(images, fraction, score_floor, *, small_scope_allowance):
+    scores = np.asarray([im.score for im in images if im.score is not None], dtype=np.float32)
+    scores = scores[np.isfinite(scores)]
+    if not scores.size:
+        return ()
+    # Use the strong end of each term's own score distribution. A midpoint
+    # between its best and worst images admits thousands of weak candidates.
+    count = max(ceil(len(scores) * fraction), min(small_scope_allowance, ceil(len(scores) * .20)))
+    kth = len(scores) - count
+    cutoff = max(score_floor, float(np.partition(scores, kth)[kth]))
+    # Scores originate in the float32 vector index. Preserve exact boundary
+    # membership when other SearchService implementations return Python floats.
+    return tuple(im for im in images if im.score is not None and isfinite(im.score) and im.score + 1e-7 >= cutoff)
+
+
+def _reference_matches(plan, raw_matches, queries):
+    if not queries:
+        return {}
+    # Only the node's reference group uses this policy. Independent filters and
+    # exclusions still obey their own strengths and AND/OR rules.
+    filters = {}
+    for group in plan.include:
+        by_term = {f.value: f for f in group.filters if f.kind == 'semantic'}
+        if queries[0] in by_term:
+            filters = by_term
+            break
+    if not filters:
+        return {}
+    overview = filters[queries[0]]
+    context_ids = {im.id for im in _reference_tail(raw_matches[overview], .10, .20, small_scope_allowance=6)}
+    matches = {}
+    for query in queries:
+        if (condition := filters.get(query)) is None:
+            continue
+        strength = 50 if condition.score_threshold is None else max(0, min(100, condition.score_threshold))
+        fraction = .04 * .2 ** (strength / 50)
+        allowance = max(1, ceil(8 * (1 - strength / 100)))
+        candidates = _reference_tail(raw_matches[condition], fraction, .22, small_scope_allowance=allowance)
+        matches[condition] = (candidates if condition == overview else
+                              tuple(im for im in candidates if im.id in context_ids))
+    return matches
+
+
+def result_filter_matches(result, condition):
+    if condition in result.reference_matches:
+        return result.reference_matches[condition]
+    return threshold_matches(condition, result.filter_matches.get(condition, ()))
+
+
+def rank_phrase_results(images, result):
     ranked = result.ranked_scope_images or images
-    if phrases and result.evaluated_plan:
-        filters = {f.value: f for f in result.evaluated_plan.positive_filters if f.kind == 'semantic'}
-        preferred = filters.get(phrases[0])
-    else:
-        preferred = None
-    if preferred is not None:
-        visible = {im.id for im in images}
-        matches = {
-            filters[phrase]: [im for im in threshold_matches(
-                filters[phrase], result.filter_matches.get(filters[phrase], ())) if im.id in visible]
-            for phrase in phrases if phrase in filters
-        }
-        ranked = balanced_rank(ranked, matches, matches, preferred=preferred)
+    primary = next(iter(result.reference_matches.values()), ())
+    if result.reference_matches:
+        scene = {im.id: im.score for im in primary}
+        details = {}
+        for matches in tuple(result.reference_matches.values())[1:]:
+            for im in matches:
+                details[im.id] = max(details.get(im.id, 0), im.score)
+        ordered = sorted(images, key=lambda im: (0, -scene[im.id], im.id) if im.id in scene else
+                         (1, -details[im.id], im.id) if im.id in details else (2, 0, im.id))
+        return [replace(im, score=max(scene.get(im.id, 0), details.get(im.id, 0)))
+                if im.id in scene or im.id in details else im for im in ordered]
     ranks = {im.id: i for i, im in enumerate(ranked)}
     return sorted(images, key=lambda im: ranks.get(im.id, len(ranks)))
 
@@ -87,9 +137,11 @@ def same_filter_criteria(first: FilterPlan | None, second: FilterPlan) -> bool:
     return first is not None and criteria(first) == criteria(second)
 
 
-def matching_plan_ids(plan, matches, base_ids):
+def matching_plan_ids(plan, matches, base_ids, *, reference_matches=None):
     includes = [group for group in plan.include if group.filters]
-    positive = set().union(*(matching_group_ids(g, matches) for g in includes)) if includes else set(base_ids)
+    reference_ids = {condition: {im.id for im in images} for condition, images in (reference_matches or {}).items()}
+    include_matches = matches | reference_ids
+    positive = set().union(*(matching_group_ids(g, include_matches) for g in includes)) if includes else set(base_ids)
     if plan.quick_include:
         positive &= matches[plan.quick_include]
     excluded = set().union(*(matching_group_ids(g, matches) for g in plan.exclude))
@@ -105,9 +157,13 @@ def rethreshold_result(result: SearchChainResult, plan: FilterPlan) -> SearchCha
     raw = {(f.kind, f.value): images for f, images in result.filter_matches.items()}
     raw_matches = {f: raw[(f.kind, f.value)] for f in (*plan.positive_filters, *plan.negative_filters)}
     matches = {f: {im.id for im in threshold_matches(f, images)} for f, images in raw_matches.items()}
-    positive_ids, excluded_ids = matching_plan_ids(plan, matches, (im.id for im in result.ranked_scope_images))
-    return replace(result, images=[im for im in result.ranked_scope_images if im.id in positive_ids],
-                   excluded_image_ids=frozenset(excluded_ids), filter_matches=raw_matches, evaluated_plan=plan)
+    reference = _reference_matches(plan, raw_matches, result.reference_queries)
+    positive_ids, excluded_ids = matching_plan_ids(
+        plan, matches, (im.id for im in result.ranked_scope_images), reference_matches=reference)
+    updated = replace(result, images=[im for im in result.ranked_scope_images if im.id in positive_ids],
+                   excluded_image_ids=frozenset(excluded_ids), filter_matches=raw_matches, evaluated_plan=plan,
+                   reference_matches=reference)
+    return replace(updated, images=rank_phrase_results(updated.images, updated)) if reference else updated
 
 
 def refresh_annotation_matches(result: SearchChainResult, annotated_ids: set[int]) -> SearchChainResult:
@@ -129,7 +185,7 @@ class FilterEngine:
         self.store = store
         self.search_service = search_service
 
-    def evaluate(self, plan: FilterPlan, base_images: Sequence[ImageItem]) -> SearchChainResult:
+    def evaluate(self, plan: FilterPlan, base_images: Sequence[ImageItem], *, reference_queries=()) -> SearchChainResult:
         base = list(base_images)
         base_ids = {image.id for image in base}
         raw_cache: dict[tuple[str, object], list[ImageItem]] = {}
@@ -191,7 +247,8 @@ class FilterEngine:
             raw_matches[condition] = tuple(found)
             matches[condition] = {im.id for im in threshold_matches(condition, found)}
 
-        positive_ids, excluded_ids = matching_plan_ids(plan, matches, base_ids)
+        reference = _reference_matches(plan, raw_matches, reference_queries)
+        positive_ids, excluded_ids = matching_plan_ids(plan, matches, base_ids, reference_matches=reference)
         ranked = base
         # Exclusion scores never replace positive ranking. Metadata-only filters
         # retain the base order, including an explicitly frozen result set.
@@ -202,9 +259,9 @@ class FilterEngine:
                 ranked = [*ranked_matches, *(replace(im, score=None) for im in base if im.id not in scored_ids)]
                 break
         scored = [f for f in plan.positive_filters if f.kind in {'semantic', 'similar', 'color'}]
-        if len(set(scored)) > 1:
+        if len(set(scored)) > 1 and not reference:
             ranked = balanced_rank(base, scored, raw_matches)
-        return SearchChainResult(
+        result = SearchChainResult(
             images=[im for im in ranked if im.id in positive_ids],
             excluded_image_ids=frozenset(excluded_ids),
             filters_applied=True,
@@ -212,8 +269,11 @@ class FilterEngine:
             scope_count=len(base_ids),
             evaluated_plan=plan,
             ranked_scope_images=tuple(ranked),
+            reference_queries=tuple(reference_queries),
+            reference_matches=reference,
             **stats,
         )
+        return replace(result, images=rank_phrase_results(result.images, result)) if reference else result
 
     @staticmethod
     def _matches_metadata(image: ImageItem, condition: SearchFilter) -> bool:

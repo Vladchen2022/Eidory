@@ -101,6 +101,8 @@ class SearchChainResult:
     # Full original scope in display rank order, before any strength cutoff.
     # Keep it so loosening a slider can restore previously hidden pictures.
     ranked_scope_images: tuple[ImageItem, ...] | None = None
+    reference_queries: tuple[str, ...] = ()
+    reference_matches: dict[SearchFilter, tuple[ImageItem, ...]] = field(default_factory=dict)
 
 
 VALID_FILTER_KINDS = {

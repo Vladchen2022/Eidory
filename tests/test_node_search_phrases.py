@@ -1,13 +1,14 @@
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from PySide6.QtWidgets import QInputDialog, QPushButton
 
-from eidory.core.filter_engine import rank_phrase_results
+from eidory.core.filter_engine import FilterEngine, rethreshold_result, result_filter_matches
 from eidory.core.llm_provider import LMStudioProvider
 from eidory.core.search_filters import FilterGroup, FilterPlan, SearchFilter
-from eidory.core.search_targets import MAX_SEARCH_PHRASES
+from eidory.core.search_targets import MAX_SEARCH_PHRASES, node_phrase_state
 from test_creative_flow import make_project
 from test_filter_workflow import app, library, window
 
@@ -46,6 +47,7 @@ def test_visible_phrases_override_the_body_and_reopen_with_the_same_query(window
     w._poll_events()
     assert [f.value for f in w.filter_workflow.plan().positive_filters] == expected
     assert w.creative_workspace.search_source == 'phrases'
+    assert w.current_chain_result.reference_queries == tuple(expected)
     assert flow.search_brief.toolTip() == '、'.join(expected)
 
     w.workspace_chrome.open_library()
@@ -63,23 +65,77 @@ def test_visible_phrases_override_the_body_and_reopen_with_the_same_query(window
     assert [f.value for f in w.filter_workflow.plan().positive_filters] == ['旧工作室全景']
 
 
-def test_phrase_search_prioritizes_the_scene_and_keeps_filtered_results():
+def test_phrase_search_requires_relevance_to_the_scene_and_never_pads_weak_matches(library):
     scene = SearchFilter('semantic', '旧工作室全景', 50)
     desk = SearchFilter('semantic', '旧木桌', 50)
-    cabinet = SearchFilter('semantic', '铁皮柜', 50)
-    wall = [SimpleNamespace(id=i, score=score) for i, score in enumerate(
-        (0.9, 0.8, 0.9, 0.85, 0.7, 0.1), 1)]
-    hidden = SimpleNamespace(id=7, score=0.95)
-    result = SimpleNamespace(
-        evaluated_plan=FilterPlan((FilterGroup((scene, desk, cabinet), 'any'),)),
-        filter_matches={scene: [hidden, wall[0], wall[1], wall[5]],
-                        desk: [wall[2], wall[5]], cabinet: [wall[3], wall[4], wall[5]]},
-        ranked_scope_images=wall,
-    )
-    ranked = rank_phrase_results(wall[:-1], result, [scene.value, desk.value, cabinet.value])
-    assert ranked[0].id == 1
-    assert {im.id for im in ranked[:4]} == {1, 2, 3, 4}
-    assert {im.id for im in ranked} == {1, 2, 3, 4, 5}
+    plan = FilterPlan((FilterGroup((scene, desk), 'any'),))
+    wall = [replace(library[2][0], id=i) for i in range(1, 501)]
+    scores = {scene.value: {1: .46, 2: .42, 3: .41, 4: .39, 5: .26}, desk.value: {5: .37, 6: .40}}
+
+    def semantic_search(query, **_):
+        images = sorted([replace(im, score=scores[query].get(im.id, .11 + im.id / 10000)) for im in wall],
+                        key=lambda im: -im.score)
+        return SimpleNamespace(images=images, searchable_count=len(images), candidate_limit=len(images))
+
+    engine = FilterEngine(library[1], SimpleNamespace(semantic_search=semantic_search))
+    assert 6 in {im.id for im in engine.evaluate(plan, wall).images}
+    result = engine.evaluate(plan, wall, reference_queries=(scene.value, desk.value))
+    assert [im.id for im in result.images] == [1, 2, 3, 4, 5]
+    assert [im.id for im in result_filter_matches(result, desk)] == [5]
+    assert result.images[-1].score == .37
+
+    strict = replace(plan, include=(FilterGroup((replace(scene, score_threshold=100), desk), 'any'),))
+    assert [im.id for im in rethreshold_result(result, strict).images] == [1, 5]
+    scores = {scene.value: {1: .19}, desk.value: {2: .21}}
+    assert not engine.evaluate(plan, wall, reference_queries=(scene.value, desk.value)).images
+
+
+def test_location_keywords_exclude_camera_directions_even_at_high_imagination():
+    provider = LMStudioProvider(model_name='fixture')
+    output = json.dumps({'phrases': ['广角畸变的实验室入口', '实验室的地下一层入口', '玻璃隔断的实验室观察走廊', '独立排风的试验分区']})
+    review = json.dumps({'checks': [{'index': i, 'focus': focus, 'keep': True} for i, focus in enumerate(
+        ['地下入口', '观察走廊', '试验分区'], 1)]})
+    with patch.object(provider, '_chat_completion', side_effect=[output, review]) as chat:
+        phrases = provider.suggest_node_search_phrases(node_title='维修站', node_path='项目 / 地点 / 维修站',
+            note='一间破旧实验室', imagination_level=93, existing=['破旧实验室全景'])
+    assert phrases == ['实验室的地下一层入口', '玻璃隔断的实验室观察走廊', '独立排风的试验分区']
+    assert '地点' == json.loads(chat.call_args_list[0].kwargs['messages'][1]['content'])['node_role']
+
+    stored = {'search_targets_json': json.dumps({'phrases': {'primary': '破旧实验室全景',
+                   'values': ['广角畸变的实验室入口', *phrases]}})}
+    location = node_phrase_state(stored, '', role='地点')
+    assert location.queries == ['破旧实验室全景', *phrases]
+    assert '广角畸变的实验室入口' in location.details
+    assert '广角畸变的实验室入口' in node_phrase_state(stored, '', role='构图').queries
+
+    note = '客厅一角被改造为工作区，保留了沙发和茶几。这是家，并非专业实验室。'
+    assert node_phrase_state(stored, note, role='地点', base_query='破旧实验室全景').primary == '客厅一角被改造为工作区'
+    payload = json.loads(stored['search_targets_json'])
+    payload['phrases']['primary_origin'] = 'manual'
+    stored['search_targets_json'] = json.dumps(payload)
+    assert node_phrase_state(stored, note, role='地点', base_query='破旧实验室全景').primary == '破旧实验室全景'
+
+
+def test_photo_details_only_show_terms_that_admitted_that_photo(window, library):
+    w = window
+    _, node, _ = make_project(w)
+    flow = w.creative_flow
+    flow.show_planning()
+    flow.search_phrases.save(node, ['观察走廊'], set(), primary='室内工作区')
+    pictures = library[2]
+
+    def semantic(query, **_):
+        scores = [.47, .16, .12, .11] if query == '室内工作区' else [.17, .52, .14, .10]
+        images = sorted([replace(im, score=score) for im, score in zip(pictures, scores)], key=lambda im: -im.score)
+        return SimpleNamespace(images=images, searchable_count=len(images), candidate_limit=len(images))
+
+    with patch.object(w.search_service, 'semantic_search', side_effect=semantic):
+        flow.document_search.click()
+        w._poll_events()
+    images = w.grid_view.images()
+    assert [image.id for image in images] == [pictures[0].id]
+    assert w._match_reason_text(images[0]) == '语义相关：室内工作区（0.4700）'
+    assert w.grid_view._badges_by_image_id[images[0].id] == ['相关：室内工作区']
 
 
 def test_ai_review_rejects_new_wording_for_the_same_subject():

@@ -3263,7 +3263,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         form.addRow("索引状态", self.embedding_label)
         form.addRow("AI 标签", self.ai_vision_detail_label)
         form.addRow("相似度", self.score_label)
-        form.addRow("命中原因", self.match_reason_label)
+        form.addRow("匹配依据", self.match_reason_label)
         form.addRow("", self.favorite_checkbox)
         form.addRow("创作节点", self.creative_selection_widget)
         form.addRow("批量标签", self.batch_tags_widget)
@@ -6996,6 +6996,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         revision = self.semantic_search_revision
         filters = tuple(self.search_filters)
         filter_plan = self.filter_workflow.plan()
+        flow = getattr(self, 'creative_flow', None)
+        reference_queries = (tuple(flow.cw.active_search_names or ())
+                             if flow and flow.is_document_search() and flow.cw.search_source == 'phrases' else ())
         folder_path_prefix = self._selected_folder_path_prefix()
         collection_id = self._selected_collection_id()
         virtual_filter = self._selected_virtual_filter()
@@ -7040,6 +7043,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                     base_image_ids=base_image_ids,
                     merge_base_images=merge_base_images,
                     filter_plan=filter_plan,
+                    reference_queries=reference_queries,
                 )
                 self.events.put(("search_chain_done", (revision, filters, result)))
             except Exception as exc:
@@ -7121,6 +7125,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         base_image_ids: set[int] | None = None,
         merge_base_images: list[ImageItem] | None = None,
         filter_plan: FilterPlan | None = None,
+        reference_queries: tuple[str, ...] = (),
     ) -> SearchChainResult:
         plan = filter_plan or FilterPlan((FilterGroup(filters),))
         include_missing = any(f.kind == "status" and f.value == "missing" for f in (*plan.positive_filters, *plan.negative_filters))
@@ -7147,7 +7152,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             if status_filter:
                 status_condition = SearchFilter("status", status_filter)
                 images = [image for image in images if FilterEngine._matches_metadata(image, status_condition)]
-        result = FilterEngine(self.store, self.search_service).evaluate(plan, images)
+        result = FilterEngine(self.store, self.search_service).evaluate(plan, images, reference_queries=reference_queries)
         if merge_base_images:
             # Legacy callers can still explicitly union a frozen result set.
             from dataclasses import replace
@@ -10601,8 +10606,12 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         elif self.current_result_mode == "similar":
             parts.append("相似图搜索结果")
         elif self.current_result_mode == "search_chain":
-            chain_text = self._format_filter_chain(tuple(self.search_filters)) if self.search_filters else "筛选链"
-            parts.append(chain_text)
+            workflow = getattr(self, 'workflow_upgrade', None)
+            reasons = workflow.semantic_reasons(image.id, self.current_chain_result) if workflow else ()
+            if reasons:
+                return '\n'.join(f'语义相关：{term}（{score:.4f}）' if score is not None else f'语义相关：{term}'
+                                 for term, score in reasons[:3])
+            parts.append('符合当前筛选条件')
         elif self.current_result_mode == "inspiration":
             matches = self.current_inspiration_matches.get(image.id, [])
             if matches:

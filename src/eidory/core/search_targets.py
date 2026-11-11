@@ -38,6 +38,37 @@ def initial_targets(node, entries, path=''):
 
 MAX_SEARCH_PHRASES = 8
 
+_SPATIAL_ROLES = {'地点', '地点类型', '空间功能', '建筑与布局', '地形与尺度', '地貌结构', '建筑群轮廓'}
+_CAMERA_ROLE = re.compile(r'构图|镜头|分镜|视角|composition|camera|storyboard|framing|viewpoint', re.I)
+_CAMERA_DIRECTION = re.compile(
+    r'广角|长焦|鱼眼|景深|景别|镜头下|镜头语言|构图|俯拍|仰拍|俯视|仰视|机位|微距|特写|虚化|取景|畸变|'
+    r'(?:高|低)角度|画面(?:中心|边缘)|\b(?:wide[- ]angle|fish[- ]?eye|telephoto|close[- ]?up|'
+    r'low[- ]angle|high[- ]angle|depth of field|framing|composition|camera angle|bokeh|macro shot)\b', re.I)
+
+
+def search_phrase_node_scope(title, path=''):
+    template = creative_node_template(title, path)
+    role = template.title if template else title
+    scope = template.note if template else f'只检索「{title}」本身可见的内容。'
+    if is_spatial_phrase_role(role):
+        scope += ('只找具体场所、地貌、建筑结构、入口、分区、空间用途与环境状态。'
+                  '关键词的主体必须是场所、空间区域或实际划分空间的建筑构件。'
+                  '固定设施只能辅助说明空间，不能单独列家具、管线设备、装饰、磨损细节、人物或灯光效果。'
+                  '不要把相邻的其他房间当主体。'
+                  '例如旧实验室可以搜「地下实验室的双层设备区」「玻璃隔断的实验室走廊」，'
+                  '不能搜「广角畸变」「低机位拍台灯」或与实验室无关的客厅。')
+    if not _CAMERA_ROLE.search(role):
+        scope += '镜头、机位、取景和画面布局属于构图节点，此处禁止生成这些词。'
+    return role, scope
+
+
+def is_spatial_phrase_role(role):
+    return role in _SPATIAL_ROLES or role.casefold() in {'location', 'place', 'setting'}
+
+
+def search_phrase_fits_role(phrase, role):
+    return bool(_CAMERA_ROLE.search(role)) or not _CAMERA_DIRECTION.search(phrase)
+
 
 def search_target_payload(options):
     try:
@@ -84,23 +115,36 @@ class NodePhraseState:
     details: tuple[str, ...]
     removed: frozenset[str]
     manual: frozenset[str]
+    inactive: frozenset[str] = frozenset()
 
     @property
     def queries(self):
         return ([self.primary] if self.primary else []) + [
-            phrase for phrase in self.details if name_key(phrase) != name_key(self.primary)]
+            phrase for phrase in self.details if phrase not in self.inactive]
 
 
-def node_phrase_state(options, note, *, fallback=''):
+def node_phrase_state(options, note, *, fallback='', role='', base_query=''):
     values, removed = node_search_phrases(options)
     data = search_target_payload(options).get('phrases')
     data = data if isinstance(data, dict) else {}
     fixed = next(iter(clean_search_phrases([data.get('primary')])), '')
-    manual = data.get('manual')
-    primary = fixed or default_search_overview(note) or (fallback if values else '')
+    raw_manual = data.get('manual')
+    manual = frozenset(value for value in raw_manual if isinstance(value, str)) if isinstance(raw_manual, list) else frozenset()
+    authored = default_search_overview(note)
+    origin = data.get('primary_origin')
+    # Initial AI drafts saved the same term in both fields before tracking the
+    # origin. Keep explicitly edited terms, and ground automatic place terms
+    # in the actual description rather than a stale or conflicting summary.
+    automatic = origin == 'ai' or (not origin and fixed and fixed == base_query)
+    if automatic and is_spatial_phrase_role(role) and authored and search_phrase_fits_role(authored, role):
+        primary = authored
+    else:
+        primary = fixed or authored or (fallback if values else '')
+    details = tuple(value for value in values if name_key(value) != name_key(primary))
+    inactive = frozenset(phrase for phrase in details if role and name_key(phrase) not in manual
+                         and not search_phrase_fits_role(phrase, role))
     return NodePhraseState(
-        primary, fixed, tuple(value for value in values if name_key(value) != name_key(primary)), frozenset(removed),
-        frozenset(value for value in manual if isinstance(value, str)) if isinstance(manual, list) else frozenset(),
+        primary, fixed, details, frozenset(removed), manual, inactive,
     )
 
 

@@ -74,7 +74,7 @@ def test_picker_keyboard_requires_activation_and_escape_keeps_context(window, ap
     chrome.open_library()
     tabs = chrome.navigation_tabs
     tab_bar = tabs.tabBar()
-    assert chrome.project_button.isHidden()
+    assert chrome.manage_projects_button.isHidden()
     assert tabs.currentIndex() == 0 and tabs.tabText(1) == '项目 ▾'
     QTest.mouseClick(tab_bar, Qt.MouseButton.LeftButton, pos=tab_bar.tabRect(1).center())
     assert chrome.project_picker.isVisible() and chrome.library_button.text() == '关闭'
@@ -92,16 +92,17 @@ def test_picker_keyboard_requires_activation_and_escape_keeps_context(window, ap
     QTest.keyClick(w.temp_project_list, Qt.Key.Key_Return)
     assert w.current_creative_project_id == pid
     assert not chrome.project_picker.isVisible()
-    assert chrome.project_button.isVisible()
+    assert chrome.manage_projects_button.isVisible()
     assert tabs.currentIndex() == 1 and tabs.tabText(1) == '项目' and w.creative_node_tree.isVisible()
     assert w.current_creative_node_id == node.id
     assert w.center_result_stack.currentWidget() is w.creative_workspace.planning_scroll
-    chrome.open_project_picker()
+    chrome.manage_projects_button.click()
+    assert chrome.project_picker.isVisible() and chrome.library_button.text() == '独立图库'
     chrome.library_button.click()
     assert w.current_creative_project_id is None
     assert w.current_creative_node_id is None
     assert w.center_result_stack.currentWidget() is w.grid_view
-    assert chrome.project_button.isHidden() and tabs.currentIndex() == 0
+    assert chrome.manage_projects_button.isHidden() and tabs.currentIndex() == 0
     assert not chrome.stage_buttons[3].isEnabled()
 
 
@@ -205,7 +206,10 @@ def test_semantic_project_is_a_separate_new_project_route(window):
     assert w.current_creative_project_id is None and w.current_creative_node_id is None
     assert w.center_result_stack.currentWidget() is cw.inspiration_scroll
     assert w.inspiration_brief_input.toPlainText() == ''
-    assert chrome.project_button.text().startswith('语义探针项目')
+    chrome.navigation_tabs.setCurrentIndex(1)
+    assert chrome.project_context_label.isVisible()
+    assert chrome.project_context_label.text() == '语义探针项目'
+    assert chrome.manage_projects_button.isVisible() and not chrome.project_picker.isVisible()
     assert not w.creative_node_tree.isVisible() and not cw.navigation.isVisible()
     assert not w.open_creative_copy_button.isVisible()
     assert w.store.get_creative_node(node.id).note == '先保存这条手写设定'

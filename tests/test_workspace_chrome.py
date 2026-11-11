@@ -17,7 +17,8 @@ def test_navigation_preserves_project_filters_and_selection(window, app):
     before = w.grid_view.selected_image_ids()
     chrome = w.workspace_chrome
     assert w.root_splitter.widget(0).isAncestorOf(w.creative_node_tree)
-    assert chrome.header.isAncestorOf(chrome.project_button)
+    assert chrome.manage_projects_button.parentWidget() is w.root_splitter.widget(0)
+    assert chrome.manage_projects_button.y() > chrome.navigation_tabs.geometry().bottom()
     assert w.creative_project_combo.isHidden()
     for index in (0, 1, 0):
         chrome.navigation_tabs.setCurrentIndex(index)
@@ -26,6 +27,7 @@ def test_navigation_preserves_project_filters_and_selection(window, app):
         assert w.current_creative_node_id == node.id
         assert w.filter_workflow.plan() == plan
         assert w.grid_view.selected_image_ids() == before
+        assert chrome.manage_projects_button.isVisible() and not chrome.project_picker.isVisible()
     w.creative_workspace.refresh()
     assert chrome.navigation_tabs.currentIndex() == 0
 

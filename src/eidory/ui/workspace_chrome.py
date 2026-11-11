@@ -34,6 +34,7 @@ class WorkspaceChrome(QObject):
         super().__init__(window)
         self._window = ref(window)
         self._has_project_context = False
+        self._previous_project: tuple[str, int] | None = None
         self._collection_history = []
         self._dialogs = {}
         self._last_inspector_tab = 0
@@ -185,9 +186,14 @@ class WorkspaceChrome(QObject):
         picker_actions = QHBoxLayout()
         self.close_project_picker_button = self._button("关闭", self.project_picker.reject, picker_actions)
         self.new_project_button = self._button("＋ 新建项目", self.choose_project_type, picker_actions)
-        self.import_project_button = self._button("导入项目包…", lambda: w.workflow_upgrade.import_package(), picker_actions)
+        self.current_project_button = self._button("当前项目", self.return_to_current_project, picker_actions)
+        self.current_project_button.setEnabled(False)
         picker_layout.addLayout(picker_actions)
         picker_layout.addWidget(w.temp_project_list, 1)
+        picker_footer = QHBoxLayout()
+        picker_footer.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.import_project_button = self._button("导入项目包…", lambda: w.workflow_upgrade.import_package(), picker_footer)
+        picker_layout.addLayout(picker_footer)
         w.temp_project_list.setMinimumHeight(180)
         w.temp_project_list.show()
         w.temp_project_list.itemSelectionChanged.disconnect(w._load_selected_temporary_project)
@@ -201,6 +207,7 @@ class WorkspaceChrome(QObject):
         w.temp_project_list.installEventFilter(self)
         self.close_project_picker_button.setAutoDefault(False)
         self.new_project_button.setAutoDefault(False)
+        self.current_project_button.setAutoDefault(False)
         self.import_project_button.setAutoDefault(False)
         self.project_type_picker = QDialog(self.project_picker)
         self.project_type_picker.setWindowTitle("选择项目类型")
@@ -230,6 +237,7 @@ class WorkspaceChrome(QObject):
 
     def open_project_picker(self):
         self._sync_navigation_page()
+        self._current_project_target()
         screen = self.w.screen().availableGeometry()
         self.project_picker.resize(min(480, screen.width() - 16), min(470, screen.height() - 40))
         if not any(self.w.project_sidebar_expanded_sections.values()):
@@ -266,9 +274,53 @@ class WorkspaceChrome(QObject):
             self.project_picker.hide()
             self.refresh()
 
+    def _active_project_target(self):
+        w = self.w
+        if (w.center_result_stack.currentWidget() is w.project_board_view
+                and w._current_board_temp_project_id is not None):
+            return ("board", w._current_board_temp_project_id)
+        if w.current_search_result_set_project_id is not None:
+            return ("search", w.current_search_result_set_project_id)
+        if w.current_creative_project_id is not None:
+            return ("creative", w.current_creative_project_id)
+        if w.semantic_workspace_id is not None and w.creative_workspace.is_exploring_inspiration():
+            return ("temporary", w.semantic_workspace_id)
+        if w.current_temp_project_id is not None:
+            return ("board", w.current_temp_project_id)
+        return None
+
+    def _current_project_target(self):
+        target = None if self._has_project_context else self._previous_project
+        title = None
+        if target:
+            kind, project_id = target
+            if kind == "creative":
+                project = self.w.store.get_creative_project(project_id)
+                title = project.title if project else None
+            else:
+                project = self.w.store.get_temporary_project(project_id)
+                title = project.name if project else None
+        english = self.w.current_language == "en"
+        self.current_project_button.setEnabled(title is not None)
+        unavailable = (("Already in the project workspace" if english else "已在项目工作区") if self._has_project_context
+                       else ("No project to return to" if english else "还没有可返回的项目"))
+        self.current_project_button.setToolTip(title or unavailable)
+        return target if title is not None else None
+
+    def return_to_current_project(self):
+        target = self._current_project_target()
+        if target is None:
+            return
+        self.w._open_project_sidebar_entry(*target)
+        self.project_picker.hide()
+        self.refresh()
+
     def open_library(self):
         self.project_picker.hide()
         w = self.w
+        active = self._active_project_target()
+        if active is not None:
+            self._previous_project = active
         w._save_pending_note()
         w.simple_search.pending = None
         w.simple_search.timer.stop()
@@ -440,6 +492,7 @@ class WorkspaceChrome(QObject):
         self.node_board_button.setToolTip("Open the current node’s board" if english else "打开当前节点的看板")
         self.return_to_planning_button.setText("Back to Planning" if english else "返回构思")
         self.new_project_button.setText("＋ New Project" if english else "＋ 新建项目")
+        self.current_project_button.setText("Current Project" if english else "当前项目")
         self.import_project_button.setText("Import Project…" if english else "导入项目包…")
         self.project_type_picker.setWindowTitle("Choose Project Type" if english else "选择项目类型")
         self.create_node_project_button.setText("Creative Node Project" if english else "创作节点项目")

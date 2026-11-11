@@ -18131,21 +18131,23 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             project_id = item.data(Qt.ItemDataRole.UserRole)
         if project_id is None:
             return
-        project_id_int = int(project_id)
-        if self._project_sidebar_item_is_current_view(str(kind), project_id_int):
+        self._open_project_sidebar_entry(str(kind), int(project_id))
+
+    def _open_project_sidebar_entry(self, kind: str, project_id: int) -> None:
+        if self._project_sidebar_item_is_current_view(kind, project_id):
             return
         if kind == "creative":
             self.creative_project_combo.blockSignals(True)
-            self._set_combo_to_data(self.creative_project_combo, project_id_int)
+            self._set_combo_to_data(self.creative_project_combo, project_id)
             self.creative_project_combo.blockSignals(False)
-            self.creative_workspace.open_project(project_id_int)
+            self.creative_workspace.open_project(project_id)
             return
         if kind == "search":
-            self._load_temporary_project(project_id_int)
+            self._load_temporary_project(project_id)
             return
-        if kind == "temporary" and self._open_semantic_workspace(project_id_int):
+        if kind == "temporary" and self._open_semantic_workspace(project_id):
             return
-        self._show_temporary_project_board(project_id_int)
+        self._show_temporary_project_board(project_id)
 
     def _project_sidebar_item_is_current_view(self, kind: str, project_id: int) -> bool:
         if kind == "creative":

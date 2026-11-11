@@ -145,6 +145,9 @@ def test_project_tools_show_only_inside_a_project_and_import_stays_available(win
     assert all(not action.isEnabled() for action in w.workflow_upgrade.project_actions)
     chrome.project_navigation.click()
     assert chrome.import_project_button.isVisible()
+    assert not chrome.current_project_button.isEnabled()
+    assert chrome.close_project_picker_button.y() == chrome.new_project_button.y() == chrome.current_project_button.y()
+    assert chrome.import_project_button.y() > w.temp_project_list.geometry().bottom()
     with patch.object(QFileDialog, 'getOpenFileName', return_value=('', '')) as choose_file:
         chrome.import_project_button.click()
     assert choose_file.call_args.args[0] is chrome.project_picker

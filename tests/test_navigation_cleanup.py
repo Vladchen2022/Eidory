@@ -95,7 +95,9 @@ def test_picker_keyboard_requires_activation_and_escape_keeps_context(window, ap
     chrome.project_navigation.click()
     assert chrome.project_picker.isVisible()
     assert not any(b.text() == '独立图库' for b in chrome.project_picker.findChildren(QPushButton))
+    assert not chrome.current_project_button.isEnabled()
     chrome.close_project_picker_button.click()
+    assert not chrome.project_picker.isVisible()
     assert w.current_creative_project_id == pid and w.current_creative_node_id == node.id
     chrome.library_navigation.click()
     assert w.current_creative_project_id is None
@@ -245,6 +247,11 @@ def test_semantic_project_is_a_separate_new_project_route(window):
     chrome.semantic_board_button.click()
     assert w.center_result_stack.currentWidget() is w.project_board_view
     assert w._current_board_temp_project_id == semantic_id
+    chrome.library_navigation.click()
+    chrome.project_navigation.click()
+    chrome.current_project_button.click()
+    assert w.center_result_stack.currentWidget() is w.project_board_view
+    assert w._current_board_temp_project_id == semantic_id
     chrome.semantic_board_button.click()
     assert w.center_result_stack.currentWidget() is cw.inspiration_scroll
     chrome.open_project_picker()
@@ -269,20 +276,36 @@ def test_semantic_project_is_a_separate_new_project_route(window):
     assert w.center_result_stack.currentWidget() is cw.inspiration_scroll
 
 
-def test_reopen_project_resumes_search_and_image_selection(window):
+def test_current_project_shortcut_resumes_search_and_board(window):
     w = window
     pid, node, _ = make_project(w)
+    chrome = w.workspace_chrome
     w.creative_flow.show_planning()
     w.creative_flow.document_search.click()
     w._poll_events()
     image = w.grid_view.images()[0]
     w.grid_view.select_image_ids([image.id])
-    w.workspace_chrome.open_library()
-    w.creative_workspace.open_project(pid)
+    chrome.library_navigation.click()
+    chrome.library_navigation.click()  # An extra click in the library must not forget the project.
+    w._set_project_sidebar_expanded_section("temporary")
+    w._refresh_project_sidebar()
+    chrome.project_navigation.click()
+    assert chrome.current_project_button.isEnabled()
+    chrome.current_project_button.click()
     w._poll_events()
+    assert not chrome.project_picker.isVisible()
+    assert w.current_creative_project_id == pid
     assert w.current_creative_node_id == node.id
     assert w.center_result_stack.currentWidget() is w.grid_view
     assert w.grid_view.selected_image_ids() == [image.id]
+    w.creative_flow.search_back.click()
+    chrome.node_board_button.click()
+    assert w._current_board_node_id == node.id
+    chrome.library_navigation.click()
+    chrome.project_navigation.click()
+    chrome.current_project_button.click()
+    assert w.center_result_stack.currentWidget() is w.project_board_view
+    assert w.current_creative_node_id == w._current_board_node_id == node.id
 
 
 def test_task_center_uses_one_window_and_settings_are_split(window):

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from eidory.core.ai_vision import ai_vision_label
 from eidory.models import ImageItem
@@ -34,10 +34,16 @@ class FilterPlan:
     exclude: tuple[FilterGroup, ...] = ()
     quick_include: SearchFilter | None = None
     quick_exclude: SearchFilter | None = None
+    # Node keywords form a candidate set. Editable groups can only narrow it.
+    reference: tuple[SearchFilter, ...] = ()
+
+    @property
+    def refinement_include(self) -> tuple[SearchFilter, ...]:
+        return tuple(f for group in self.include for f in group.filters) + ((self.quick_include,) if self.quick_include else ())
 
     @property
     def positive_filters(self) -> tuple[SearchFilter, ...]:
-        return tuple(f for group in self.include for f in group.filters) + ((self.quick_include,) if self.quick_include else ())
+        return self.reference + self.refinement_include
 
     @property
     def negative_filters(self) -> tuple[SearchFilter, ...]:
@@ -47,6 +53,33 @@ class FilterPlan:
     def has_conditions(self) -> bool:
         return bool(self.positive_filters or self.negative_filters)
 
+    @property
+    def has_refinements(self) -> bool:
+        return bool(self.refinement_include or self.negative_filters)
+
+    def with_reference_keywords(self, names: list[str]) -> 'FilterPlan':
+        if not names:
+            return self
+        groups = list(self.include)
+        previous = self.reference
+        if not previous:
+            # Older node sessions stored their generated keywords in the first
+            # matching keep group. Keep any separately added filters editable.
+            name_set = set(names)
+            for i, group in enumerate(groups):
+                original = tuple(f for f in group.filters if f.kind == 'semantic' and f.value in name_set)
+                if original:
+                    previous = original
+                    remaining = tuple(f for f in group.filters if f not in original)
+                    if remaining:
+                        groups[i] = replace(group, filters=remaining)
+                    else:
+                        groups.pop(i)
+                    break
+        strengths = {f.value: f.score_threshold for f in previous}
+        reference = tuple(SearchFilter('semantic', name, strengths.get(name, 50)) for name in names)
+        return replace(self, include=tuple(groups), reference=reference)
+
     def to_payload(self) -> dict[str, object]:
         def groups(values):
             return [{"match_mode": g.match_mode, "filters": [search_filter_to_payload(f) for f in g.filters]} for g in values]
@@ -54,6 +87,8 @@ class FilterPlan:
         for key in ("quick_include", "quick_exclude"):
             if condition := getattr(self, key):
                 result[key] = search_filter_to_payload(condition)
+        if self.reference:
+            result['reference'] = [search_filter_to_payload(f) for f in self.reference]
         return result
 
     @classmethod
@@ -80,7 +115,13 @@ class FilterPlan:
             if result is None or result.kind not in {"filename", "semantic"} or not str(result.value).strip():
                 raise ValueError("invalid quick search")
             return result
-        return cls(groups("include"), groups("exclude"), quick("quick_include"), quick("quick_exclude"))
+        raw_reference = payload.get('reference', [])
+        if not isinstance(raw_reference, list):
+            raise ValueError('invalid node search keywords')
+        reference = tuple(search_filter_from_payload(f) for f in raw_reference)
+        if any(f is None or f.kind != 'semantic' or not str(f.value).strip() for f in reference):
+            raise ValueError('invalid node search keyword')
+        return cls(groups("include"), groups("exclude"), quick("quick_include"), quick("quick_exclude"), reference)
 
 
 @dataclass(frozen=True)

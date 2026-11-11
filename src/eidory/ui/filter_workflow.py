@@ -31,9 +31,11 @@ class FilterWorkflow(QObject):
         self._window = ref(window)
         self.include_groups = ()
         self.exclude_groups = ()
+        self.reference_filters = ()
         self.quick_include = self.quick_exclude = None
         self.scope = {"kind": "sidebar"}
         self.history = []
+        self._history_node = None
         self.restoring = False
         self.panel = FilterPanel(
             label_for=_weak_callback(window._filter_label),
@@ -105,21 +107,27 @@ class FilterWorkflow(QObject):
 
     def plan(self) -> FilterPlan:
         w = self.window
-        plan = FilterPlan(self.include_groups, self.exclude_groups, self.quick_include, self.quick_exclude)
-        if plan.positive_filters != tuple(w.search_filters):
-            self.include_groups = (FilterGroup(tuple(w.search_filters)),) if w.search_filters else ()
+        plan = FilterPlan(self.include_groups, self.exclude_groups, self.quick_include, self.quick_exclude, self.reference_filters)
+        legacy = tuple(w.search_filters)
+        if plan.positive_filters != legacy:
+            if self.reference_filters and legacy[:len(self.reference_filters)] == self.reference_filters:
+                legacy = legacy[len(self.reference_filters):]
+            else:
+                self.reference_filters = ()
+            self.include_groups = (FilterGroup(legacy),) if legacy else ()
             self.quick_include = None
         if plan.negative_filters != tuple(w.result_exclusion_filters):
             # Old independent exclusions are migrated as OR, never silently AND.
             self.exclude_groups = (FilterGroup(tuple(w.result_exclusion_filters), "any"),) if w.result_exclusion_filters else ()
             self.quick_exclude = None
-        return FilterPlan(self.include_groups, self.exclude_groups, self.quick_include, self.quick_exclude)
+        return FilterPlan(self.include_groups, self.exclude_groups, self.quick_include, self.quick_exclude, self.reference_filters)
 
     def set_plan(self, plan):
         self.cancel_strength()
         w = self.window
         self.include_groups, self.exclude_groups = plan.include, plan.exclude
         self.quick_include, self.quick_exclude = plan.quick_include, plan.quick_exclude
+        self.reference_filters = plan.reference
         w.search_filters = list(plan.positive_filters)
         w.result_exclusion_filters = list(plan.negative_filters)
         w.result_exclusion_filter_matches.clear()
@@ -160,6 +168,7 @@ class FilterWorkflow(QObject):
         result = rethreshold_result(w.current_chain_result, plan)
         self.include_groups, self.exclude_groups = plan.include, plan.exclude
         self.quick_include, self.quick_exclude = plan.quick_include, plan.quick_exclude
+        self.reference_filters = plan.reference
         w.search_filters = list(plan.positive_filters)
         w.result_exclusion_filters = list(plan.negative_filters)
         w.active_filter_index = w._last_score_filter_index()
@@ -182,7 +191,17 @@ class FilterWorkflow(QObject):
         self._pending_strength = None
         self._strength_history_saved = False
 
+    def _sync_history_scope(self):
+        w = self.window
+        flow = getattr(w, 'creative_flow', None)
+        node = w.current_creative_node_id if flow and flow.is_phrase_search() else None
+        if node != self._history_node:
+            self._history_node = node
+            self.history.clear()
+            self.panel.undo_button.setEnabled(False)
+
     def remember(self):
+        self._sync_history_scope()
         if not self.restoring:
             self.history.append(self.window._current_view_payload())
             self.history = self.history[-30:]
@@ -288,6 +307,7 @@ class FilterWorkflow(QObject):
 
     def sync(self):
         w = self.window
+        self._sync_history_scope()
         if hasattr(w, "creative_workspace"):
             w.creative_workspace.probe_tuning.setVisible(w.current_result_mode == "inspiration" and w.center_result_stack.currentWidget() is w.grid_view)
         if w.current_result_mode in {"temp_project", "creative_node", "inspiration", "duplicate_group"}:
@@ -319,16 +339,20 @@ class FilterWorkflow(QObject):
         self.panel.set_inspect_count(len(available_excluded))
         result = w.current_chain_result
         if w.current_result_mode == "search_chain" and result.filters_applied:
-            details = f"范围 {result.scope_count} 张  ·  保留命中 {len(result.images)} 张  ·  排除 {len(available_excluded)} 张  ·  显示 {count} 张"
+            reference = bool(result.reference_matches)
+            scope_count = len({im.id for hits in result.reference_matches.values() for im in hits}) if reference else result.scope_count
+            scope_label = '节点候选' if reference else '纳入'
+            details = f"{scope_label} {scope_count} 张  ·  保留命中 {len(result.images)} 张  ·  排除 {len(available_excluded)} 张  ·  显示 {count} 张"
             total = len(w.current_chain_filtered_images)
-            self.panel.result_label.setText(f"纳入 {result.scope_count:,} 张 · 命中 {total:,} 张 · 已加载 {count:,} 张")
+            self.panel.result_label.setText(f"{scope_label} {scope_count:,} 张 · 命中 {total:,} 张" if reference
+                                            else f"纳入 {scope_count:,} 张 · 命中 {total:,} 张 · 已加载 {count:,} 张")
             if self.panel._busy or self.panel.error or result.evaluated_plan != plan:
                 self.panel.result_label.setText("上次结果 · " + self.panel.result_label.text())
             coverage = []
             kinds = {f.kind for f in (*plan.positive_filters, *plan.negative_filters)}
             for kind, name in (("semantic", "语义"), ("similar", "相似图")):
                 indexed = getattr(result, kind + "_searchable_count")
-                if kind in kinds and indexed < result.scope_count:
+                if not reference and kind in kinds and indexed < result.scope_count:
                     coverage.append(f"{name}索引覆盖 {indexed}/{result.scope_count} 张")
             if coverage:
                 details += "\n" + "；".join(coverage) + "，未索引图片不命中这些条件"
@@ -424,6 +448,7 @@ class FilterWorkflow(QObject):
         self.apply(FilterPlan(), remember=False)
 
     def undo(self):
+        self._sync_history_scope()
         if not self.history:
             return
         payload = self.history.pop()

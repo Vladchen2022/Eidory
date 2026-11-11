@@ -6996,9 +6996,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         revision = self.semantic_search_revision
         filters = tuple(self.search_filters)
         filter_plan = self.filter_workflow.plan()
-        flow = getattr(self, 'creative_flow', None)
-        reference_queries = (tuple(flow.cw.active_search_names or ())
-                             if flow and flow.is_document_search() and flow.cw.search_source == 'phrases' else ())
         folder_path_prefix = self._selected_folder_path_prefix()
         collection_id = self._selected_collection_id()
         virtual_filter = self._selected_virtual_filter()
@@ -7043,7 +7040,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                     base_image_ids=base_image_ids,
                     merge_base_images=merge_base_images,
                     filter_plan=filter_plan,
-                    reference_queries=reference_queries,
                 )
                 self.events.put(("search_chain_done", (revision, filters, result)))
             except Exception as exc:
@@ -7125,7 +7121,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         base_image_ids: set[int] | None = None,
         merge_base_images: list[ImageItem] | None = None,
         filter_plan: FilterPlan | None = None,
-        reference_queries: tuple[str, ...] = (),
     ) -> SearchChainResult:
         plan = filter_plan or FilterPlan((FilterGroup(filters),))
         include_missing = any(f.kind == "status" and f.value == "missing" for f in (*plan.positive_filters, *plan.negative_filters))
@@ -7152,8 +7147,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             if status_filter:
                 status_condition = SearchFilter("status", status_filter)
                 images = [image for image in images if FilterEngine._matches_metadata(image, status_condition)]
-        result = FilterEngine(self.store, self.search_service).evaluate(plan, images, reference_queries=reference_queries)
-        if merge_base_images:
+        result = FilterEngine(self.store, self.search_service).evaluate(plan, images)
+        if merge_base_images and not plan.reference:
             # Legacy callers can still explicitly union a frozen result set.
             from dataclasses import replace
             result = replace(result, images=self._merge_search_result_images(

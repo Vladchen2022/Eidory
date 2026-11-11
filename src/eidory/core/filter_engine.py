@@ -77,25 +77,13 @@ def _reference_tail(images, fraction, score_floor, *, small_scope_allowance):
     return tuple(im for im in images if im.score is not None and isfinite(im.score) and im.score + 1e-7 >= cutoff)
 
 
-def _reference_matches(plan, raw_matches, queries):
-    if not queries:
+def _reference_matches(plan, raw_matches):
+    if not plan.reference:
         return {}
-    # Only the node's reference group uses this policy. Independent filters and
-    # exclusions still obey their own strengths and AND/OR rules.
-    filters = {}
-    for group in plan.include:
-        by_term = {f.value: f for f in group.filters if f.kind == 'semantic'}
-        if queries[0] in by_term:
-            filters = by_term
-            break
-    if not filters:
-        return {}
-    overview = filters[queries[0]]
+    overview = plan.reference[0]
     context_ids = {im.id for im in _reference_tail(raw_matches[overview], .10, .20, small_scope_allowance=6)}
     matches = {}
-    for query in queries:
-        if (condition := filters.get(query)) is None:
-            continue
+    for condition in plan.reference:
         strength = 50 if condition.score_threshold is None else max(0, min(100, condition.score_threshold))
         fraction = .04 * .2 ** (strength / 50)
         allowance = max(1, ceil(8 * (1 - strength / 100)))
@@ -135,46 +123,37 @@ def same_filter_criteria(first: FilterPlan | None, second: FilterPlan) -> bool:
     def criteria(plan):
         return (tuple(tuple((g.match_mode, tuple((f.kind, f.value) for f in g.filters))
                             for g in getattr(plan, section)) for section in ("include", "exclude")),
-                tuple((f.kind, f.value) if f else None for f in (plan.quick_include, plan.quick_exclude)))
+                tuple((f.kind, f.value) if f else None for f in (plan.quick_include, plan.quick_exclude)),
+                tuple((f.kind, f.value) for f in plan.reference))
     return first is not None and criteria(first) == criteria(second)
 
 
-def matching_plan_ids(plan, matches, base_ids, *, reference_matches=None, quick_matches=None):
+def matching_plan_ids(plan, matches, base_ids):
     includes = [group for group in plan.include if group.filters]
-    reference_ids = {condition: {im.id for im in images} for condition, images in (reference_matches or {}).items()}
-    include_matches = matches | reference_ids
-    positive = set().union(*(matching_group_ids(g, include_matches) for g in includes)) if includes else set(base_ids)
-    quick = quick_matches or {}
+    positive = set().union(*(matching_group_ids(g, matches) for g in includes)) if includes else set(base_ids)
     if plan.quick_include:
-        positive &= quick.get(plan.quick_include, matches[plan.quick_include])
+        positive &= matches[plan.quick_include]
     excluded = set().union(*(matching_group_ids(g, matches) for g in plan.exclude))
     if plan.quick_exclude:
-        excluded |= quick.get(plan.quick_exclude, matches[plan.quick_exclude])
+        excluded |= matches[plan.quick_exclude]
     return positive, excluded & positive
 
 
 def evaluate_plan_matches(plan, raw_matches, matches, base_ids, reference):
-    if reference and (plan.quick_include or plan.quick_exclude):
-        # Refine the original node candidates, even after a previous quick
-        # search hid some of them. Both fields use the same baseline; outside
-        # images cannot influence their relative semantic cutoffs.
-        baseline = replace(plan, quick_include=None, quick_exclude=None)
-        keep, exclude = matching_plan_ids(baseline, matches, base_ids, reference_matches=reference)
-        candidates = keep - exclude
-        refined = {}
-        for condition in (plan.quick_include, plan.quick_exclude):
-            if condition is None or condition in refined:
-                continue
-            local = [im for im in raw_matches[condition] if im.id in candidates]
-            selected = threshold_matches(condition, local)
-            if condition.kind == 'semantic':
-                selected = [im for im in selected if im.score is not None and im.score >= .22]
-            refined[condition] = tuple(selected)
-        quick_ids = {condition: {im.id for im in images} for condition, images in refined.items()}
-        positive_ids, excluded_ids = matching_plan_ids(
-            plan, matches, base_ids, reference_matches=reference, quick_matches=quick_ids)
-        return positive_ids, excluded_ids, refined
-    return (*matching_plan_ids(plan, matches, base_ids, reference_matches=reference), {})
+    if not plan.reference:
+        return (*matching_plan_ids(plan, matches, base_ids), {})
+    # Every editable rule shares the unfiltered candidate set, so OR groups
+    # cannot widen it and changing one rule cannot shift another rule's cutoff.
+    candidates = {im.id for hits in reference.values() for im in hits}
+    refined = {}
+    for condition in dict.fromkeys((*plan.refinement_include, *plan.negative_filters)):
+        local = [im for im in raw_matches[condition] if im.id in candidates]
+        selected = threshold_matches(condition, local)
+        if condition.kind == 'semantic':
+            selected = [im for im in selected if im.score is not None and im.score >= .22]
+        refined[condition] = tuple(selected)
+    refined_ids = {condition: {im.id for im in hits} for condition, hits in refined.items()}
+    return (*matching_plan_ids(plan, refined_ids, candidates), refined)
 
 
 def rethreshold_result(result: SearchChainResult, plan: FilterPlan) -> SearchChainResult:
@@ -184,7 +163,7 @@ def rethreshold_result(result: SearchChainResult, plan: FilterPlan) -> SearchCha
     raw = {(f.kind, f.value): images for f, images in result.filter_matches.items()}
     raw_matches = {f: raw[(f.kind, f.value)] for f in (*plan.positive_filters, *plan.negative_filters)}
     matches = {f: {im.id for im in threshold_matches(f, images)} for f, images in raw_matches.items()}
-    reference = _reference_matches(plan, raw_matches, result.reference_queries)
+    reference = _reference_matches(plan, raw_matches)
     positive_ids, excluded_ids, refined = evaluate_plan_matches(
         plan, raw_matches, matches, {im.id for im in result.ranked_scope_images}, reference)
     updated = replace(result, images=[im for im in result.ranked_scope_images if im.id in positive_ids],
@@ -212,7 +191,7 @@ class FilterEngine:
         self.store = store
         self.search_service = search_service
 
-    def evaluate(self, plan: FilterPlan, base_images: Sequence[ImageItem], *, reference_queries=()) -> SearchChainResult:
+    def evaluate(self, plan: FilterPlan, base_images: Sequence[ImageItem]) -> SearchChainResult:
         base = list(base_images)
         base_ids = {image.id for image in base}
         raw_cache: dict[tuple[str, object], list[ImageItem]] = {}
@@ -274,7 +253,7 @@ class FilterEngine:
             raw_matches[condition] = tuple(found)
             matches[condition] = {im.id for im in threshold_matches(condition, found)}
 
-        reference = _reference_matches(plan, raw_matches, reference_queries)
+        reference = _reference_matches(plan, raw_matches)
         positive_ids, excluded_ids, refined = evaluate_plan_matches(plan, raw_matches, matches, base_ids, reference)
         ranked = base
         # Exclusion scores never replace positive ranking. Metadata-only filters
@@ -296,7 +275,7 @@ class FilterEngine:
             scope_count=len(base_ids),
             evaluated_plan=plan,
             ranked_scope_images=tuple(ranked),
-            reference_queries=tuple(reference_queries),
+            reference_queries=tuple(str(f.value) for f in plan.reference),
             reference_matches=reference,
             refinement_matches=refined,
             **stats,

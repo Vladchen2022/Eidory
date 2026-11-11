@@ -449,11 +449,13 @@ class CreativeWorkspace(QObject):
             w.statusBar().showMessage("请至少勾选一个有名称的参考条目")
             return
         previous = FilterPlan.from_payload(scope.get("filter_plan", {}))
-        strengths = {f.value: f.score_threshold for f in previous.positive_filters if f.kind == "semantic"}
+        strengths = {f.value: f.score_threshold for f in reversed(previous.positive_filters) if f.kind == "semantic"}
         if hasattr(w, 'creative_flow'):
             strengths.update({r['query']: r['strength'] for r in w.creative_flow.targets() if 'strength' in r})
         plan = FilterPlan((FilterGroup(tuple(SearchFilter("semantic", name, strengths.get(name, 50)) for name in names), match_mode="any"),)) if queries is not None else FilterPlan((FilterGroup((SearchFilter("semantic", query, 50),)),))
-        if preserve_filters:
+        if source == 'phrases':
+            plan = FilterPlan(reference=plan.include[0].filters)
+        if preserve_filters and source != 'phrases':
             old_names = set(getattr(self, 'active_search_names', None) or [])
             groups = []
             replaced = False
@@ -528,7 +530,15 @@ class CreativeWorkspace(QObject):
             self.restore_position = (state.get("scroll", 0), state.get("selected", []))
             w.current_result_mode = "search_chain"
             w._show_gallery_view()
-            w._apply_view_payload(state["view"])
+            view = state["view"]
+            if source == 'phrases' and isinstance(view, dict):
+                try:
+                    plan = FilterPlan.from_payload(view.get('filter_plan', {})).with_reference_keywords(names)
+                except ValueError:
+                    pass  # The normal view loader reports invalid saved filters.
+                else:
+                    view = {**view, 'filter_plan': plan.to_payload()}
+            w._apply_view_payload(view)
             if hasattr(w, 'workspace_chrome'):
                 w.workspace_chrome.refresh()
         elif source in ('document', 'phrases') and hasattr(w, 'creative_flow'):

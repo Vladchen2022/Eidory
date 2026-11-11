@@ -422,6 +422,8 @@ class CreativeFlow(QObject):
         node = w._current_creative_node()
         active = bool(node and w.center_result_stack.currentWidget() in (w.grid_view, self.search_empty) and w.current_result_mode != 'creative_node')
         w.workflow_upgrade.results_bar.setVisible(w.current_result_mode == 'search_chain' and w.center_result_stack.currentWidget() is w.grid_view and not active)
+        if self.is_phrase_search():
+            return
         for box in w.filter_panel.section_boxes.values():
             box.setVisible(not active or self.search_options.isChecked() or self.advanced_targets.isChecked())
         if not active:
@@ -593,6 +595,9 @@ class CreativeFlow(QObject):
         return (node_id is not None and self.cw.search_node_id == node_id
                 and self.cw.search_source in ('document', 'phrases')
                 and self.w.current_result_mode == 'search_chain')
+
+    def is_phrase_search(self):
+        return self.is_document_search() and self.cw.search_source == 'phrases'
 
     def planning_note(self, node):
         note = node.note.strip()
@@ -1176,7 +1181,7 @@ class CreativeFlow(QObject):
         self.search_refresh.setEnabled(self.w.search_button.isEnabled())
         self.target_hint.setText('目标已修改，更新结果后再收集。' if dirty else '各项分别找图，结果合并显示。')
         idea = ' '.join(node.note.split()) if node else ''
-        phrases = self.is_document_search() and self.cw.search_source == 'phrases'
+        phrases = self.is_phrase_search()
         self.search_brief.setToolTip('、'.join(self.cw.active_search_names) if phrases else node.note if node else '')
         self._update_search_brief()
         self.search_brief.setVisible(bool(idea or phrases))
@@ -1185,13 +1190,13 @@ class CreativeFlow(QObject):
             self.search_context.setText(f'正在为「{node.title}」更新结果…')
         elif node and not dirty and self.w.current_result_mode == 'search_chain':
             target = self.w.workflow_upgrade.result_mode.currentData()
-            if self.is_document_search() and not self.search_options.isChecked():
+            if phrases or (self.is_document_search() and not self.search_options.isChecked()):
                 source = '关键词' if phrases else '正文'
                 count = len(self.w.grid_view._images)
                 plan = self.w.current_chain_result.evaluated_plan
                 if not count and phrases:
                     self.search_context.setText('细筛后没有结果，可修改条件或清除细筛。'
-                                                if plan and (plan.quick_include or plan.quick_exclude)
+                                                if plan and plan.has_refinements
                                                 else '没有足够相关的参考图，可以返回构思调整关键词。')
                 else:
                     self.search_context.setText(f'按「{node.title}」{source}匹配 · {count} 张')
@@ -1206,7 +1211,7 @@ class CreativeFlow(QObject):
 
     def _update_search_brief(self):
         idea = ' '.join(self.search_brief.toolTip().split())
-        prefix = '关键词：' if self.is_document_search() and self.cw.search_source == 'phrases' else '构思：'
+        prefix = '关键词：' if self.is_phrase_search() else '构思：'
         self.search_brief.setText(self.search_brief.fontMetrics().elidedText(
             prefix + idea if idea else '', Qt.TextElideMode.ElideRight,
             max(0, self.search_brief.contentsRect().width())))
@@ -1278,10 +1283,10 @@ class CreativeFlow(QObject):
                 return
             self.refresh_editor(node, state)
             simple = self.is_document_search()
-            show_conditions = self.search_options.isChecked()
-            phrase_results = is_gallery and simple and cw.search_source == 'phrases'
-            w.filter_panel.set_reference_mode(phrase_results, expanded=show_conditions)
-            self.search_options.setVisible(simple)
+            phrase_results = is_gallery and self.is_phrase_search()
+            show_conditions = self.search_options.isChecked() and not phrase_results
+            w.filter_panel.set_reference_mode(phrase_results)
+            self.search_options.setVisible(simple and not phrase_results)
             self.search_back.setVisible(bool(node))
             self.target_area.setVisible(bool(node and is_search and (not simple or (
                 show_conditions and cw.search_source != 'phrases'))))

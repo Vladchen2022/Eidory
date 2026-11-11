@@ -98,7 +98,7 @@ class SimpleSearch(QObject):
         if self.pending == 'targets':
             flow.target_hint.setText('编辑后自动更新结果')
         self.rescue.setVisible(gallery and w.current_result_mode == 'search_chain'
-                               and not p.compact_reference and not p._busy and not p.error and not w.grid_view.images())
+                               and not p.reference_mode and not p._busy and not p.error and not w.grid_view.images())
         if self.context is not None and self.context != self.signature():
             self.serial += 1
             self.feedback.clear()

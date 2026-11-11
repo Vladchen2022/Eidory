@@ -82,15 +82,16 @@ def test_phrase_search_requires_relevance_to_the_scene_and_never_pads_weak_match
 
     engine = FilterEngine(library[1], SimpleNamespace(semantic_search=semantic_search))
     assert 6 in {im.id for im in engine.evaluate(plan, wall).images}
-    result = engine.evaluate(plan, wall, reference_queries=(scene.value, desk.value))
+    node_plan = FilterPlan(reference=(scene, desk))
+    result = engine.evaluate(node_plan, wall)
     assert [im.id for im in result.images] == [1, 2, 3, 4, 5]
     assert [im.id for im in result_filter_matches(result, desk)] == [5]
     assert result.images[-1].score == .37
 
-    strict = replace(plan, include=(FilterGroup((replace(scene, score_threshold=100), desk), 'any'),))
+    strict = replace(node_plan, reference=(replace(scene, score_threshold=100), desk))
     assert [im.id for im in rethreshold_result(result, strict).images] == [1, 5]
     scores = {scene.value: {1: .19}, desk.value: {2: .21}}
-    assert not engine.evaluate(plan, wall, reference_queries=(scene.value, desk.value)).images
+    assert not engine.evaluate(node_plan, wall).images
 
 
 def test_location_keywords_exclude_camera_directions_even_at_high_imagination():
@@ -141,7 +142,7 @@ def test_photo_details_only_show_terms_that_admitted_that_photo(window, library)
     assert w.grid_view._badges_by_image_id[images[0].id] == ['相关：室内工作区']
 
 
-def test_reference_wall_quick_fields_refine_and_restore_only_the_node_candidates(window, library):
+def test_reference_wall_filters_narrow_only_node_candidates_and_restore_after_clear(window, library):
     w = window
     project_id, node, _ = make_project(w)
     flow, panel = w.creative_flow, w.filter_panel
@@ -187,11 +188,19 @@ def test_reference_wall_quick_fields_refine_and_restore_only_the_node_candidates
 
         w.workspace_chrome.open_library()
         assert include_mode.currentData() == exclude_mode.currentData() == 'filename'
+        # Reopen a pre-upgrade search: its generated keywords were stored in
+        # the first editable group, alongside the two quick conditions.
+        workflow = w.creative_workspace.store
+        saved = json.loads(workflow.node(node.id)['search_json'])
+        legacy = saved['view']['filter_plan']
+        legacy['include'] = [{'match_mode': 'any', 'filters': legacy.pop('reference')}]
+        workflow.save_node(node.id, search_json=json.dumps(saved))
         w.creative_workspace.search_states.clear()
         w.creative_workspace.open_project(project_id)
         w._poll_events()
         assert (include.text(), exclude.text()) == ('破旧', '古代')
         assert visible() == {'red-plane.png'}
+        assert w.filter_workflow.plan().include == ()
 
         include.clear()
         include.returnPressed.emit()
@@ -201,7 +210,36 @@ def test_reference_wall_quick_fields_refine_and_restore_only_the_node_candidates
         w.simple_search.update()
         w._poll_events()
         assert visible() == set(names)
-        assert w.filter_workflow.plan().positive_filters == (SearchFilter('semantic', primary, 50),)
+        baseline = w.filter_workflow.plan()
+        assert baseline.reference == (SearchFilter('semantic', primary, 50),)
+        assert all(box.isVisible() for box in panel.section_boxes.values())
+
+        panel.put_condition('include', 0, SearchFilter('semantic', '破旧', 50))
+        panel.put_condition('include', 0, SearchFilter('filename', 'plane'))
+        panel.add_group('include')
+        panel.set_group_mode('include', 1, 'any')
+        panel.put_condition('include', 1, SearchFilter('filename', 'boat'))
+        panel.put_condition('include', 1, SearchFilter('filename', 'unrelated'))
+        panel.put_condition('exclude', 0, SearchFilter('semantic', '古代', 50))
+        panel.put_condition('exclude', 0, SearchFilter('filename', 'blue'))
+        w.simple_search.update()
+        w._poll_events()
+        assert visible() == {'red-plane.png', 'blue-boat.png'}
+
+        panel.set_group_mode('exclude', 0, 'any')
+        w.simple_search.update()
+        w._poll_events()
+        assert visible() == {'red-plane.png'}
+        assert w.filter_workflow.plan().reference == baseline.reference
+
+        panel.clear_button.click()
+        w.simple_search.update()
+        w._poll_events()
+        assert visible() == set(names)
+        assert w.filter_workflow.plan() == baseline
+        w.filter_workflow.undo()
+        w._poll_events()
+        assert visible() == {'red-plane.png'}
 
 
 def test_ai_review_rejects_new_wording_for_the_same_subject():

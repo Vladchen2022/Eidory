@@ -16911,7 +16911,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         note_text, query_text = self._creative_node_editor_text_pair(node)
         query = query_text.strip() or node.search_query or node.title
         if hasattr(self, 'creative_flow') and self.creative_flow.is_document_search():
-            query = self.creative_workspace.active_search_names[0]
+            query = '；'.join(self.creative_workspace.active_search_names)
         previous_ids = set(self.store.creative_node_image_ids(node.id, include_descendants=False))
         changed = self.store.add_images_to_creative_node(
             node.id,

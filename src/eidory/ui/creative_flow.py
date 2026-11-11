@@ -9,7 +9,6 @@ from eidory.ui.edit_history import undoable
 
 from copy import deepcopy
 from functools import wraps
-import json
 from weakref import ref
 
 from PySide6.QtCore import QEvent, QObject, QSize, QSignalBlocker, Qt, QTimer
@@ -24,6 +23,7 @@ from eidory.core.creative_entries import decode_entries, encode_entries, compose
 from eidory.core.creative_templates import CREATIVE_TEMPLATES, TEMPLATE_NOTES
 from eidory.core.search_targets import resolved_targets, target_signature
 from eidory.ui.inline_idea import InlineIdeaEditor, change_html
+from eidory.ui.node_search_phrases import NodeSearchPhrases
 
 
 def label(text, *, role=None):
@@ -80,7 +80,6 @@ class CreativeFlow(QObject):
         self._last_project = window.current_creative_project_id
         self._search_dirty_node = None
         self._result_node_id = None
-        self.document_search_node_id = None
         self._board_return = None
         self._removed = None
         self._inline = None
@@ -216,7 +215,9 @@ class CreativeFlow(QObject):
         row.addWidget(self.editor_title, 1)
         self.editor_references = label('', role='muted')
         row.addWidget(self.editor_references)
-        self.document_search = button('用这段构思找参考', self.search_document, row, primary=True)
+        self.document_search = QPushButton('用这段构思找参考')
+        self.document_search.setProperty('variant', 'primary')
+        self.document_search.clicked.connect(self.search_document)
         button('内容选项', self.editor_options, row)
         cw.planning.layout().insertWidget(0, self.editor_top)
         node_layout = w.creative_node_note_input.parentWidget().layout()
@@ -237,6 +238,8 @@ class CreativeFlow(QObject):
         self.idea_layout.setContentsMargins(0, 0, 0, 0)
         self.idea_layout.setSpacing(8)
         cw.entries_panel.layout().insertWidget(1, self.idea_cards)
+        self.search_phrases = NodeSearchPhrases(self)
+        node_layout.insertWidget(node_layout.indexOf(cw.entries_panel) + 1, self.search_phrases)
         self.pending_cards = QWidget()
         self.pending_layout = QVBoxLayout(self.pending_cards)
         self.pending_layout.setContentsMargins(0, 0, 0, 0)
@@ -449,7 +452,8 @@ class CreativeFlow(QObject):
             if target['id'] == target_id:
                 target['strength'] = value
         node = self.w._current_creative_node()
-        self.w.workflow_upgrade.state.set_options(node.id, search_targets_json=json.dumps({'signature': target_signature(node, self.cw.store.entries(node.id)), 'rows': rows}, ensure_ascii=False))
+        self.w.workflow_upgrade.state.update_search_targets(
+            node.id, signature=target_signature(node, self.cw.store.entries(node.id)), rows=rows)
         if not matched and hasattr(self.w, 'simple_search'):
             self.w.simple_search.schedule('targets')
         self.refresh_target_controls()
@@ -568,8 +572,16 @@ class CreativeFlow(QObject):
 
     def is_document_search(self):
         node_id = self.w.current_creative_node_id
-        return (node_id is not None and self.document_search_node_id == self.cw.search_node_id == node_id
+        return (node_id is not None and self.cw.search_node_id == node_id
+                and self.cw.search_source in ('document', 'phrases')
                 and self.w.current_result_mode == 'search_chain')
+
+    def planning_note(self, node):
+        note = node.note.strip()
+        entries = self.cw.store.entries(node.id)
+        if entries and entries.get('base_note', '').strip() in TEMPLATE_NOTES:
+            note = composed_note({**entries, 'base_note': ''})
+        return note if note and note not in TEMPLATE_NOTES else ''
 
     @batch_navigation_refresh
     def search_document(self):
@@ -580,22 +592,20 @@ class CreativeFlow(QObject):
         node = w._current_creative_node()
         if node is None:
             return
-        note = node.note.strip()
-        entries = self.cw.store.entries(node.id)
-        if entries and entries.get('base_note', '').strip() in TEMPLATE_NOTES:
-            note = composed_note({**entries, 'base_note': ''})
-        if not note or note in TEMPLATE_NOTES:
+        phrases, _ = self.search_phrases.values(node.id)
+        note = self.planning_note(node)
+        if not phrases and not note:
             w.statusBar().showMessage('先写下构思，或采用一段 AI 建议，再找参考。')
             return
         w.simple_search.pending = None
         w.simple_search.timer.stop()
         self.search_options.setChecked(False)
-        self.document_search_node_id = node.id
         self._search_dirty_node = None
         w.workflow_upgrade.request_recommendation_sort()
         with QSignalBlocker(w.workflow_upgrade.result_mode):
             w.workflow_upgrade.result_mode.setCurrentIndex(0)
-        self.cw.start_node_search(node, note, queries=[note])
+        self.cw.start_node_search(node, note, queries=phrases or [note],
+                                  source='phrases' if phrases else 'document')
 
     def targets(self):
         node = self.w._current_creative_node()
@@ -612,8 +622,8 @@ class CreativeFlow(QObject):
         node = self.w._current_creative_node()
         if not node:
             return
-        self.w.workflow_upgrade.state.set_options(node.id, search_targets_json=json.dumps({
-            'signature': target_signature(node, self.cw.store.entries(node.id)), 'rows': rows}, ensure_ascii=False))
+        self.w.workflow_upgrade.state.update_search_targets(
+            node.id, signature=target_signature(node, self.cw.store.entries(node.id)), rows=rows)
         self.cw.invalidate_entry_search(node.id)
         self._search_dirty_node = node.id
         if hasattr(self.w, "simple_search"):
@@ -656,7 +666,6 @@ class CreativeFlow(QObject):
             self.target_hint.setText('请至少勾选一项，并填写它的找图用语。')
             return
         self._search_dirty_node = None
-        self.document_search_node_id = None
         if hasattr(self.w, "simple_search"):
             self.w.simple_search.pending = None
             self.w.simple_search.timer.stop()
@@ -846,7 +855,8 @@ class CreativeFlow(QObject):
                 self.cw.store.save_node(node.id, proposal_entries_json=encode_entries(rest), proposal_note=state['proposal_note'], proposal_query=state['proposal_query'])
             self.cw.invalidate_entry_search(node.id)
             self.cw.reload_node(node.id)
-            self.w.statusBar().showMessage('已采用这个想法；是否用于找图可在搜索目标中选择。')
+            self.search_phrases.offer(node, [row['name'] for row in chosen if row['enabled']])
+            self.w.statusBar().showMessage('已采用这个想法。')
         else:
             self.cw.store.save_node(node.id, proposal_entries_json=state['proposal_entries_json'])
             self.w.statusBar().showMessage('原内容已变化，建议未覆盖你的编辑。请重新检查建议。')
@@ -1081,6 +1091,8 @@ class CreativeFlow(QObject):
             self._inline.finish()
         self.editor_title.setText(node.title if node else '')
         self.document_search.setEnabled(bool(node and w.search_button.isEnabled()))
+        if self.search_phrases.is_editing():
+            self.search_phrases.refresh(node)
         cw.format_combo.hide()
         cw.restore_button.hide()
         # Hide the old format label, keeping the lock command visible.
@@ -1147,16 +1159,18 @@ class CreativeFlow(QObject):
         self.search_refresh.setEnabled(self.w.search_button.isEnabled())
         self.target_hint.setText('目标已修改，更新结果后再收集。' if dirty else '各项分别找图，结果合并显示。')
         idea = ' '.join(node.note.split()) if node else ''
-        self.search_brief.setToolTip(node.note if node else '')
+        phrases = self.is_document_search() and self.cw.search_source == 'phrases'
+        self.search_brief.setToolTip('、'.join(self.cw.active_search_names) if phrases else node.note if node else '')
         self._update_search_brief()
-        self.search_brief.setVisible(bool(idea))
+        self.search_brief.setVisible(bool(idea or phrases))
         self.search_context.setText(('目标已修改 · 仍显示上次结果' if dirty else '正在为「' + node.title + '」找参考') if node else '图库浏览')
         if busy and node:
             self.search_context.setText(f'正在为「{node.title}」更新结果…')
         elif node and not dirty and self.w.current_result_mode == 'search_chain':
             target = self.w.workflow_upgrade.result_mode.currentData()
             if self.is_document_search() and not self.search_options.isChecked():
-                self.search_context.setText(f'按「{node.title}」正文匹配 · {len(self.w.grid_view._images)} 张')
+                source = '关键词' if phrases else '正文'
+                self.search_context.setText(f'按「{node.title}」{source}匹配 · {len(self.w.grid_view._images)} 张')
             elif target and target != '__toolbar__':
                 self.search_context.setText(f'仅看「{target}」 · {len(self.w.grid_view._images)} 张')
             else:
@@ -1168,8 +1182,9 @@ class CreativeFlow(QObject):
 
     def _update_search_brief(self):
         idea = ' '.join(self.search_brief.toolTip().split())
+        prefix = '关键词：' if self.is_document_search() and self.cw.search_source == 'phrases' else '构思：'
         self.search_brief.setText(self.search_brief.fontMetrics().elidedText(
-            '构思：' + idea if idea else '', Qt.TextElideMode.ElideRight,
+            prefix + idea if idea else '', Qt.TextElideMode.ElideRight,
             max(0, self.search_brief.contentsRect().width())))
 
     def refresh(self, *_args):
@@ -1239,7 +1254,8 @@ class CreativeFlow(QObject):
             show_conditions = self.search_options.isChecked()
             self.search_options.setVisible(simple)
             self.search_back.setVisible(bool(node))
-            self.target_area.setVisible(bool(node and is_search and (not simple or show_conditions)))
+            self.target_area.setVisible(bool(node and is_search and (not simple or (
+                show_conditions and cw.search_source != 'phrases'))))
             self.search_notice.setVisible(bool(node and is_search))
             w.filter_panel.setVisible(is_gallery and (not simple or show_conditions or bool(w.filter_panel.error)))
             self.reference_title.setText(f'{node.title} · 参考' if node else '开始一个创作项目')

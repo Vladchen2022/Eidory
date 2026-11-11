@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from dataclasses import replace
 from eidory.ui.edit_history import undoable
 
@@ -13,7 +12,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog
 
 from eidory.core.project_state import ProjectStateStore, REFERENCE_STATUSES, PURPOSES, capture_project
 from eidory.core.search_targets import resolved_targets, target_signature
-from eidory.core.filter_engine import threshold_matches
+from eidory.core.filter_engine import rank_phrase_results, threshold_matches
 from eidory.ui.wrapping_layout import WrappingLayout
 
 
@@ -234,7 +233,7 @@ class WorkflowUpgrade(QObject):
             if any(r['enabled'] and not r['query'] for r in rows):
                 QMessageBox.warning(dialog, '搜索内容为空', '请填写已勾选目标的找图语句。')
                 return
-            self.state.set_options(node.id, search_targets_json=json.dumps({'signature': target_signature(node, entries), 'rows': rows}, ensure_ascii=False))
+            self.state.update_search_targets(node.id, signature=target_signature(node, entries), rows=rows)
             self.w.creative_workspace.invalidate_entry_search(node.id)
             dialog.accept()
             if run:
@@ -318,8 +317,10 @@ class WorkflowUpgrade(QObject):
         elif target:
             images = sorted(images, key=lambda im: (-(scores.get(im.id) or 0), im.id))
         else:
-            ranks = {im.id: i for i, im in enumerate(self.w.current_chain_result.ranked_scope_images or images)}
-            images = sorted(images, key=lambda im: ranks.get(im.id, len(ranks)))
+            result = self.w.current_chain_result
+            flow = self.w.creative_flow
+            phrases = flow.cw.active_search_names if flow.is_document_search() and flow.cw.search_source == 'phrases' else []
+            images = rank_phrase_results(images, result, phrases)
         if not toolbar_order and hasattr(self.w, "simple_search"):
             images = self.w.simple_search.sort(images)
         badges = self.w.store.creative_node_image_badges(self.w.current_creative_project_id) if self.w.current_creative_project_id else {}

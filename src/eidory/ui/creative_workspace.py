@@ -27,6 +27,7 @@ class CreativeWorkspace(QObject):
         self.loading = False
         self.project_id = None
         self.search_node_id = None
+        self.search_source = None
         self.search_states = {}
         self.restore_position = None
         self._reference_key = None
@@ -432,7 +433,7 @@ class CreativeWorkspace(QObject):
     def find(self):
         self.w._search_selected_creative_node()
 
-    def start_node_search(self, node, query, *, queries=None, preserve_filters=False):
+    def start_node_search(self, node, query, *, queries=None, preserve_filters=False, source=None):
         w = self.w
         self.save_search()
         scope = w._current_view_payload()
@@ -471,6 +472,7 @@ class CreativeWorkspace(QObject):
             scope.update(filter_plan=plan.to_payload(), search_filters=[], excluded_image_ids=[], excluded_collection_ids=[])
         self.store.save_project(node.project_id, scope=scope)
         self.search_node_id = node.id
+        self.search_source = source
         self.active_search_names = names if queries is not None else None
         w.current_result_mode = "search_chain"
         w._show_gallery_view()
@@ -484,7 +486,8 @@ class CreativeWorkspace(QObject):
             return
         if not w.search_button.isEnabled() or w.filter_panel.error:
             return
-        state = {"entry_names": getattr(self, "active_search_names", None), "view": w._current_view_payload(), "scroll": w.grid_view.verticalScrollBar().value(),
+        state = {"entry_names": getattr(self, "active_search_names", None), "source": self.search_source,
+                 "view": w._current_view_payload(), "scroll": w.grid_view.verticalScrollBar().value(),
                  "selected": w.grid_view.selected_image_ids()}
         self.search_states[self.search_node_id] = state
         self.store.save_node(self.search_node_id, search_json=json.dumps(state, ensure_ascii=False))
@@ -499,9 +502,19 @@ class CreativeWorkspace(QObject):
             w._show_gallery_view()
             return
         state = self.search_states.get(node.id) or decode_state(self.store.node(node.id)["search_json"])
+        source = state.get("source")
         payload = self.store.entries(node.id)
         if hasattr(w, 'creative_flow'):
-            names = [r['query'] for r in w.creative_flow.targets() if r['enabled']]
+            flow = w.creative_flow
+            note = flow.planning_note(node)
+            if not source and note and state.get("entry_names") == [note]:
+                source = 'document'
+            if source == 'document':
+                names = [note] if note else []
+            elif source == 'phrases':
+                names, _ = flow.search_phrases.values(node.id)
+            else:
+                names = [r['query'] for r in flow.targets() if r['enabled']]
         else:
             names = w.workflow_upgrade.queries(node) if hasattr(w, 'workflow_upgrade') else search_names(payload) if payload else None
         # Legacy text searches have no entry_names. Keep their cached filters;
@@ -511,12 +524,15 @@ class CreativeWorkspace(QObject):
         if state:
             self.active_search_names = state.get("entry_names")
             self.search_node_id = node.id
+            self.search_source = source
             self.restore_position = (state.get("scroll", 0), state.get("selected", []))
             w.current_result_mode = "search_chain"
             w._show_gallery_view()
             w._apply_view_payload(state["view"])
             if hasattr(w, 'workspace_chrome'):
                 w.workspace_chrome.refresh()
+        elif source in ('document', 'phrases') and hasattr(w, 'creative_flow'):
+            w.creative_flow.show_planning()
         elif hasattr(w, 'creative_flow'):
             w.creative_flow.open_search()
         else:
@@ -770,18 +786,23 @@ class CreativeWorkspace(QObject):
         node = w._current_creative_node()
         if node is None:
             return
-        if self.store.node(node.id)["proposal_entries_json"]:
+        pending_entries = self.store.node(node.id)["proposal_entries_json"]
+        if pending_entries:
+            pending = decode_entries(pending_entries)
             w._save_current_creative_node_editor_snapshot()
             if self.store.accept_entries(node.id):
                 self.invalidate_entry_search(node.id)
                 self.reload_node(node.id)
-                w.statusBar().showMessage("条目已采纳；仅勾选内容参与找图，可恢复采纳前的内容")
+                w.creative_flow.search_phrases.offer(
+                    node, [row['name'] for row in pending['rows'] if row['enabled']])
+                w.statusBar().showMessage("条目已采纳，可恢复采纳前的内容")
             else:
                 w.statusBar().showMessage("无法采纳：目标条目已更改、节点已锁定或存在空名称，请检查建议")
             return
         proposed = self.proposal_input.toPlainText()
         selected = self.proposal_input.textCursor().selectedText().replace("\u2029", "\n").strip() if partial else proposed
         query = w.creative_node_query_input.text() if partial else self.proposal_query.text()
+        suggested_query = query.strip() if not partial else ''
         w._save_current_creative_node_editor_snapshot()
         node = w.store.get_creative_node(node.id)
         entries = self.store.entries(node.id)
@@ -804,6 +825,8 @@ class CreativeWorkspace(QObject):
             self.invalidate_entry_search(node.id)
             self.reload_node(node.id)
             w.statusBar().showMessage("已追加建议，原文已保留")
+            if suggested_query not in ('', node.title, node.search_query, *TEMPLATE_NOTES):
+                w.creative_flow.search_phrases.offer(node, [suggested_query])
 
     def reload_node(self, node_id):
         w = self.w

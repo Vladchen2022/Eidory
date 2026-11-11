@@ -1,7 +1,7 @@
 import json
 from hashlib import sha256
 
-from eidory.core.creative_entries import search_names
+from eidory.core.creative_entries import name_key, search_names
 from eidory.core.creative_templates import creative_node_template, template_search_query, CREATIVE_TEMPLATES
 
 
@@ -34,13 +34,44 @@ def initial_targets(node, entries, path=''):
     return rows
 
 
-def resolved_targets(node, entries, options, path=''):
-    fresh = initial_targets(node, entries, path)
+MAX_SEARCH_PHRASES = 8
+
+
+def search_target_payload(options):
     try:
         saved = json.loads(options.get('search_targets_json', ''))
     except (ValueError, TypeError):
-        return fresh
-    if not isinstance(saved, dict) or not isinstance(saved.get('rows'), list):
+        return {}
+    return saved if isinstance(saved, dict) else {}
+
+
+def clean_search_phrases(values):
+    phrases = {}
+    if isinstance(values, list):
+        for value in values:
+            if isinstance(value, str):
+                phrase = ' '.join(value.split())[:100].strip()
+                key = name_key(phrase)
+                if key:
+                    phrases.setdefault(key, phrase)
+                    if len(phrases) == MAX_SEARCH_PHRASES:
+                        break
+    return list(phrases.values())
+
+
+def node_search_phrases(options):
+    data = search_target_payload(options).get('phrases')
+    if not isinstance(data, dict):
+        return [], set()
+    removed = data.get('removed')
+    return (clean_search_phrases(data.get('values')),
+            {key for key in removed if isinstance(key, str)} if isinstance(removed, list) else set())
+
+
+def resolved_targets(node, entries, options, path=''):
+    fresh = initial_targets(node, entries, path)
+    saved = search_target_payload(options)
+    if not isinstance(saved.get('rows'), list):
         return fresh
     if any(not isinstance(r, dict) or not all(isinstance(r.get(k), str) for k in ('id', 'name', 'query', 'kind')) or not isinstance(r.get('enabled'), bool) for r in saved['rows']):
         return fresh

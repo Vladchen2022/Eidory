@@ -192,6 +192,16 @@ class ProjectStateStore:
             if changes:
                 c.execute('UPDATE creative_node_options SET '+','.join(f'{k}=?' for k in changes)+' WHERE node_id=?', (*changes.values(), node_id))
 
+    def update_search_targets(self, node_id, **fields):
+        # Keep manually curated phrases and the existing advanced target editor
+        # in the same portable node options without overwriting either section.
+        with self.store.connect() as c:
+            c.execute("""INSERT INTO creative_node_options(node_id, search_targets_json)
+                SELECT id, ? FROM creative_nodes WHERE id = ?
+                ON CONFLICT(node_id) DO UPDATE SET search_targets_json = json_patch(
+                    CASE WHEN json_valid(search_targets_json) THEN search_targets_json ELSE '{}' END,
+                    excluded.search_targets_json)""", (json.dumps(fields, ensure_ascii=False), node_id))
+
     def decision(self, node_id, image_id):
         with self.store.connect() as c:
             r = c.execute('SELECT * FROM creative_reference_decisions WHERE node_id=? AND image_id=?', (node_id, image_id)).fetchone()

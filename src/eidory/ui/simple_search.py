@@ -89,7 +89,9 @@ class SimpleSearch(QObject):
         flow = w.creative_flow
         flow.refresh_target_controls()
         flow.search_refresh.hide()
-        missing_targets = (not flow.is_document_search() or flow.search_options.isChecked()) and any(
+        show_targets = not flow.is_document_search() or (flow.search_options.isChecked()
+                                                        and flow.cw.search_source != 'phrases')
+        missing_targets = show_targets and any(
             row['enabled'] and w.workflow_upgrade.result_mode.findData(row['query']) < 0 for row in flow.targets())
         flow.target_run.setVisible(w.center_result_stack.currentWidget() is flow.search_empty
                                   or (gallery and missing_targets and not p._busy and not self.pending))

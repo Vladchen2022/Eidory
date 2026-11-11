@@ -10,12 +10,17 @@ from eidory.core.search_service import SearchService
 from eidory.models import ImageItem
 
 
-def balanced_rank(base, conditions, raw_matches):
+def balanced_rank(base, conditions, raw_matches, *, preferred=None):
     """Deterministic round-robin rank: every target gets a chance on the first screen."""
     conditions = sorted(set(conditions), key=lambda f: (f.kind, str(f.value)))
     if len(conditions) < 2:
         return list(base)
-    queues = [iter(sorted(raw_matches[f], key=lambda im: (-(im.score or 0), im.id))) for f in conditions]
+    queues = {f: iter(sorted(raw_matches[f], key=lambda im: (-(im.score or 0), im.id))) for f in conditions}
+    if preferred in queues:
+        first = queues.pop(preferred)
+        queues = [queue for other in queues.values() for queue in (first, other)]
+    else:
+        queues = list(queues.values())
     seen, result = set(), []
     while queues:
         active = []
@@ -52,6 +57,25 @@ def threshold_matches(condition: SearchFilter, images: Sequence[ImageItem]) -> l
     low = 0.0 if condition.kind == "color" else min(scores)
     threshold = low + (high - low) * max(0, min(100, strength)) / 100.0
     return [image for image in images if image.score is not None and image.score >= threshold]
+
+
+def rank_phrase_results(images, result, phrases):
+    ranked = result.ranked_scope_images or images
+    if phrases and result.evaluated_plan:
+        filters = {f.value: f for f in result.evaluated_plan.positive_filters if f.kind == 'semantic'}
+        preferred = filters.get(phrases[0])
+    else:
+        preferred = None
+    if preferred is not None:
+        visible = {im.id for im in images}
+        matches = {
+            filters[phrase]: [im for im in threshold_matches(
+                filters[phrase], result.filter_matches.get(filters[phrase], ())) if im.id in visible]
+            for phrase in phrases if phrase in filters
+        }
+        ranked = balanced_rank(ranked, matches, matches, preferred=preferred)
+    ranks = {im.id: i for i, im in enumerate(ranked)}
+    return sorted(images, key=lambda im: ranks.get(im.id, len(ranks)))
 
 
 def same_filter_criteria(first: FilterPlan | None, second: FilterPlan) -> bool:

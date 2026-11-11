@@ -316,8 +316,7 @@ class FilterWorkflow(QObject):
         count = len(w.grid_view.images())
         excluded = w._result_exclusion_filter_image_ids() | w.result_excluded_image_ids | w.result_excluded_collection_image_ids
         available_excluded = [im for im in w.current_chain_images if im.id in excluded]
-        self.panel.inspect_button.setVisible(bool(available_excluded))
-        self.panel.inspect_button.setText(f"查看排除 · {len(available_excluded)}")
+        self.panel.set_inspect_count(len(available_excluded))
         result = w.current_chain_result
         if w.current_result_mode == "search_chain" and result.filters_applied:
             details = f"范围 {result.scope_count} 张  ·  保留命中 {len(result.images)} 张  ·  排除 {len(available_excluded)} 张  ·  显示 {count} 张"

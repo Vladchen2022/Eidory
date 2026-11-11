@@ -388,7 +388,7 @@ class CreativeFlow(QObject):
         self.search_options = button('搜索条件', self.refresh, notice)
         self.search_options.setCheckable(True)
         center = self.w.center_result_stack.parentWidget().layout()
-        center.insertWidget(center.indexOf(self.w.center_result_stack), self.search_notice)
+        center.insertWidget(center.indexOf(self.w.filter_panel), self.search_notice)
         center.insertWidget(center.indexOf(self.w.center_result_stack), self.target_area)
         self.target_scroll.setMinimumHeight(50)
         self.target_scroll.setMaximumHeight(180)
@@ -1188,8 +1188,13 @@ class CreativeFlow(QObject):
             if self.is_document_search() and not self.search_options.isChecked():
                 source = '关键词' if phrases else '正文'
                 count = len(self.w.grid_view._images)
-                self.search_context.setText(f'按「{node.title}」{source}匹配 · {count} 张' if count or not phrases
-                                            else '没有足够相关的参考图，可以返回构思调整关键词。')
+                plan = self.w.current_chain_result.evaluated_plan
+                if not count and phrases:
+                    self.search_context.setText('细筛后没有结果，可修改条件或清除细筛。'
+                                                if plan and (plan.quick_include or plan.quick_exclude)
+                                                else '没有足够相关的参考图，可以返回构思调整关键词。')
+                else:
+                    self.search_context.setText(f'按「{node.title}」{source}匹配 · {count} 张')
             elif target and target != '__toolbar__':
                 self.search_context.setText(f'仅看「{target}」 · {len(self.w.grid_view._images)} 张')
             else:
@@ -1267,18 +1272,21 @@ class CreativeFlow(QObject):
             if is_board:
                 self.target_area.hide()
                 self.search_notice.hide()
+                w.filter_panel.set_reference_mode(False)
                 for widget in (w.shuffle_results_button, w.save_result_set_button, w.thumbnail_size_label, w.thumbnail_size_slider):
                     widget.hide()
                 return
             self.refresh_editor(node, state)
             simple = self.is_document_search()
             show_conditions = self.search_options.isChecked()
+            phrase_results = is_gallery and simple and cw.search_source == 'phrases'
+            w.filter_panel.set_reference_mode(phrase_results, expanded=show_conditions)
             self.search_options.setVisible(simple)
             self.search_back.setVisible(bool(node))
             self.target_area.setVisible(bool(node and is_search and (not simple or (
                 show_conditions and cw.search_source != 'phrases'))))
             self.search_notice.setVisible(bool(node and is_search))
-            w.filter_panel.setVisible(is_gallery and (not simple or show_conditions or bool(w.filter_panel.error)))
+            w.filter_panel.setVisible(is_gallery and (phrase_results or not simple or show_conditions or bool(w.filter_panel.error)))
             self.reference_title.setText(f'{node.title} · 参考' if node else '开始一个创作项目')
             if node and node.parent_id is None:
                 self.reference_title.setText('项目参考')

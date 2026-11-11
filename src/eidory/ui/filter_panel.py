@@ -225,6 +225,10 @@ class FilterPanel(QWidget):
         self.applied = FilterPlan()
         self._busy = False
         self._live_available = False
+        self._reference_result = False
+        self.compact_reference = False
+        self._quick_modes = {False: {}, True: {"include": "semantic", "exclude": "semantic"}}
+        self._excluded_count = 0
         self.clear_context_on_apply = False
         self.error = ""
         self.strength_sliders: dict[tuple[str, int, int], QSlider] = {}
@@ -249,7 +253,9 @@ class FilterPanel(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(4)
-        self.scope_row = QHBoxLayout()
+        self.scope_bar = QWidget()
+        self.scope_row = QHBoxLayout(self.scope_bar)
+        self.scope_row.setContentsMargins(0, 0, 0, 0)
         self.scope_row.setSpacing(6)
         self.scope_row.addWidget(QLabel("范围"))
         self.scope_button = QPushButton("全部图库 ▾")
@@ -266,7 +272,7 @@ class FilterPanel(QWidget):
         self.expand_button.clicked.connect(self._toggle_empty_conditions)
         self.scope_row.addWidget(self.expand_button)
         self.scope_row.addStretch(1)
-        outer.addLayout(self.scope_row)
+        outer.addWidget(self.scope_bar)
 
         quick_row = QHBoxLayout()
         self.quick_fields = {}
@@ -377,12 +383,35 @@ class FilterPanel(QWidget):
         field, mode = self.quick_fields[section]
         text = field.text().strip()
         kind = mode.currentData()
+        self._quick_modes[self._reference_result][section] = kind
         old = getattr(self.draft, "quick_" + section)
         condition = (old if old and old.kind == kind and old.value == text
                      else SearchFilter(kind, text, 50 if kind == "semantic" else None) if text else None)
         self.draft = replace(self.draft, **{"quick_" + section: condition})
         self._update_status()
         self.quickChanged.emit()
+
+    def set_reference_mode(self, active, *, expanded=False):
+        compact = active and not expanded
+        if (active, compact) == (self._reference_result, self.compact_reference):
+            return
+        mode_changed = active != self._reference_result
+        self._reference_result, self.compact_reference = active, compact
+        self.scope_bar.setVisible(not compact)
+        self.result_label.setVisible(not compact)
+        self.undo_button.setVisible(not compact)
+        self.context_button.setVisible(not compact and bool(self._context_actions))
+        self.set_inspect_count(self._excluded_count)
+        self.clear_button.setText('清除细筛' if active else '清除')
+        self.clear_button.setToolTip('清空保留和排除，恢复节点的候选图' if active else '清除后自动更新图片墙')
+        if mode_changed:
+            for section, (field, mode) in self.quick_fields.items():
+                title = '保留' if section == 'include' else '排除'
+                field.setPlaceholderText(f'在结果中{title}，按回车' if active else f'输入{title}条件，按回车搜索')
+                field.setToolTip('只筛选本次节点关键词搜到的候选图。' if active else '')
+            self._render_quick_fields()
+        self._update_status()
+        self._sync_empty_conditions()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -438,14 +467,18 @@ class FilterPanel(QWidget):
                  "条件已应用" if self.applied.has_conditions else "添加条件开始筛选"))
         self.status_label.setText(text)
         self.status_label.setToolTip(text)
+        self.status_label.setVisible(not self.compact_reference or self._busy or bool(self.error) or dirty)
+        self.clear_button.setVisible(not self._reference_result or any(
+            plan.quick_include or plan.quick_exclude for plan in (self.draft, self.applied)))
         for (section, _, _), slider in self.strength_sliders.items():
             effect = "宽松：排除更多图片；严格：排除更少图片。" if section == "exclude" else "宽松：保留更多图片；严格：保留更少图片。"
             slider.setToolTip(effect + ("拖动立即更新图片墙，无需应用。" if live else "条件会自动更新；完成后可拖动实时调整。") + "\n数值是相对匹配强度，不是识别概率。")
 
     def clear_draft(self):
         self.strengthFinished.emit()
-        self.draft = FilterPlan()
-        self.clear_context_on_apply = True
+        self.draft = (replace(self.draft, quick_include=None, quick_exclude=None)
+                      if self._reference_result else FilterPlan())
+        self.clear_context_on_apply = not self._reference_result
         self.error = ""
         self._render()
         self.draftChanged.emit()
@@ -454,7 +487,12 @@ class FilterPanel(QWidget):
         self._context_actions = actions
         self.context_button.setText(f"范围限制 · {len(actions)}")
         self.context_button.setToolTip("\n".join(label for label, _ in actions))
-        self.context_button.setVisible(bool(actions))
+        self.context_button.setVisible(not self.compact_reference and bool(actions))
+
+    def set_inspect_count(self, count):
+        self._excluded_count = count
+        self.inspect_button.setText(f'查看排除 · {count}')
+        self.inspect_button.setVisible(not self.compact_reference and bool(count))
 
     def _show_context_actions(self):
         menu = QMenu(self.context_button)
@@ -462,7 +500,7 @@ class FilterPanel(QWidget):
             menu.addAction(label, callback)
         menu.exec(self.context_button.mapToGlobal(self.context_button.rect().bottomLeft()))
 
-    def _render(self):
+    def _render_quick_fields(self):
         for section, (field, mode) in self.quick_fields.items():
             condition = getattr(self.draft, "quick_" + section)
             value = str(condition.value) if condition else ""
@@ -470,10 +508,14 @@ class FilterPanel(QWidget):
                 blocked = field.blockSignals(True)
                 field.setText(value)
                 field.blockSignals(blocked)
-            if condition and mode.currentData() != condition.kind:
+            kind = condition.kind if condition else self._quick_modes[self._reference_result].get(section, 'filename')
+            if mode.currentData() != kind:
                 blocked = mode.blockSignals(True)
-                mode.setCurrentIndex(mode.findData(condition.kind))
+                mode.setCurrentIndex(mode.findData(kind))
                 mode.blockSignals(blocked)
+
+    def _render(self):
+        self._render_quick_fields()
         self.strength_sliders.clear()
         self.condition_rows.clear()
         for section in ("include", "exclude"):
@@ -493,8 +535,8 @@ class FilterPanel(QWidget):
     def _sync_empty_conditions(self):
         active = any(group.filters for plan in (self.draft, self.applied) for section in ('include', 'exclude') for group in getattr(plan, section))
         for box in self.section_boxes.values():
-            box.setVisible(active or self._show_empty_conditions)
-        self.expand_button.setVisible(not active)
+            box.setVisible(not self.compact_reference and (active or self._show_empty_conditions))
+        self.expand_button.setVisible(not self.compact_reference and not active)
         self.expand_button.setText('收起更多条件' if self._show_empty_conditions else '更多条件')
 
     def _render_group(self, section, index, group):

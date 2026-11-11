@@ -1,12 +1,15 @@
 import json
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from PIL import Image
 from PySide6.QtWidgets import QInputDialog, QPushButton
 
 from eidory.core.filter_engine import FilterEngine, rethreshold_result, result_filter_matches
 from eidory.core.llm_provider import LMStudioProvider
+from eidory.core.scanner import ImageScanner
 from eidory.core.search_filters import FilterGroup, FilterPlan, SearchFilter
 from eidory.core.search_targets import MAX_SEARCH_PHRASES, node_phrase_state
 from test_creative_flow import make_project
@@ -136,6 +139,69 @@ def test_photo_details_only_show_terms_that_admitted_that_photo(window, library)
     assert [image.id for image in images] == [pictures[0].id]
     assert w._match_reason_text(images[0]) == '语义相关：室内工作区（0.4700）'
     assert w.grid_view._badges_by_image_id[images[0].id] == ['相关：室内工作区']
+
+
+def test_reference_wall_quick_fields_refine_and_restore_only_the_node_candidates(window, library):
+    w = window
+    project_id, node, _ = make_project(w)
+    flow, panel = w.creative_flow, w.filter_panel
+    extras = Path(library[2][0].file_path).parent.parent / 'outside-candidates'
+    extras.mkdir()
+    for i in range(16):
+        Image.new('RGB', (16, 16), 'gray').save(extras / f'unrelated-{i}.png')
+    ImageScanner(w.store, w.thumbnailer).scan_folder(str(extras))
+    wall = w.store.list_images(limit=None)
+    names = ('red-plane.png', 'red-car.png', 'blue-plane.png', 'blue-boat.png')
+    scenes = dict(zip(names, [.50, .49, .48, .47]))
+    worn = dict(zip(names, [.45, .40, .24, .10]))
+    ancient = dict(zip(names, [.15, .48, .12, .20]))
+    primary = flow.search_phrases.state(node).primary
+
+    def semantic(query, **kwargs):
+        scores, default = {primary: (scenes, .10), '破旧': (worn, .92), '古代': (ancient, .92)}[query]
+        images = sorted([replace(im, score=scores.get(im.file_name, default)) for im in wall
+                         if im.id in kwargs['allowed_image_ids']], key=lambda im: -im.score)
+        return SimpleNamespace(images=images, searchable_count=len(images), candidate_limit=len(images))
+
+    def visible():
+        return {im.file_name for im in w.grid_view.images()}
+
+    with patch.object(w.search_service, 'semantic_search', side_effect=semantic):
+        flow.show_planning()
+        flow.document_search.click()
+        w._poll_events()
+        assert visible() == set(names)
+        include, include_mode = panel.quick_fields['include']
+        exclude, exclude_mode = panel.quick_fields['exclude']
+        assert include.isVisible() and exclude.isVisible()
+        assert include_mode.currentData() == exclude_mode.currentData() == 'semantic'
+        include.setText('破旧')
+        include.returnPressed.emit()
+        w._poll_events()
+        assert visible() == {'red-plane.png', 'red-car.png'}
+        exclude.setText('古代')
+        exclude.returnPressed.emit()
+        w._poll_events()
+        assert visible() == {'red-plane.png'}
+        assert '语义相关：破旧' in w._match_reason_text(w.grid_view.images()[0])
+
+        w.workspace_chrome.open_library()
+        assert include_mode.currentData() == exclude_mode.currentData() == 'filename'
+        w.creative_workspace.search_states.clear()
+        w.creative_workspace.open_project(project_id)
+        w._poll_events()
+        assert (include.text(), exclude.text()) == ('破旧', '古代')
+        assert visible() == {'red-plane.png'}
+
+        include.clear()
+        include.returnPressed.emit()
+        w._poll_events()
+        assert visible() == set(names) - {'red-car.png'}
+        panel.clear_button.click()
+        w.simple_search.update()
+        w._poll_events()
+        assert visible() == set(names)
+        assert w.filter_workflow.plan().positive_filters == (SearchFilter('semantic', primary, 50),)
 
 
 def test_ai_review_rejects_new_wording_for_the_same_subject():

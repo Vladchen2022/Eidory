@@ -111,7 +111,10 @@ def test_document_search_and_project_board_have_one_visible_entry(window, app):
     assert [condition.value for condition in w.filter_workflow.plan().positive_filters
             if condition.kind == 'semantic'] == [overview]
     assert not flow.target_area.isVisible()
-    assert not w.filter_panel.isVisible()
+    assert w.filter_panel.isVisible()
+    assert all(field.isVisible() for field, _ in w.filter_panel.quick_fields.values())
+    assert not w.filter_panel.scope_bar.isVisible()
+    assert all(not box.isVisible() for box in w.filter_panel.section_boxes.values())
     assert flow.search_brief.toolTip() == overview
     assert flow.search_brief.text().startswith("关键词：")
     assert w.store.get_creative_node(node.id).note == node.note

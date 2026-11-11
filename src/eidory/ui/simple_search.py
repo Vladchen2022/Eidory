@@ -5,7 +5,7 @@ import numpy as np
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QPushButton, QMenu
 from eidory.core.search_filters import FilterPlan
-from eidory.core.filter_engine import threshold_matches, matching_plan_ids
+from eidory.core.filter_engine import evaluate_plan_matches, threshold_matches
 
 
 class SimpleSearch(QObject):
@@ -98,7 +98,7 @@ class SimpleSearch(QObject):
         if self.pending == 'targets':
             flow.target_hint.setText('编辑后自动更新结果')
         self.rescue.setVisible(gallery and w.current_result_mode == 'search_chain'
-                               and not p._busy and not p.error and not w.grid_view.images())
+                               and not p.compact_reference and not p._busy and not p.error and not w.grid_view.images())
         if self.context is not None and self.context != self.signature():
             self.serial += 1
             self.feedback.clear()
@@ -188,7 +188,7 @@ class SimpleSearch(QObject):
         base = {im.id for im in result.ranked_scope_images or ()}
         overview = next(iter(result.reference_matches), None)
         def count(candidate):
-            keep, exclude = matching_plan_ids(candidate, matches, base, reference_matches=result.reference_matches)
+            keep, exclude, _ = evaluate_plan_matches(candidate, result.filter_matches, matches, base, result.reference_matches)
             return len(keep - exclude - w.result_excluded_image_ids - w.result_excluded_collection_image_ids)
         options = []
         for section in ('include', 'exclude'):

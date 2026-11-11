@@ -108,6 +108,8 @@ def _reference_matches(plan, raw_matches, queries):
 def result_filter_matches(result, condition):
     if condition in result.reference_matches:
         return result.reference_matches[condition]
+    if condition in result.refinement_matches:
+        return result.refinement_matches[condition]
     return threshold_matches(condition, result.filter_matches.get(condition, ()))
 
 
@@ -137,17 +139,42 @@ def same_filter_criteria(first: FilterPlan | None, second: FilterPlan) -> bool:
     return first is not None and criteria(first) == criteria(second)
 
 
-def matching_plan_ids(plan, matches, base_ids, *, reference_matches=None):
+def matching_plan_ids(plan, matches, base_ids, *, reference_matches=None, quick_matches=None):
     includes = [group for group in plan.include if group.filters]
     reference_ids = {condition: {im.id for im in images} for condition, images in (reference_matches or {}).items()}
     include_matches = matches | reference_ids
     positive = set().union(*(matching_group_ids(g, include_matches) for g in includes)) if includes else set(base_ids)
+    quick = quick_matches or {}
     if plan.quick_include:
-        positive &= matches[plan.quick_include]
+        positive &= quick.get(plan.quick_include, matches[plan.quick_include])
     excluded = set().union(*(matching_group_ids(g, matches) for g in plan.exclude))
     if plan.quick_exclude:
-        excluded |= matches[plan.quick_exclude]
+        excluded |= quick.get(plan.quick_exclude, matches[plan.quick_exclude])
     return positive, excluded & positive
+
+
+def evaluate_plan_matches(plan, raw_matches, matches, base_ids, reference):
+    if reference and (plan.quick_include or plan.quick_exclude):
+        # Refine the original node candidates, even after a previous quick
+        # search hid some of them. Both fields use the same baseline; outside
+        # images cannot influence their relative semantic cutoffs.
+        baseline = replace(plan, quick_include=None, quick_exclude=None)
+        keep, exclude = matching_plan_ids(baseline, matches, base_ids, reference_matches=reference)
+        candidates = keep - exclude
+        refined = {}
+        for condition in (plan.quick_include, plan.quick_exclude):
+            if condition is None or condition in refined:
+                continue
+            local = [im for im in raw_matches[condition] if im.id in candidates]
+            selected = threshold_matches(condition, local)
+            if condition.kind == 'semantic':
+                selected = [im for im in selected if im.score is not None and im.score >= .22]
+            refined[condition] = tuple(selected)
+        quick_ids = {condition: {im.id for im in images} for condition, images in refined.items()}
+        positive_ids, excluded_ids = matching_plan_ids(
+            plan, matches, base_ids, reference_matches=reference, quick_matches=quick_ids)
+        return positive_ids, excluded_ids, refined
+    return (*matching_plan_ids(plan, matches, base_ids, reference_matches=reference), {})
 
 
 def rethreshold_result(result: SearchChainResult, plan: FilterPlan) -> SearchChainResult:
@@ -158,11 +185,11 @@ def rethreshold_result(result: SearchChainResult, plan: FilterPlan) -> SearchCha
     raw_matches = {f: raw[(f.kind, f.value)] for f in (*plan.positive_filters, *plan.negative_filters)}
     matches = {f: {im.id for im in threshold_matches(f, images)} for f, images in raw_matches.items()}
     reference = _reference_matches(plan, raw_matches, result.reference_queries)
-    positive_ids, excluded_ids = matching_plan_ids(
-        plan, matches, (im.id for im in result.ranked_scope_images), reference_matches=reference)
+    positive_ids, excluded_ids, refined = evaluate_plan_matches(
+        plan, raw_matches, matches, {im.id for im in result.ranked_scope_images}, reference)
     updated = replace(result, images=[im for im in result.ranked_scope_images if im.id in positive_ids],
                    excluded_image_ids=frozenset(excluded_ids), filter_matches=raw_matches, evaluated_plan=plan,
-                   reference_matches=reference)
+                   reference_matches=reference, refinement_matches=refined)
     return replace(updated, images=rank_phrase_results(updated.images, updated)) if reference else updated
 
 
@@ -248,7 +275,7 @@ class FilterEngine:
             matches[condition] = {im.id for im in threshold_matches(condition, found)}
 
         reference = _reference_matches(plan, raw_matches, reference_queries)
-        positive_ids, excluded_ids = matching_plan_ids(plan, matches, base_ids, reference_matches=reference)
+        positive_ids, excluded_ids, refined = evaluate_plan_matches(plan, raw_matches, matches, base_ids, reference)
         ranked = base
         # Exclusion scores never replace positive ranking. Metadata-only filters
         # retain the base order, including an explicitly frozen result set.
@@ -271,6 +298,7 @@ class FilterEngine:
             ranked_scope_images=tuple(ranked),
             reference_queries=tuple(reference_queries),
             reference_matches=reference,
+            refinement_matches=refined,
             **stats,
         )
         return replace(result, images=rank_phrase_results(result.images, result)) if reference else result

@@ -103,6 +103,7 @@ class SearchChainResult:
     ranked_scope_images: tuple[ImageItem, ...] | None = None
     reference_queries: tuple[str, ...] = ()
     reference_matches: dict[SearchFilter, tuple[ImageItem, ...]] = field(default_factory=dict)
+    refinement_matches: dict[SearchFilter, tuple[ImageItem, ...]] = field(default_factory=dict)
 
 
 VALID_FILTER_KINDS = {

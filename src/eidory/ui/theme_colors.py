@@ -21,42 +21,44 @@ class Theme:
 
 def _theme(id, name, english_name, dark, **colors):
     colors.setdefault("marker", colors["link"])
+    for token, fallback in (
+        ("sidebar", "window"), ("header", "base"), ("dialog", "window"),
+        ("field", "base"), ("gallery", "base"), ("divider", "base"),
+        ("scrollbar", "border"), ("check", "link"),
+    ):
+        colors.setdefault(token, colors[fallback])
     return Theme(id, name, english_name, dark, MappingProxyType(colors))
 
 
 THEMES = (
-    _theme("graphite", "石墨深色", "Graphite", True,
-           window="#242629", base="#202124", raised="#282a2e", button="#303237",
-           hover="#3a3d43", border="#4e5159", text="#e5e5e7", muted="#adb0b9", disabled="#858892",
-           accent="#4b76ba", accent_hover="#5884c8", accent_pressed="#3d649f", accent_text="#ffffff",
-           selection="#384b68", selection_text="#ecf2fc", link="#a8c7ff", warning="#edbd89", warning_fill="#ad7840",
-           canvas="#222427", grid="#292c31", grid_major="#353940", marker="#4f83ff"),
-    _theme("light", "明亮浅色", "Daylight", False,
-           window="#f3f5f8", base="#ffffff", raised="#e9edf3", button="#e7ecf3",
-           hover="#dce4ee", border="#b1bdcd", text="#202b3a", muted="#566477", disabled="#728094",
-           accent="#2d63bb", accent_hover="#2455a3", accent_pressed="#1c4487", accent_text="#ffffff",
-           selection="#dbe8ff", selection_text="#173e75", link="#2455a3", warning="#865020", warning_fill="#a96525",
-           canvas="#eef1f5", grid="#e4e8ee", grid_major="#ccd4df"),
     _theme("paper", "暖纸米白", "Warm Paper", False,
            window="#f3eee4", base="#fbf8f1", raised="#eae2d5", button="#e9dfd0",
            hover="#ded1bd", border="#bdb09b", text="#3a3228", muted="#6d6050", disabled="#8c7e6c",
            accent="#96582f", accent_hover="#7f4826", accent_pressed="#693b20", accent_text="#ffffff",
            selection="#e9d7bd", selection_text="#5c381f", link="#80502d", warning="#7c5220", warning_fill="#a16a28",
            canvas="#f2ecdf", grid="#e9e1d2", grid_major="#d8ccb8"),
-    _theme("midnight", "午夜蓝", "Midnight Blue", True,
-           window="#202a3b", base="#192232", raised="#29354a", button="#2e3c53",
-           hover="#3a4c69", border="#536680", text="#e3eaf5", muted="#aebfd5", disabled="#8091aa",
-           accent="#4e73b2", accent_hover="#5c82c2", accent_pressed="#3c5d95", accent_text="#ffffff",
-           selection="#364e73", selection_text="#e4eeff", link="#a6c7ff", warning="#eac493", warning_fill="#ad8048",
-           canvas="#1b2535", grid="#253247", grid_major="#36465f"),
-    _theme("forest", "森林绿", "Forest", True,
-           window="#24312c", base="#1c2723", raised="#2c3b34", button="#31453b",
-           hover="#3d5648", border="#546f5f", text="#e3ede5", muted="#b0c4b5", disabled="#819c8b",
-           accent="#32765a", accent_hover="#3b8968", accent_pressed="#275c46", accent_text="#ffffff",
-           selection="#355744", selection_text="#e4f6e9", link="#a1d8b5", warning="#e3c493", warning_fill="#a37f47",
-           canvas="#202c26", grid="#2a3a30", grid_major="#3d5143"),
+    # Eagle Light and Gray, measured from the rendered UI. Keep the existing
+    # light/graphite IDs so saved preferences continue into the matching theme.
+    _theme("light", "白色", "White", False,
+           window="#ffffff", base="#fcfcfc", raised="#f3f3f3", button="#efefef",
+           sidebar="#f9f9f9", header="#ffffff", dialog="#fbfbfb", field="#fcfcfc",
+           gallery="#ffffff", divider="#d9d9d9", border="#dbdbdb", scrollbar="#bcbcbc",
+           hover="#eaeaea", text="#333335", muted="#6d6d6f", disabled="#929294",
+           accent="#2172e7", accent_hover="#1565d1", accent_pressed="#1259b8", accent_text="#ffffff",
+           selection="#e5e5e5", selection_text="#333335", link="#0064c8", check="#2172e7",
+           warning="#815d27", warning_fill="#a87a36", canvas="#ffffff", grid="#f3f3f3", grid_major="#dbdbdb"),
+    _theme("graphite", "深灰色", "Dark Gray", True,
+           window="#38373c", base="#3e3e43", raised="#484b4d", button="#4d4e50",
+           sidebar="#3e3e43", header="#38373c", dialog="#424547", field="#2a2a2e",
+           gallery="#38373c", divider="#505055", border="#58595b", scrollbar="#747577",
+           hover="#4f4e54", text="#f8f9fb", muted="#c5c7c8", disabled="#8f9093",
+           # The sampled blue is used for marks; filled text buttons need a
+           # deeper version to keep the white label readable.
+           accent="#1a70c9", accent_hover="#1668bb", accent_pressed="#1358a2", accent_text="#f8f9fb",
+           selection="#515157", selection_text="#f8f9fb", link="#83bfff", check="#3197fe", marker="#3197fe",
+           warning="#f2c794", warning_fill="#ab7944", canvas="#38373c", grid="#3e3e43", grid_major="#515157"),
 )
-DEFAULT_THEME = THEMES[0].id
+DEFAULT_THEME = "paper"
 
 
 def get_theme(theme_id: str | None = None) -> Theme:

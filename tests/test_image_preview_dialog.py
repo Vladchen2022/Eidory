@@ -226,7 +226,6 @@ class ImagePreviewDialogTest(unittest.TestCase):
             dialog._actual_size_image()
             self.assertFalse(dialog.fit_to_window)
             self.assertEqual(dialog.zoom_factor, 1.0)
-            self.assertGreaterEqual(len(dialog._shortcuts), 8)
             dialog._panning = True
             dialog._fit_image_to_window()
             self.assertFalse(dialog._panning)
@@ -1615,9 +1614,13 @@ class ImagePreviewDialogTest(unittest.TestCase):
         event = QKeyEvent(
             QEvent.Type.KeyPress,
             Qt.Key.Key_W,
-            Qt.KeyboardModifier.MetaModifier,
+            Qt.KeyboardModifier.ControlModifier,
         )
         self.assertTrue(ImagePreviewDialog._is_close_shortcut(event))
+        self.assertFalse(ImagePreviewDialog._is_close_shortcut(QKeyEvent(
+            QEvent.Type.KeyPress, Qt.Key.Key_W,
+            Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+        )))
         esc_event = QKeyEvent(
             QEvent.Type.KeyPress,
             Qt.Key.Key_Escape,
@@ -1657,7 +1660,7 @@ class ImagePreviewDialogTest(unittest.TestCase):
             event = QKeyEvent(
                 QEvent.Type.KeyPress,
                 Qt.Key.Key_W,
-                Qt.KeyboardModifier.MetaModifier,
+                Qt.KeyboardModifier.ControlModifier,
             )
             self.assertTrue(dialog.eventFilter(dialog.video_widget, event))
             self.assertTrue(event.isAccepted())
@@ -1738,7 +1741,8 @@ class ImagePreviewDialogTest(unittest.TestCase):
 
             self.assertIsNone(store.get_image(image_id))
             self.assertTrue(image_path.exists())
-            self.assertFalse(thumbnail_path.exists())
+            self.assertTrue(thumbnail_path.exists())
+            self.assertEqual([item.id for item in store.trash_images_for_display()], [image_id])
             dialog.close()
 
 

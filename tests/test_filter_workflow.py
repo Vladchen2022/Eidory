@@ -13,7 +13,7 @@ import pytest
 from PIL import Image
 from PySide6.QtCore import QThreadPool, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton
+from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QPushButton
 
 from eidory.config import AppPaths
 from eidory.core.filter_engine import FilterEngine
@@ -94,33 +94,78 @@ def visible_names(result):
     return {im.file_name for im in result.images if im.id not in result.excluded_image_ids}
 
 
-def test_two_quick_fields_apply_without_changing_group_logic(window):
+def test_saved_filename_search_keeps_its_rules_until_quick_text_is_edited(window):
     w = window
-    advanced = FilterPlan(include=(FilterGroup((SearchFilter("keyword", "plane"),
-                                               SearchFilter("keyword", "car")), "any"),))
-    w.filter_workflow.apply(advanced)
+    advanced = (FilterGroup((SearchFilter("keyword", "plane"), SearchFilter("keyword", "car")), "any"),)
+    saved = FilterPlan(include=advanced, quick_include=SearchFilter("filename", "red"),
+                       quick_exclude=SearchFilter("filename", "plane"))
+    w.filter_workflow.apply(FilterPlan.from_payload(saved.to_payload()))
     w._poll_events()
-    fields = w.filter_panel.quick_fields
-    include, _ = fields["include"]
-    exclude, mode = fields["exclude"]
-    include.setText("red")
-    exclude.setText("plane")
+    panel = w.filter_panel
+    exclude = panel.quick_fields["exclude"]
+    assert exclude.text() == "plane"
+    assert not panel.quick_strength_sliders["exclude"].isVisible()
+    assert {im.file_name for im in w.grid_view.images()} == {"red-car.png"}
+    exclude.setText("boat")
+    assert panel.quick_strength_sliders["exclude"].isVisible()
     exclude.returnPressed.emit()
     w._poll_events()
     plan = w.filter_workflow.plan()
-    assert plan.include == advanced.include
+    assert plan.include == advanced
     assert plan.quick_include == SearchFilter("filename", "red")
-    assert plan.quick_exclude == SearchFilter("filename", "plane")
-    assert {im.file_name for im in w.grid_view.images()} == {"red-car.png"}
-    mode.setCurrentIndex(mode.findData("semantic"))
-    exclude.returnPressed.emit()
-    w._poll_events()
-    assert w.filter_workflow.plan().quick_exclude == SearchFilter("semantic", "plane", 50)
+    assert plan.quick_exclude == SearchFilter("semantic", "boat", 50)
     assert w.grid_view.images() == []
     w.filter_workflow.undo()
     w._poll_events()
-    assert w.filter_workflow.plan() == plan
-    assert mode.currentData() == "filename"
+    assert w.filter_workflow.plan() == saved
+    assert not panel.quick_strength_sliders["exclude"].isVisible()
+
+
+def test_quick_semantic_strengths_are_staged_then_update_both_sides_live(window):
+    panel = window.filter_panel
+    include = panel.quick_fields["include"]
+    exclude = panel.quick_fields["exclude"]
+    keep = panel.quick_strength_sliders["include"]
+    omit = panel.quick_strength_sliders["exclude"]
+    assert include.placeholderText() == exclude.placeholderText() == "输入搜索词，搜索语义，按回车就行了。"
+    assert not any(card.findChildren(QComboBox) for card in panel.section_boxes.values())
+    assert keep.isVisible() and omit.isVisible()
+    assert keep.value() == omit.value() == 50
+
+    include.setText("plane")
+    keep.setValue(95)
+    QTest.qWait(500)
+    assert window.filter_workflow.plan().quick_include is None
+    assert panel.draft.quick_include == SearchFilter("semantic", "plane", 95)
+    include.returnPressed.emit()
+    window._poll_events()
+    assert len(window.grid_view.images()) == 1
+    assert window.filter_workflow.plan().quick_include.score_threshold == 95
+
+    with patch.object(window.search_service, "semantic_search", side_effect=AssertionError("reuse existing scores")):
+        keep.setSliderDown(True)
+        keep.setValue(0)
+        keep.setSliderDown(False)
+        assert len(window.grid_view.images()) == 4
+    exclude.setText("boat")
+    omit.setValue(100)
+    exclude.returnPressed.emit()
+    window._poll_events()
+    assert len(window.grid_view.images()) == 3
+    assert window.filter_workflow.plan().quick_exclude.score_threshold == 100
+
+    with patch.object(window.search_service, "semantic_search", side_effect=AssertionError("reuse existing scores")):
+        omit.setSliderDown(True)
+        omit.setValue(0)
+        omit.setSliderDown(False)
+        assert not window.grid_view.images()
+    assert window.filter_workflow.plan().quick_include.score_threshold == 0
+    assert window.filter_workflow.plan().quick_exclude.score_threshold == 0
+    assert panel.quick_strength_values["exclude"].text() == "0"
+    window.filter_workflow.undo()
+    window._poll_events()
+    assert omit.value() == 100 and keep.value() == 0
+    assert omit.isVisible() and keep.isVisible()
 
 
 RED = SearchFilter("color", (255, 0, 0), 50)
@@ -416,7 +461,8 @@ def test_pending_query_keeps_completed_exclusions_and_disables_sort_and_save(win
     with patch.object(window, "_start_background_task", side_effect=lambda target, **kw: pending.append(target)):
         window.filter_workflow.apply(FilterPlan(exclude=(FilterGroup((RED, PLANE), "any"),)))
         assert not window.sort_combo.isEnabled()
-        assert not window.save_result_set_button.isEnabled()
+        window._build_save_search_menu()
+        assert not window.save_search_menu.actions()[1].isEnabled()
         window._on_sort_changed()
         assert {im.id for im in window.grid_view.images()} == before
         pending[0]()
@@ -516,76 +562,49 @@ def test_pending_live_adjustment_cannot_replay_after_scope_query_starts(window):
     assert len(window.grid_view.images()) == 1
 
 
-def test_two_filter_cards_contain_their_search_and_condition_controls(window):
-    window.resize(2352, 1243)
-    apply(window, FilterPlan(
-        (FilterGroup((SearchFilter("semantic", "破旧墙壁", 70), RED)),),
-        (FilterGroup((SearchFilter("keyword", "黑白摄影"),)),),
-    ))
-    panel = window.filter_panel
-    for width in (2352, 1400, 1120):
-        window.resize(width, 950)
-        QTest.qWait(50)
-        left, right = panel.section_boxes["include"], panel.section_boxes["exclude"]
-        assert left.isVisible() and right.isVisible()
-        assert left.geometry().right() < right.x()
-        assert abs(left.width() - right.width()) <= 1
-        assert left.y() == right.y()
-        for section, title, card in (('include', '保留', left), ('exclude', '排除', right)):
-            field, mode = panel.quick_fields[section]
-            assert field.isVisible() and mode.isVisible()
-            assert card.isAncestorOf(field) and card.isAncestorOf(mode)
-            assert [label.text() for label in card.findChildren(QLabel) if label.text() == title] == [title]
-            buttons = {button.accessibleName() or button.text(): button for button in card.findChildren(QPushButton) if button.isVisible()}
-            for name in (f'{title}第 1 组：添加筛选项', f'新建{title}组', f'{title}第 1 组匹配方式'):
-                button = buttons[name]
-                assert button.isVisible() and card.rect().contains(button.mapTo(card, button.rect().bottomRight()))
-            assert buttons[f'新建{title}组'].mapTo(card, buttons[f'新建{title}组'].rect().topLeft()).y() > panel.section_scrolls[section].geometry().bottom()
-        first, second = panel.condition_rows["include", 0, 0], panel.condition_rows["include", 0, 1]
-        assert first.geometry().bottom() < second.y()
-        assert first.width() == second.width()
-        assert left.isAncestorOf(first)
-        assert right.isAncestorOf(panel.condition_rows["exclude", 0, 0])
-        for scroll in panel.section_scrolls.values():
-            assert scroll.verticalScrollBar().maximum() == 0
-        for slider in panel.strength_sliders.values():
-            assert slider.isVisible() and slider.width() >= 80
-            assert slider.geometry().right() < slider.parentWidget().width()
-        # The new-group action takes one footer row below the conditions.
-        assert panel.height() <= 265
-
-
-def test_five_condition_rows_grow_and_shrink_without_padding_empty_exclusion_box(window):
-    panel = window.filter_panel
+def test_filter_windows_keep_gallery_geometry_and_edit_both_sides(window):
     window.resize(1400, 900)
-    # Quick search is independent of grouped rules, even when it has a value.
-    panel.set_plan(FilterPlan(quick_exclude=SearchFilter("filename", "blue")), force=True)
+    panel = window.filter_panel
     QTest.qWait(50)
-    assert all(box.isVisible() for box in panel.section_boxes.values())
-    assert not panel.section_scrolls['exclude'].isVisible()
-    assert not any(footer.isVisible() for footer in panel.section_footers.values())
-    empty_right_height = panel.section_boxes["exclude"].height()
-    conditions = tuple(SearchFilter("semantic", f"condition {index}", 50) for index in range(5))
-    panel.set_plan(FilterPlan((FilterGroup(conditions),)), force=True)
+    gallery_size = window.center_result_stack.size()
+    card_heights = {key: card.height() for key, card in panel.section_boxes.items()}
+
+    conditions = tuple(SearchFilter("semantic", f"场景 {index}", 50) for index in range(20))
+    panel.set_plan(FilterPlan((FilterGroup(conditions[:10]), FilterGroup(conditions[10:])),
+                             (FilterGroup((RED,)),)), force=True)
     QTest.qWait(50)
-    five_height = panel.section_boxes["include"].height()
-    assert len(panel.condition_rows) == 5
-    assert panel.section_scrolls["include"].verticalScrollBar().maximum() == 0
-    assert panel.section_boxes["exclude"].height() == empty_right_height
-    assert panel.section_footers['include'].isVisible()
-    assert not panel.section_footers['exclude'].isVisible()
-    for _ in range(4):
-        panel.remove_condition("include", 0, 1)
+    assert window.center_result_stack.size() == gallery_size
+    for key, card in panel.section_boxes.items():
+        assert card.height() == card_heights[key]
+        field = panel.quick_fields[key]
+        slider = panel.quick_strength_sliders[key]
+        assert field.isVisible() and slider.isVisible()
+        assert card.isAncestorOf(field) and card.isAncestorOf(slider)
+        assert not panel.section_windows[key].isVisible()
+
+    panel.section_buttons["include"].click()
     QTest.qWait(50)
-    assert five_height - panel.section_boxes["include"].height() == 4 * 34
-    # The permanently visible empty right box can receive its first condition.
-    panel.put_condition("exclude", 0, RED)
-    assert panel.draft.exclude[0].filters == (RED,)
-    assert panel.section_boxes["exclude"].isAncestorOf(panel.condition_rows["exclude", 0, 0])
-    panel.section_footers['exclude'].findChild(QPushButton).click()
+    include = panel.section_windows["include"]
+    assert include.isVisible()
+    assert include.isAncestorOf(panel.condition_rows["include", 1, 9])
+    assert panel.section_scrolls["include"].verticalScrollBar().maximum() > 0
+    assert window.center_result_stack.size() == gallery_size
+
+    panel.section_buttons["exclude"].click()
+    QTest.qWait(50)
+    exclude = panel.section_windows["exclude"]
+    assert not include.isVisible() and exclude.isVisible()
+    assert exclude.isAncestorOf(panel.condition_rows["exclude", 0, 0])
+    panel.section_footers["exclude"].findChild(QPushButton).click()
     assert panel.draft.exclude == (FilterGroup((RED,)), FilterGroup())
     panel.remove_condition("exclude", 0, 0)
+    assert "1 项" not in panel.section_buttons["exclude"].accessibleName()
+    assert not panel.section_footers["exclude"].isVisible()
+    QTest.keyClick(exclude, Qt.Key.Key_Escape)
+    assert not exclude.isVisible()
+    assert window.center_result_stack.size() == gallery_size
+
+    apply(window, FilterPlan(exclude=(FilterGroup((RED,)), FilterGroup((PLANE,)))))
     QTest.qWait(50)
-    assert panel.section_boxes["exclude"].isVisible()
-    assert not panel.section_footers['exclude'].isVisible()
-    assert panel.section_boxes["exclude"].height() == empty_right_height
+    assert window.current_result_mode == "search_chain"
+    assert window.center_result_stack.size() == gallery_size

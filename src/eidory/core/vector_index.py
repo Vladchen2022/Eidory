@@ -72,15 +72,33 @@ class VectorIndex:
 
     def _compact_updates(self) -> None:
         """Publish a new immutable snapshot without rereading the database."""
-        ids = sorted((set(self._id_to_index) | set(self._updates)) - self._removed)
+        if not self._updates and not self._removed:
+            return
+        keep = np.ones(len(self._image_ids), dtype=bool)
+        removed_rows = [self._id_to_index[i] for i in self._removed
+                        if i in self._id_to_index]
+        keep[removed_rows] = False
+        ids = self._image_ids[keep]
+        new_ids = [i for i in self._updates if i not in self._id_to_index]
+        if new_ids:
+            ids = np.concatenate((ids, np.asarray(new_ids, dtype=np.int64)))
         matrix = np.empty((len(ids), self.embedding_dim), dtype=np.float32)
-        for row, image_id in enumerate(ids):
-            vector = self._updates.get(image_id)
-            matrix[row] = vector if vector is not None else self._matrix[self._id_to_index[image_id]]
+        base_count = int(np.count_nonzero(keep))
+        matrix[:base_count] = self._matrix[keep] if removed_rows else self._matrix
+        id_to_index = {int(image_id): row for row, image_id in enumerate(ids)}
+        if self._updates:
+            update_ids = list(self._updates)
+            rows = [id_to_index[i] for i in update_ids]
+            matrix[rows] = np.stack([self._updates[i] for i in update_ids])
+        if len(ids) > 1 and np.any(ids[1:] < ids[:-1]):
+            order = np.argsort(ids)
+            ids = ids[order]
+            matrix = matrix[order]
+            id_to_index = {int(image_id): row for row, image_id in enumerate(ids)}
         matrix.flags.writeable = False
-        self._image_ids = np.asarray(ids, dtype=np.int64)
+        self._image_ids = ids
         self._matrix = matrix
-        self._id_to_index = {image_id: row for row, image_id in enumerate(ids)}
+        self._id_to_index = id_to_index
         self._updates.clear()
         self._removed.clear()
 
@@ -114,28 +132,53 @@ class VectorIndex:
             removed = set(self._removed)
 
         if allowed_image_ids is None:
-            candidate_ids = [int(i) for i in image_ids if i not in removed]
-            candidate_ids.extend(i for i in updates if i not in id_to_index)
+            # The published arrays are immutable. Score them directly instead
+            # of rebuilding a Python ID list and gathering every score again.
+            candidate_ids = image_ids
+            candidate_scores = matrix @ query
             if updates:
-                candidate_ids.sort()
+                update_ids = list(updates)
+                update_scores = np.stack([updates[i] for i in update_ids]) @ query
+                new_ids = []
+                new_scores = []
+                for image_id, score in zip(update_ids, update_scores):
+                    row = id_to_index.get(image_id)
+                    if row is None:
+                        new_ids.append(image_id)
+                        new_scores.append(score)
+                    else:
+                        candidate_scores[row] = score
+                if new_ids:
+                    candidate_ids = np.concatenate((image_ids, np.asarray(new_ids, dtype=np.int64)))
+                    candidate_scores = np.concatenate((candidate_scores, np.asarray(new_scores, dtype=np.float32)))
+            if removed:
+                keep = np.ones(len(candidate_ids), dtype=bool)
+                removed_rows = [id_to_index[i] for i in removed if i in id_to_index]
+                keep[removed_rows] = False
+                candidate_ids = candidate_ids[keep]
+                candidate_scores = candidate_scores[keep]
+            if updates and len(candidate_ids) > 1 and np.any(candidate_ids[1:] < candidate_ids[:-1]):
+                order = np.argsort(candidate_ids)
+                candidate_ids = candidate_ids[order]
+                candidate_scores = candidate_scores[order]
         else:
             candidate_ids = [int(i) for i in allowed_image_ids
                              if i not in removed and (i in id_to_index or i in updates)]
-        if not candidate_ids:
+            indexes = np.asarray([id_to_index.get(i, -1) for i in candidate_ids], dtype=np.int64)
+            in_base = indexes >= 0
+            candidate_scores = np.empty(len(candidate_ids), dtype=np.float32)
+            # Small node/folder scopes need not multiply the entire library matrix.
+            if len(candidate_ids) < matrix.shape[0] // 4:
+                candidate_scores[in_base] = matrix[indexes[in_base]] @ query
+            else:
+                scores = matrix @ query
+                candidate_scores[in_base] = scores[indexes[in_base]]
+            if updates:
+                positions = [j for j, i in enumerate(candidate_ids) if i in updates]
+                if positions:
+                    candidate_scores[positions] = np.vstack([updates[candidate_ids[j]] for j in positions]) @ query
+        if len(candidate_ids) == 0:
             return []
-        indexes = np.asarray([id_to_index.get(i, -1) for i in candidate_ids], dtype=np.int64)
-        in_base = indexes >= 0
-        candidate_scores = np.empty(len(candidate_ids), dtype=np.float32)
-        # Small node/folder scopes need not multiply the entire library matrix.
-        if len(candidate_ids) < matrix.shape[0] // 4:
-            candidate_scores[in_base] = matrix[indexes[in_base]] @ query
-        else:
-            scores = matrix @ query
-            candidate_scores[in_base] = scores[indexes[in_base]]
-        if updates:
-            positions = [j for j, i in enumerate(candidate_ids) if i in updates]
-            if positions:
-                candidate_scores[positions] = np.vstack([updates[candidate_ids[j]] for j in positions]) @ query
 
         k = min(top_k, len(candidate_ids))
         if k == candidate_scores.shape[0]:
@@ -144,18 +187,21 @@ class VectorIndex:
             local_candidates = np.argpartition(-candidate_scores, k - 1)[:k]
             order = local_candidates[np.argsort(-candidate_scores[local_candidates])]
         return [
-            (candidate_ids[index], float(candidate_scores[index]))
+            (int(candidate_ids[index]), float(candidate_scores[index]))
             for index in order
         ]
 
 
 def _normalize_matrix(matrix: np.ndarray) -> np.ndarray:
-    if matrix.size == 0:
-        return matrix.astype(np.float32, copy=False)
     matrix = matrix.astype(np.float32, copy=False)
-    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-    norms[norms == 0] = 1
-    return matrix / norms
+    if not matrix.flags.writeable:
+        matrix = matrix.copy()
+    for start in range(0, len(matrix), 2048):
+        block = matrix[start:start + 2048]
+        norms = np.linalg.norm(block, axis=1, keepdims=True)
+        norms[norms == 0] = 1
+        block /= norms
+    return matrix
 
 
 def _normalize_vector(vector: np.ndarray, embedding_dim: int) -> np.ndarray:

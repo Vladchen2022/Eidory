@@ -21,6 +21,7 @@ model are still changing.
 - Repairs missing files by relinking a single file or remapping a moved folder prefix.
 - Detects exact and near-duplicate image candidates without deleting anything automatically.
 - Supports multi-image comparison for final reference judgment.
+- Searches the web for a library image with Google Lens and supports verified, reversible replacement from the photo wall without losing library metadata.
 - Offers local ComfyUI text-to-image generation, masked editing, and AI upscaling in the image preview, with result review before saving or replacing originals.
 - Uses local embeddings for image semantic search.
 - Uses an LLM provider for AI semantic probes and reference grouping.
@@ -83,6 +84,10 @@ Eidory indexes files in place. Importing means “record these files in Eidory a
 assign them to the selected logical folder”; it does not copy the source files.
 
 ## Search
+
+Right-click one image and choose `搜索高清图片（Google）…`. Eidory makes a metadata-free preview available through a [Pinggy HTTPS tunnel](https://pinggy.io/docs/http_tunnels/) for up to two minutes and opens Google Lens in the default browser. This does not require a Google Cloud account or API key. Once you download a larger copy, drag its file onto the original thumbnail to compare both images. Eidory verifies the dimensions and frame, keeps the original location and library metadata, and backs up the original before replacing it. To undo, right-click the image and choose `撤销高清替换…`. Drop files into empty space to import normally.
+
+To find candidates inside Eidory, you can also save an optional [Google Cloud Vision API key](https://cloud.google.com/vision/docs/detecting-web) in the Mac Keychain via `设置 → 模型 → 高清搜图`.
 
 The filter panel separates scope, rules, and sorting. Choose the whole library,
 one or more folders (including descendants), or freeze the current wall as a

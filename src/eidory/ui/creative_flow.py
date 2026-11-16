@@ -153,7 +153,7 @@ class CreativeFlow(QObject):
         self.draft_button = button('AI 生成节点和关键词', self.create_ai_project, actions, primary=True)
         self.draft_button.setToolTip('按创作类型为各节点写好初稿和找图关键词。每个节点都可以继续编辑。')
         self.start_brief.textChanged.connect(self.refresh_start_actions)
-        button('让 AI 提供主题', self.suggest_project, actions)
+        self.suggest_button = button('让 AI 提供主题', self.suggest_project, actions)
         self.refresh_start_actions()
         actions.addStretch()
         layout.addLayout(actions)
@@ -196,8 +196,10 @@ class CreativeFlow(QObject):
 
     def refresh_start_actions(self):
         ready = bool(self.start_brief.toPlainText().strip())
+        busy = self.initial_drafts.is_busy()
         self.create_button.setEnabled(ready)
-        self.draft_button.setEnabled(ready and not self.initial_drafts.is_busy())
+        self.draft_button.setEnabled(ready and not busy)
+        self.suggest_button.setEnabled(not busy)
 
     def create_ai_project(self):
         if self.initial_drafts.is_busy():
@@ -211,12 +213,13 @@ class CreativeFlow(QObject):
         self.w._refresh_creative_projects(select_project_id=project_id)
         self.show_overview()
 
+    def theme_inputs(self):
+        return (self.start_template.currentData(), self.start_brief.toPlainText().strip(),
+                self.start_extra.toPlainText().strip())
+
     def suggest_project(self):
-        w = self.w
-        w.creative_template_combo.setCurrentIndex(w.creative_template_combo.findData(self.start_template.currentData()))
-        w.creative_brief_input.setPlainText(self.start_brief.toPlainText())
-        w.creative_extra_input.setPlainText(self.start_extra.toPlainText())
-        w.creative_ai_project_button.click()
+        if not self.initial_drafts.is_busy():
+            self.w._generate_creative_project_seed(theme_inputs=self.theme_inputs())
 
     def browse_library(self):
         self.w.workspace_chrome.open_library()
@@ -279,8 +282,21 @@ class CreativeFlow(QObject):
 
     def editor_options(self):
         dialog = QDialog(self.w)
-        dialog.setWindowTitle('内容形式与恢复')
+        dialog.setWindowTitle('内容选项')
         layout = QVBoxLayout(dialog)
+        node = self.w._current_creative_node()
+        if node:
+            requirements = QComboBox()
+            requirements.setAccessibleName('参考状态')
+            for title, value in [('需要参考', 'needed'), ('无需参考图', 'none'), ('参考已齐', 'resolved')]:
+                requirements.addItem(title, value)
+            current = self.w.workflow_upgrade.state.options(node.id)['reference_requirement']
+            requirements.setCurrentIndex(requirements.findData(current))
+            requirements.currentIndexChanged.connect(
+                lambda: self.set_requirement(node.id, requirements.currentData())
+            )
+            layout.addWidget(QLabel('参考状态'))
+            layout.addWidget(requirements)
         combo = QComboBox()
         for i in range(self.cw.format_combo.count()):
             combo.addItem(self.cw.format_combo.itemText(i), self.cw.format_combo.itemData(i))
@@ -365,6 +381,8 @@ class CreativeFlow(QObject):
         self.undo_remove.hide()
         layout.addLayout(row)
         self.reference_index = self.w.right_tab_widget.addTab(self.reference_page, '参考')
+        self.w.right_tab_widget.currentChanged.connect(self._refresh_reference_tray)
+        self.reference_scroll.installEventFilter(self)
         from eidory.ui.board_inspector import BoardInspector
         self.board_inspector = BoardInspector(self.w, self.reference_page)
         self._on_board = False
@@ -504,7 +522,6 @@ class CreativeFlow(QObject):
             self.home_stack.setCurrentWidget(self.overview if node else self.start)
         else:
             w.center_result_stack.setCurrentWidget(self.cw.planning_scroll)
-        w.right_tab_widget.setCurrentIndex(self.reference_index)
         self.cw.refresh()
         w.statusBar().showMessage('构思 · ' + self.cw.context_label.text())
 
@@ -960,14 +977,51 @@ class CreativeFlow(QObject):
         if first_root_layout and w._current_board_image_ids:
             w.project_board_view.arrange_by_labels()
             w._save_current_board_layout_if_needed(force=True)
+        # Switch the inner stack before selecting its tab. The final refresh
+        # is deferred during navigation, so the old reference tray may still
+        # contain hundreds of icons that Qt would lay out on show.
+        self.reference_page.setCurrentWidget(self.board_inspector.page)
         w.right_tab_widget.setCurrentIndex(self.reference_index)
 
     def eventFilter(self, obj, event):
+        if obj is getattr(self, 'reference_scroll', None) and event.type() == QEvent.Type.Show:
+            self._refresh_reference_tray()
         if obj is getattr(self, 'search_brief', None) and event.type() in (QEvent.Type.Resize, QEvent.Type.FontChange):
             self._update_search_brief()
         if obj is self.overview and event.type() in (QEvent.Type.Resize, QEvent.Type.FontChange):
             QTimer.singleShot(0, self.refresh)
         return False
+
+    def _refresh_reference_tray(self, *_args):
+        w = self.w
+        if (self.refreshing or w._closing or not self.reference_scroll.isVisible()
+                or w.center_result_stack.currentWidget() is not w.grid_view
+                or w.current_result_mode != 'creative_node'):
+            return
+        self._populate_reference_tray(w._current_creative_node())
+
+    def _populate_reference_tray(self, node):
+        w = self.w
+        ids = w.store.creative_node_image_ids(node.id, include_descendants=True) if node else []
+        memberships = self.tray_memberships(node)
+        tray_key = (node.id if node else None, tuple(ids), memberships)
+        if tray_key != self._tray_key:
+            self._tray_key = tray_key
+            self.tray.clear()
+            grades = {'primary': '★ 主参考', 'candidate': '备选', 'unused': '暂不采用'}
+            for im in w.store.images_by_ids(ids):
+                owners = memberships.get(im.id, [])
+                descriptions = [r['title'] + ' · ' + grades[r['status']] +
+                                (' · ' + r['purpose'] if r['purpose'] else '') for r in owners]
+                caption = descriptions[0] if len(descriptions) == 1 else f'已用于 {len(descriptions)} 处'
+                item = QListWidgetItem(QIcon(im.thumbnail_path) if im.thumbnail_path else QIcon(), caption)
+                item.setData(Qt.ItemDataRole.UserRole, im.id)
+                item.setData(Qt.ItemDataRole.UserRole + 1, owners)
+                item.setToolTip(im.file_name + '\n' + '\n'.join(descriptions))
+                self.tray.addItem(item)
+            self.tray_note.setText('点击缩略图可调整等级、用途，或移出此处。' if ids else '收集后，缩略图会出现在这里。')
+            self.tray_selected(None)
+        self.tray_heading.setText(f'已收集 {len(ids)} 张')
 
     def tray_memberships(self, node):
         if not node:
@@ -1025,7 +1079,7 @@ class CreativeFlow(QObject):
             heading = QHBoxLayout()
             heading.addWidget(label(node.title, role='flowSubtitle'), 1)
             pending = state['proposal_note'] or state['proposal_entries_json']
-            heading.addWidget(label('已确定' if state['locked'] else '有待选建议' if pending else '可继续构思', role='muted'))
+            heading.addWidget(label('待采纳' if pending else '已确定' if state['locked'] else '可继续构思', role='muted'))
             layout.addLayout(heading)
             entries = decode_entries(state['entries_json'])
             text = ' · '.join(r['name'] for r in entries['rows']) if entries else node.note
@@ -1043,30 +1097,33 @@ class CreativeFlow(QObject):
                     pixmap = QPixmap(image.thumbnail_path)
                     preview.setPixmap(pixmap.scaled(48, 42, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
                 previews.addWidget(preview)
-            previews.addWidget(label(f'{len(ids)} 张参考' if ids else '尚未收集参考', role='muted'))
             previews.addStretch()
-            layout.addLayout(previews)
+            if ids:
+                layout.addLayout(previews)
             branch = [r for r in checks if r['id'] == node.id or in_branch(r['id'], node.id)]
+            primary = sum(r['primary_count'] for r in branch)
+            stats = f'{len(ids)} 张参考 · {primary} 处主参考'
+            own = next((r for r in branch if r['id'] == node.id), None)
+            requirement_labels = {'none': '无需参考图', 'resolved': '参考已齐'}
+            if own and own['requirement'] in requirement_labels:
+                stats += ' · ' + requirement_labels[own['requirement']]
+            layout.addWidget(label(stats, role='muted'))
             for record in branch:
-                line = QVBoxLayout()
-                line.setSpacing(3)
-                caption = ('↳ ' + record['title'] + ' · ') if record['id'] != node.id else ''
-                line.addWidget(label(caption + str(record['primary_count']) + ' 张主参考', role='muted'), 1)
-                choice = QComboBox()
-                choice.setAccessibleName('参考需要：' + record['title'])
-                for title, value in [('需要参考', 'needed'), ('无需参考图', 'none'), ('参考已齐', 'resolved')]:
-                    choice.addItem(title, value)
-                choice.setCurrentIndex(choice.findData(record['requirement']))
-                choice.currentIndexChanged.connect(lambda _=False, nid=record['id'], box=choice: self.set_requirement(nid, box.currentData()))
-                line.addWidget(choice)
-                layout.addLayout(line)
+                descendant = record['id'] != node.id
+                caption = ('↳ ' + record['title'] + ' · ') if descendant else ''
+                if descendant:
+                    descendant_statuses = []
+                    if record['proposal'] or record['proposal_entries']:
+                        descendant_statuses.append('待采纳')
+                    if record['requirement'] in requirement_labels:
+                        descendant_statuses.append(requirement_labels[record['requirement']])
+                    if descendant_statuses:
+                        layout.addWidget(label(caption + ' · '.join(descendant_statuses), role='muted'))
                 if record['needs_review']:
                     review = QHBoxLayout()
                     review.addWidget(label(caption + '主题已改变，需复核', role='muted'), 1)
                     button('已复核', lambda _=False, nid=record['id']: self.review_node(nid), review)
                     layout.addLayout(review)
-                elif record['proposal'] or record['proposal_entries']:
-                    layout.addWidget(label(caption + 'AI 建议待采纳', role='muted'))
             self.cards_layout.addWidget(card, index // columns, index % columns)
 
     @undoable("调整参考需要")
@@ -1174,11 +1231,11 @@ class CreativeFlow(QObject):
                                                 if plan and plan.has_refinements
                                                 else '没有足够相关的参考图，可以返回构思调整关键词。')
                 else:
-                    self.search_context.setText(f'按「{node.title}」{source}匹配 · {count} 张')
+                    self.search_context.setText(f'按「{node.title}」{source}匹配')
             elif target and target != '__toolbar__':
-                self.search_context.setText(f'仅看「{target}」 · {len(self.w.grid_view._images)} 张')
+                self.search_context.setText(f'仅看「{target}」')
             else:
-                self.search_context.setText(f'综合参考 · {len(self.w.grid_view._images)} 张')
+                self.search_context.setText('综合参考')
         if dirty or busy:
             self.cw.collect_button.setEnabled(False)
         if hasattr(self.w, "simple_search"):
@@ -1201,7 +1258,7 @@ class CreativeFlow(QObject):
                 w.edit_history.refresh()
             node = w._current_creative_node()
             previews = [p for p in w._preview_dialogs if p.collect_title]
-            cw.collect_button.setVisible(not previews)
+            cw.collect_button.setVisible(node is not None and not previews)
             for preview in previews:
                 w._refresh_preview_collection(preview, preview.current_image())
             on_start = not w.current_creative_project_id and w.center_result_stack.currentWidget() is self.home
@@ -1221,10 +1278,20 @@ class CreativeFlow(QObject):
             is_gallery = w.center_result_stack.currentWidget() is w.grid_view
             is_board = w.center_result_stack.currentWidget() is w.project_board_view
             self.board_inspector.actions.setVisible(is_board)
-            self.reference_page.setCurrentWidget(self.board_inspector.page if is_board else self.reference_scroll)
             w.right_tab_widget.setTabText(self.reference_index, '图片属性' if is_board else '参考')
             collected = is_gallery and w.current_result_mode == 'creative_node'
+            show_reference = bool(w.current_creative_project_id and collected)
+            if not show_reference and self.tray.count():
+                self._tray_key = None
+                self.tray.clear()
+            if not is_board and not show_reference:
+                # Hide the tab before swapping pages, so leaving a board
+                # doesn't lay out the reference tray even briefly.
+                w.right_tab_widget.setTabVisible(self.reference_index, False)
+            self.reference_page.setCurrentWidget(self.board_inspector.page if is_board else self.reference_scroll)
             w.right_tab_widget.setTabVisible(1, not is_board and (not w.current_creative_project_id or collected))
+            if is_board or show_reference:
+                w.right_tab_widget.setTabVisible(self.reference_index, True)
             self.grade_bar.setVisible(not is_board)
             if is_board:
                 self.board_inspector.refresh()
@@ -1240,7 +1307,6 @@ class CreativeFlow(QObject):
                     b.blockSignals(True)
                     b.setChecked(i == 1)
                     b.blockSignals(False)
-            w.right_tab_widget.setTabVisible(self.reference_index, bool(w.current_creative_project_id and (is_board or collected)))
             if w.current_creative_project_id and not is_board and not collected and w.right_tab_widget.currentIndex() in (1, self.reference_index):
                 w.right_tab_widget.setCurrentIndex(0)
             if w.center_result_stack.currentWidget() is self.home:
@@ -1253,7 +1319,7 @@ class CreativeFlow(QObject):
                 self.target_area.hide()
                 self.search_notice.hide()
                 w.filter_panel.set_reference_mode(False)
-                for widget in (w.shuffle_results_button, w.save_result_set_button, w.thumbnail_size_label, w.thumbnail_size_slider):
+                for widget in (w.shuffle_results_button, w.thumbnail_size_label, w.thumbnail_size_slider):
                     widget.hide()
                 return
             self.refresh_editor(node, state)
@@ -1311,24 +1377,8 @@ class CreativeFlow(QObject):
                 if not rows:
                     self.target_layout.addWidget(label('先写一条想法，也可以直接添加找图目标。', role='muted'))
             self.refresh_target_controls()
-            ids = w.store.creative_node_image_ids(node.id, include_descendants=True) if node and not is_board else []
-            memberships = self.tray_memberships(node) if not is_board else {}
-            tray_key = (node.id if node else None, tuple(ids), repr(memberships))
-            if tray_key != self._tray_key:
-                self._tray_key = tray_key
-                self.tray.clear()
-                for im in w.store.images_by_ids(ids):
-                    owners = memberships.get(im.id, [])
-                    descriptions = [r['title'] + ' · ' + {'primary': '★ 主参考', 'candidate': '备选', 'unused': '暂不采用'}[r['status']] + (' · ' + r['purpose'] if r['purpose'] else '') for r in owners]
-                    caption = descriptions[0] if len(descriptions) == 1 else f'已用于 {len(descriptions)} 处'
-                    item = QListWidgetItem(QIcon(im.thumbnail_path) if im.thumbnail_path else QIcon(), caption)
-                    item.setData(Qt.ItemDataRole.UserRole, im.id)
-                    item.setData(Qt.ItemDataRole.UserRole + 1, owners)
-                    item.setToolTip(im.file_name + '\n' + '\n'.join(descriptions))
-                    self.tray.addItem(item)
-                self.tray_note.setText('点击缩略图可调整等级、用途，或移出此处。' if ids else '收集后，缩略图会出现在这里。')
-                self.tray_selected(None)
-            self.tray_heading.setText(f'已收集 {len(ids)} 张')
+            if show_reference and self.reference_scroll.isVisible():
+                self._populate_reference_tray(node)
             self.undo_remove.setVisible(bool(self._removed and w.store.get_creative_node(self._removed[0]) and w.store.get_creative_node(self._removed[0]).project_id == w.current_creative_project_id))
             if node:
                 cw.collect_button.setText(f'加入「{node.title}」')
@@ -1342,7 +1392,7 @@ class CreativeFlow(QObject):
                 self._result_node_id = cw.search_node_id
             self.refresh_search_status()
             if not is_gallery:
-                for widget in (w.shuffle_results_button, w.save_result_set_button, w.thumbnail_size_label, w.thumbnail_size_slider):
+                for widget in (w.shuffle_results_button, w.thumbnail_size_label, w.thumbnail_size_slider):
                     widget.hide()
         finally:
             self.refreshing = False

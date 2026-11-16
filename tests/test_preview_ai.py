@@ -1,12 +1,16 @@
 import json
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import uuid4
 
 import numpy as np
 import pytest
 from PIL import Image
-from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtCore import QPoint, QPointF, Qt, QTimer
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QMessageBox
 
 from test_filter_workflow import app, library, window
 from test_image_upscale import annotate, annotations
@@ -14,7 +18,8 @@ from eidory.core.comfy_reference import ComfyClient, GeneratedReferences, prepar
 from eidory.core.comfy_workflows import official_turbo_graph
 from eidory.core.image_upscale import ImageReplacement, UpscaleJobs, digest
 from eidory.core.preview_ai import PreviewAIJobs, raster_mask
-from eidory.ui.preview_ai import MaskCanvas
+from eidory.core.time_utils import utc_now_iso
+from eidory.ui.preview_ai import DEFAULT_EDIT_PROMPT, MaskCanvas
 
 DRAWING = [dict(points=[[.35, .4], [.65, .6]], diameter=.3)]
 
@@ -49,6 +54,224 @@ def test_official_graph_uses_eight_step_schedule():
     assert '8 步' in sampling_description(template)
     assert '11' not in template['graph']
     assert template['graph']['1']['inputs']['unet_name'] == 'qwen_image_2.1_turbo_bf16.safetensors'
+
+
+def test_reference_batch_crops_originals_and_resumes_with_the_same_inputs(library):
+    paths, store, images = library
+    repo = PreviewAIJobs(store, paths)
+    original = digest(Path(images[0].file_path))
+    uploads, prompts = [], []
+
+    def request(_client, method, route, **options):
+        if route == '/upload/image':
+            _, stream, _ = options['files']['image']
+            with Image.open(stream) as image:
+                uploads.append(image.size)
+            return dict(name=options['files']['image'][0], subfolder=options['data']['subfolder'])
+        assert (method, route) == ('POST', '/prompt')
+        prompts.append(options['json']['prompt'])
+        return dict(prompt_id=options['json']['prompt_id'])
+
+    references = [dict(image_id=images[0].id, instruction='只参考第一张的轮廓', crop=(0, 0, .5, .5)),
+                  dict(image_id=images[1].id, instruction='只参考第二张的颜色')]
+    project = store.create_temporary_project('来源看板', [im.id for im in images[:2]])
+    board = dict(kind='temporary', project_id=project)
+    with patch.object(ComfyClient, 'request', request), patch.object(ComfyClient, 'validate'):
+        first = repo.create_reference_batch('画一幅新图', 'http://127.0.0.1:8188',
+                                             width=512, height=384, count=3, seed=42, references=references, board=board)
+        waiting = sorted((j for j in repo.all() if j['state'] == 'waiting'), key=lambda j: j['batch_position'])
+        assert repo.start_waiting_reference(waiting[0]['id']) is None
+        first.update(state='ready')
+        repo.save(first)
+        repo.cancel_waiting_reference(waiting[1]['id'])
+        assert repo.start_waiting_reference(waiting[1]['id']) is None
+        second = PreviewAIJobs(store, paths).start_waiting_reference(waiting[0]['id'])
+    assert first['seed'] == 42 and second['seed'] == 43
+    assert first['board'] == second['board'] == board
+    assert uploads == [(60, 40), (120, 80)] * 2
+    assert digest(Path(images[0].file_path)) == original
+    for graph in prompts:
+        assert graph['5']['inputs'] == dict(width=512, height=384, batch_size=1)
+        encoder = graph['4']['inputs']
+        assert encoder['images.image_1'] == ['101', 0] and encoder['images.image_2'] == ['103', 0]
+        assert '<image1>：只参考第一张的轮廓' in encoder['prompt']
+        assert '<image2>：只参考第二张的颜色' in encoder['prompt']
+
+
+@pytest.mark.parametrize('use_references', [False, True])
+def test_preview_generation_uploads_optional_references_and_saves_to_library(library, tmp_path, use_references):
+    paths, store, images = library
+    repo = PreviewAIJobs(store, paths)
+    references = [dict(image_id=images[0].id, instruction='构图', crop=(0, 0, .5, .5)),
+                  dict(image_id=images[1].id, instruction='光线')] if use_references else []
+    uploads, prompts = [], []
+
+    def request(_client, method, route, **options):
+        if (method, route) == ('POST', '/upload/image'):
+            name, stream, _ = options['files']['image']
+            with Image.open(stream) as image:
+                uploads.append(image.size)
+            return dict(name=name, subfolder=options['data']['subfolder'])
+        assert (method, route) == ('POST', '/prompt')
+        prompts.append(options['json']['prompt'])
+        return dict(prompt_id=options['json']['prompt_id'])
+
+    job = repo.create(images[0].id, 'generate', '日落', 'http://127.0.0.1:8188', references=references)
+    with patch.object(ComfyClient, 'request', request), patch.object(ComfyClient, 'validate'):
+        submitted = repo.submit(job['id'])
+    assert submitted['state'] == 'queued'
+    assert submitted['mode'] == 'generate' and 'board' not in submitted
+    assert uploads == ([(60, 40), (120, 80)] if use_references else [])
+    encoder = prompts[0]['4']['inputs']
+    if use_references:
+        assert '<image1>：构图' in encoder['prompt'] and '<image2>：光线' in encoder['prompt']
+        for item in submitted['references']:
+            assert prompts[0][item['load_node']]['inputs']['image'].startswith('EidoryReference/')
+    else:
+        assert encoder['prompt'] == '日落' and 'images.image_1' not in encoder
+    candidate = tmp_path / 'candidate.png'
+    Image.new('RGB', (512, 512), 'green').save(candidate)
+    submitted.update(state='ready', file_path=str(candidate))
+    repo.save(submitted)
+    saved = repo.adopt(job['id'], tmp_path / 'library-export')
+    assert Path(saved.file_path).is_file()
+    assert saved.id in {image.id for image in store.list_images(limit=50)}
+    assert bool(json.loads(Path(saved.file_path).with_suffix('.json').read_text()).get('references')) == use_references
+
+
+def reference_candidate(repo, images, board=None):
+    job_id = str(uuid4())
+    target = repo.root/'candidates'/'0'/f'{job_id}.png'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    Image.new('RGB', (96, 64), 'green').save(target)
+    thumb = target.with_suffix('.webp')
+    Image.new('RGB', (48, 32), 'green').save(thumb)
+    job = dict(id=job_id, created_at=utc_now_iso(), project_id=0, mode='reference', origin='preview',
+               state='ready', prompt='参考图生图', width=96, height=64, requested_width=96, requested_height=64,
+               references=[dict(image_id=i.id, name=i.file_name, instruction='') for i in images],
+               file_path=str(target), thumbnail_path=str(thumb))
+    if board:
+        job['board'] = board
+    repo.save(job)
+    return job
+
+
+@pytest.mark.parametrize('kind', ['creative', 'temporary'])
+def test_reference_stays_on_source_board_until_archived(library, tmp_path, kind):
+    paths, store, images = library
+    repo = PreviewAIJobs(store, paths)
+    if kind == 'creative':
+        project_id = store.create_creative_project(title='来源项目')
+        node_id = store.creative_root_node_id(project_id)
+        board = dict(kind=kind, project_id=project_id, node_id=node_id)
+        def board_ids():
+            return store.creative_node_branch_board_data(node_id)['image_ids']
+    else:
+        project_id = store.create_temporary_project('来源项目', [i.id for i in images[:2]])
+        board = dict(kind=kind, project_id=project_id)
+        def board_ids():
+            return store.temporary_project_image_ids(project_id)
+    job = reference_candidate(repo, images[:2], board)
+    old_count = store.count_images()
+    assert repo.resolve_board(job) == board
+    with pytest.raises(ValueError, match='先加入看板'):
+        repo.adopt(job['id'], tmp_path/'archive')
+    saved = repo.add_to_board(job['id'], board)
+    image_id = saved['saved_image_id']
+    original = Path(saved['file_path'])
+    original_digest = digest(original)
+    assert saved['state'] == 'board'
+    assert repo.add_to_board(job['id'], board)['saved_image_id'] == image_id
+    assert image_id in board_ids()
+    assert store.count_images() == old_count
+    assert image_id not in {i.id for i in store.list_images()}
+    assert image_id not in {i.id for i in store.list_images_without_collections()}
+    reopened = PreviewAIJobs(store, paths)
+    assert [i['id'] for i in reopened.pending_board_images()] == [job['id']]
+
+    destination = tmp_path/'archive'
+    destination.mkdir()
+    collision = destination/f"AI-reference-{job['id']}.png"
+    collision.write_bytes(b'keep this file')
+    with pytest.raises(ValueError, match='同名文件'):
+        reopened.archive_board_image(job['id'], destination)
+    assert collision.read_bytes() == b'keep this file'
+    assert original.is_file()
+    collision.unlink()
+    collection = store.create_collection('临时文件夹') if kind == 'creative' else None
+    archived = reopened.archive_board_image(job['id'], destination, collection)
+    assert archived['state'] == 'adopted'
+    assert archived['saved_image_id'] == image_id
+    assert image_id in board_ids()
+    assert store.count_images() == old_count + 1
+    assert Path(store.get_image(image_id).file_path) == collision
+    assert digest(collision) == original_digest and not original.exists()
+    if collection:
+        assert image_id in store.image_ids_for_collection(collection)
+    assert not reopened.pending_board_images()
+
+
+def test_legacy_reference_uses_only_a_unique_matching_board(library):
+    paths, store, images = library
+    repo = PreviewAIJobs(store, paths)
+    ids = [i.id for i in images[:2]]
+    store.create_temporary_project('部分参考', ids[:1])
+    target = store.create_temporary_project('来源看板', ids)
+    job = reference_candidate(repo, images[:2])
+    assert repo.resolve_board(job) == dict(kind='temporary', project_id=target)
+    store.create_temporary_project('另一个看板', ids)
+    assert repo.resolve_board(job) is None
+
+
+def test_archive_on_exit_can_cancel_defer_or_save_to_temporary_folder(window, library, app, tmp_path):
+    _, store, images = library
+    repo = window.preview_ai.repo
+    project_id = store.create_temporary_project('来源看板', [images[0].id])
+    board = dict(kind='temporary', project_id=project_id)
+    job = reference_candidate(repo, images[:1], board)
+    window._show_temporary_project_board(project_id)
+    window.preview_ai.open(None, 'reference', job_id=job['id'])
+    app.processEvents()
+    panel = window.preview_ai.panel
+    assert panel.save.text() == '加入项目看板' and panel.save.isEnabled()
+    panel.save.click()
+    app.processEvents()
+    saved = repo.get(job['id'])
+    assert saved['saved_image_id'] in window.project_board_view._image_items
+    assert panel.save.text() == '已加入看板' and not panel.save.isEnabled()
+    panel.close()
+
+    def choose(text):
+        def click():
+            dialog = app.activeModalWidget()
+            assert isinstance(dialog, QMessageBox)
+            next(button for button in dialog.buttons() if button.text() == text).click()
+        QTimer.singleShot(0, click)
+
+    choose('取消退出')
+    assert not window.close()
+    assert not window._closing
+    choose('保留在看板并退出')
+    assert window.preview_ai.confirm_board_archive_on_exit()
+    assert repo.pending_board_images()
+    with patch('eidory.ui.preview_ai.QFileDialog.getExistingDirectory', return_value=''):
+        choose('选择其他文件夹…')
+        assert not window.preview_ai.confirm_board_archive_on_exit()
+    with patch.object(window, '_collection_import_directory', return_value=tmp_path/'临时文件夹'):
+        choose('存到临时文件夹')
+        assert window.preview_ai.confirm_board_archive_on_exit()
+    assert saved['saved_image_id'] in store.image_ids_for_collection(window._temporary_import_collection_id())
+    assert not repo.pending_board_images()
+
+    second = reference_candidate(repo, images[:1], board)
+    second_saved = repo.add_to_board(second['id'], board)
+    other = tmp_path/'另选文件夹'
+    other.mkdir()
+    with patch('eidory.ui.preview_ai.QFileDialog.getExistingDirectory', return_value=str(other)):
+        choose('选择其他文件夹…')
+        assert window.preview_ai.confirm_board_archive_on_exit()
+    assert Path(store.get_image(second_saved['saved_image_id']).file_path).parent == other
+    assert not repo.pending_board_images()
 
 
 def test_mask_erasing_and_inward_feather():
@@ -296,4 +519,92 @@ def test_preview_pages_and_drafts_survive_close(window, library, app):
     assert panel.prompt.toPlainText()=='只修改局部'
     assert panel.canvas.strokes==DRAWING
     panel.back.click()
+    preview.close()
+
+
+def test_masked_edit_enter_uses_default_or_custom_prompt(window, library, app):
+    window._open_image_preview(library[2][0])
+    preview = next(iter(window._preview_dialogs))
+    preview.edit_button.click()
+    app.processEvents()
+    controller = window.preview_ai
+    panel = controller.panel
+    assert panel.prompt.placeholderText() == DEFAULT_EDIT_PROMPT
+    QTest.keyClick(panel.prompt, Qt.Key.Key_Return)
+    assert not controller.repo.all(mode='edit')
+    assert '请先' in panel.status.text()
+
+    panel.canvas.strokes = DRAWING.copy()
+    submitted = []
+
+    def submit(job_id):
+        job = controller.repo.get(job_id)
+        job['state'] = 'cancelled'
+        controller.repo.save(job)
+        submitted.append(job)
+        return job
+
+    with patch.object(controller.repo, 'submit', side_effect=submit):
+        QTest.keyClick(panel.canvas, Qt.Key.Key_Return)
+        assert panel.prompt.toPlainText() == ''
+        panel.prompt.setPlainText('把招牌改成蓝色')
+        panel.prompt.moveCursor(panel.prompt.textCursor().MoveOperation.End)
+        QTest.keyClick(panel.prompt, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+        assert len(submitted) == 1 and panel.prompt.toPlainText().endswith('\n')
+        panel.prompt.insertPlainText('保留边框')
+        QTest.keyClick(panel.prompt, Qt.Key.Key_Enter, Qt.KeyboardModifier.KeypadModifier)
+
+    assert [job['prompt'] for job in submitted] == [DEFAULT_EDIT_PROMPT, '把招牌改成蓝色\n保留边框']
+    for job in submitted:
+        assert job['workflow']['4']['inputs']['prompt'].endswith('修改要求：' + job['prompt'])
+        assert Path(job['mask_path']).is_file()
+    preview.close()
+
+
+def test_preview_generation_keeps_references_across_library_searches(window, library, app):
+    images = {image.file_name: image for image in library[2]}
+    window._open_image_preview(images['red-plane.png'])
+    preview = next(iter(window._preview_dialogs))
+    preview.generate_button.click()
+    app.processEvents()
+    controller = window.preview_ai
+    panel = controller.panel
+    assert not panel.references.values()
+    panel.prompt.setPlainText('一架飞机划过日落天空')
+    panel.width_box.setValue(768)
+    panel.add_preview_reference.click()
+    assert not panel.add_preview_reference.isEnabled()
+    panel.references.cards[0][2].setText('飞机轮廓')
+    panel.references.add_from_library.click()
+    assert controller.picker_bar.isVisible() and not preview.isVisible()
+    search = window.filter_panel.quick_fields['include']
+
+    def semantic(query, **kwargs):
+        match = replace(images[query + '.png'], score=.9)
+        return SimpleNamespace(images=[match], searchable_count=len(images), candidate_limit=len(images))
+
+    with patch.object(window.search_service, 'semantic_search', side_effect=semantic):
+        for name in ('red-car', 'blue-boat', 'red-plane'):
+            search.setText(name)
+            search.returnPressed.emit()
+            window._poll_events()
+            assert [im.file_name for im in window.grid_view.images()] == [name + '.png']
+            window.grid_view.select_image_id(images[name + '.png'].id)
+            controller.picker_add.click()
+    controller.return_from_reference_picker()
+    assert preview.isVisible() and preview.pages.currentWidget() is panel
+    assert not controller.picker_bar.isVisible()
+    expected = [images[name + '.png'].id for name in ('red-plane', 'red-car', 'blue-boat')]
+    assert [ref['image_id'] for ref in panel.references.values()] == expected
+    assert panel.references.values()[0]['instruction'] == '飞机轮廓'
+    assert panel.prompt.toPlainText() == '一架飞机划过日落天空'
+    assert panel.start.text() == '按参考图生图'
+    panel.back.click()
+    preview.generate_button.click()
+    panel = controller.panel
+    assert [ref['image_id'] for ref in panel.references.values()] == expected
+    assert panel.width_box.value() == 768
+    for image_id in expected:
+        panel.references.remove(image_id)
+    assert panel.start.text() == '开始生图' and panel.start.isEnabled()
     preview.close()

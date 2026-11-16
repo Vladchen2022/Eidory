@@ -24,6 +24,7 @@ from eidory.ui.board_image_loader import BoardImageLoader
 from eidory.ui.wrapping_layout import WrappingLayout
 
 LABELS = dict(STATE_LABELS, waiting='已加入本机队列', exported='已保存为新图片，原图保留', applied='已替换原图，原有信息保留', restored='已恢复原图', discarded='已丢弃结果，原图未改变；可撤销丢弃')
+FIXED_FACTORS = (2, 4)
 
 
 class WipeComparison(QWidget):
@@ -179,6 +180,7 @@ class UpscalePanel(QWidget):
         header.addWidget(QLabel('SeedVR2 7B · 本机放大'))
         self.mode = QComboBox()
         self.mode.addItems(['2 倍', '4 倍', '指定长边'])
+        self.mode.setCurrentIndex(1)
         self.mode.setAccessibleName('放大方式')
         header.addWidget(self.mode)
         self.edge = QSpinBox()
@@ -302,7 +304,23 @@ class UpscalePanel(QWidget):
 
     def factor(self):
         info = self.processing_info()
-        return (2, 4)[self.mode.currentIndex()] if self.mode.currentIndex() < 2 else self.edge.value()/max(info['width'], info['height'])
+        return FIXED_FACTORS[self.mode.currentIndex()] if self.mode.currentIndex() < 2 else self.edge.value()/max(info['width'], info['height'])
+
+    def set_source_info(self, info):
+        self.info = info
+        width, height = processing_input_size(info['width'], info['height'], reduce_input=self.reduced_input())
+        mode = 2
+        for index in reversed(range(len(FIXED_FACTORS))):
+            try:
+                output_size(width, height, FIXED_FACTORS[index])
+            except ValueError:
+                continue
+            mode = index
+            break
+        with QSignalBlocker(self.mode), QSignalBlocker(self.edge):
+            self.mode.setCurrentIndex(mode)
+            self.edge.setValue(min(self.edge.maximum(), max(width, height) * FIXED_FACTORS[0]))
+        self.parameters_changed()
 
     def toggle_input_reduction(self):
         if not self.info or self.locked_job() or self.c.working or self.c.w._database_maintenance_active:
@@ -343,8 +361,13 @@ class UpscalePanel(QWidget):
                 self.valid = True
             except ValueError as exc:
                 self.dimensions.setText(f"原图 {self.info['width']} × {self.info['height']} · {exc}")
-            for index, factor in ((0, 2), (1, 4)):
-                self.mode.model().item(index).setEnabled(max(info['width'], info['height'])*factor <= 4096)
+            for index, factor in enumerate(FIXED_FACTORS):
+                try:
+                    output_size(info['width'], info['height'], factor)
+                except ValueError:
+                    self.mode.model().item(index).setEnabled(False)
+                else:
+                    self.mode.model().item(index).setEnabled(True)
 
     def refresh(self):
         active = self.c.repo.active()
@@ -387,7 +410,7 @@ class UpscalePanel(QWidget):
                       (j['state'] == 'paused' and (not job or j['id'] != job['id'])) for j in jobs)
         self.start.setEnabled(self.valid and not busy and not active and not other_generation and not ready and not pending)
         self.start.setToolTip('请先替换或丢弃当前结果' if ready else '')
-        self.mode.setEnabled(not busy and not self.locked_job())
+        self.mode.setEnabled(bool(self.info) and not busy and not self.locked_job())
         self.edge.setEnabled(self.mode.isEnabled())
         self.reduce_input_button.setVisible(bool(self.info and max(self.info['width'], self.info['height']) > 2048))
         self.reduce_input_button.setText('撤销缩小输入' if self.reduced_input() else '缩小输入至 2048')
@@ -516,15 +539,16 @@ class ImageUpscaler(QObject):
         self.batch_review.raise_()
         self.batch_review.activateWindow()
 
-    def notify_batches(self):
-        jobs = self.repo.all()
-        ready = sum(j['state'] == 'ready' for j in jobs)
+    def notify_batches(self, counts=None):
+        ready, failed = counts if counts is not None else self.repo.task_counts()
         if hasattr(self.w, 'task_center'):
-            self.w.task_center.update_counts('upscale', jobs)
-        self.result_button.setText(f'AI 任务与结果 · 待审 {ready} 张' if ready else 'AI 任务与结果')
+            self.w.task_center.set_counts('upscale', ready, failed)
+        title = f'AI 任务与结果 · 待审 {ready} 张' if ready else 'AI 任务与结果'
+        if self.result_button.text() != title:
+            self.result_button.setText(title)
         if self.batch_notice or self.w._closing:
             return
-        for batch in self.repo.batches():
+        for batch in self.repo.notification_batches() if ready or failed else ():
             if not batch['complete'] or not (batch['ready'] or batch['failed']):
                 continue
             # Retrying a failed slot creates a new completion to notify. Review
@@ -541,6 +565,7 @@ class ImageUpscaler(QObject):
                        '原图尚未自动替换。请逐张对比后决定采用或放弃；也可以稍后审核。')
             self.w.statusBar().showMessage(message.replace('\n', ' '))
             notice = QMessageBox(QMessageBox.Icon.Information, 'AI 批量放大已完成', message, parent=self.w)
+            notice.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
             notice.setWindowModality(Qt.WindowModality.NonModal)
             review = notice.addButton('审核本批次', QMessageBox.ButtonRole.AcceptRole)
             notice.addButton('稍后审核', QMessageBox.ButtonRole.RejectRole)
@@ -626,9 +651,7 @@ class ImageUpscaler(QObject):
         panel.inspection_pending = False
         def done(info):
             if self.panel is panel:
-                panel.info = info
-                panel.parameters_changed()
-                panel.refresh()
+                panel.set_source_info(info)
                 job = panel.job
                 if job:
                     panel.status.setText(job.get('error') or LABELS.get(job['state'], job['state']))
@@ -639,6 +662,8 @@ class ImageUpscaler(QObject):
             return
         self.working = True
         self.w.reference_generation.hold_indexing(True)
+        if self.tasks and self.tasks.isVisible():
+            self.tasks.actions()
         if self.panel:
             self.panel.refresh()
         if self.batch_review:
@@ -722,16 +747,14 @@ class ImageUpscaler(QObject):
         if self.w._closing or self.w._database_maintenance_active:
             return
         if self.working:
-            if self.tasks and self.tasks.isVisible():
-                self.tasks.refresh()
             return
-        self.notify_batches()
-        job = self.repo.active()
+        ready, failed, waiting, job = self.repo.poll_status()
+        self.notify_batches((ready, failed))
         if job:
             if job.get('next_check_at', 0) > time.time():
                 return
             self.run(lambda: self.repo.reconcile(job['id']), self.updated)
-        elif self.repo.waiting() and self.w.store.get_setting('upscale.queue_paused', '0') != '1' and not self.w.reference_generation.repo.active() and not (getattr(self.w, 'preview_ai', None) and self.w.preview_ai.working):
+        elif waiting and self.w.store.get_setting('upscale.queue_paused', '0') != '1' and not self.w.reference_generation.repo.active() and not (getattr(self.w, 'preview_ai', None) and self.w.preview_ai.working):
             self.run(self.repo.start_next, self.updated)
         elif self.panel:
             self.inspect()
@@ -785,14 +808,7 @@ class ImageUpscaler(QObject):
             w._show_image_details(image)
         w._invalidate_near_duplicate_hash_cache()
         if self.panel and self.panel.image_id == image.id:
-            self.panel.info = source_info(image.file_path)
-            # Offer a valid next operation after adopting a custom size, rather than
-            # displaying an error because that target now equals the new original.
-            with QSignalBlocker(self.panel.mode), QSignalBlocker(self.panel.edge):
-                edge = max(image.width, image.height)
-                self.panel.mode.setCurrentIndex(0 if edge <= 2048 else 2)
-                self.panel.edge.setValue(min(4096, edge * 2))
-            self.panel.parameters_changed()
+            self.panel.set_source_info(source_info(image.file_path))
             message = '操作完成，标签、AI 语义与项目引用保持不变。'
             record = self.replacements.latest(image.id)
             if record and record.get('metadata_omissions'):

@@ -145,6 +145,7 @@ class SearchChainResult:
     reference_queries: tuple[str, ...] = ()
     reference_matches: dict[SearchFilter, tuple[ImageItem, ...]] = field(default_factory=dict)
     refinement_matches: dict[SearchFilter, tuple[ImageItem, ...]] = field(default_factory=dict)
+    reference_raw_matches: dict[SearchFilter, tuple[ImageItem, ...]] = field(default_factory=dict)
 
 
 VALID_FILTER_KINDS = {

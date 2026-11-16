@@ -51,14 +51,14 @@ def batch_size_plan(width, height, factor, *, reduce_input=False):
 
 class UpscaleWorkflow(UpscaleJobs):
     def waiting(self):
-        return sorted((j for j in self.all() if j['state'] == 'waiting'), key=lambda j: j['queue_order'])
+        return sorted(self.all(states=('waiting',)), key=lambda j: j['queue_order'])
 
     def enqueue(self, image_ids, factor, url, *, reduce_input=False, retry_of=None):
         accepted, skipped = [], []
         previous = self.get(retry_of) if retry_of else {}
         batch_id = previous.get('batch_id') or str(uuid.uuid4())
         batch_created_at = previous.get('batch_created_at') or utc_now_iso()
-        busy = {j['image_id'] for j in self.all() if j['state'] in ACTIVE_STATES | {'waiting', 'paused'}}
+        busy = {j['image_id'] for j in self.all(states=ACTIVE_STATES | {'waiting', 'paused'})}
         for image_id in dict.fromkeys(image_ids):
             image = self.store.get_image(image_id)
             if not image or image.is_missing or image_id in busy:
@@ -85,11 +85,31 @@ class UpscaleWorkflow(UpscaleJobs):
                 self.save(job, conn)
         return accepted, skipped
 
-    def batches(self):
+    def notification_batches(self):
+        # Restrict reads to batches with potentially actionable results. Include
+        # every attempt in those batches so a retry still supersedes its old slot.
+        with self.store.connect(readonly=True) as conn:
+            jobs = [dict(row) for row in conn.execute("""
+                SELECT id, json_extract(payload, '$.state') AS state,
+                    json_extract(payload, '$.batch_id') AS batch_id,
+                    json_extract(payload, '$.batch_index') AS batch_index,
+                    json_extract(payload, '$.batch_created_at') AS batch_created_at
+                FROM image_upscale_jobs
+                WHERE json_extract(payload, '$.batch_id') IS NOT NULL
+                  AND json_extract(payload, '$.batch_id') IN (
+                    SELECT DISTINCT json_extract(payload, '$.batch_id') FROM image_upscale_jobs
+                    WHERE json_extract(payload, '$.state') IN ('ready', 'failed', 'missing')
+                      AND json_extract(payload, '$.batch_id') IS NOT NULL
+                  )
+                ORDER BY created_at DESC, rowid DESC
+            """)]
+        return self.batches(jobs=jobs)
+
+    def batches(self, *, jobs=None):
         groups = {}
         # all() returns newest first. A retry takes the original slot in its
         # batch while older attempts remain available in task history.
-        for job in self.all():
+        for job in self.all() if jobs is None else jobs:
             if batch_id := job.get('batch_id'):
                 groups.setdefault(batch_id, {}).setdefault(job['batch_index'], job)
         result = []
@@ -114,7 +134,7 @@ class UpscaleWorkflow(UpscaleJobs):
         # launch a second memory-intensive operation.
         if self.active() or GeneratedReferences(self.store, self.paths).active():
             return None
-        if any(j['state'] == 'paused' for j in self.all()):
+        if self.all(states=('paused',)):
             return None
         waiting = self.waiting()
         if not waiting:

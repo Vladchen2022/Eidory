@@ -138,8 +138,8 @@ def test_photo_details_only_show_terms_that_admitted_that_photo(window, library)
         w._poll_events()
     images = w.grid_view.images()
     assert [image.id for image in images] == [pictures[0].id]
-    assert w._match_reason_text(images[0]) == '语义相关：室内工作区（0.4700）'
-    assert w.grid_view._badges_by_image_id[images[0].id] == ['相关：室内工作区']
+    assert w._match_reason_text(images[0]) == '首轮关键词：室内工作区（0.4700）'
+    assert w.grid_view._badges_by_image_id[images[0].id] == ['关键词：室内工作区']
 
 
 def test_reference_wall_filters_narrow_only_node_candidates_and_restore_after_clear(window, library):
@@ -154,12 +154,16 @@ def test_reference_wall_filters_narrow_only_node_candidates_and_restore_after_cl
     wall = w.store.list_images(limit=None)
     names = ('red-plane.png', 'red-car.png', 'blue-plane.png', 'blue-boat.png')
     scenes = dict(zip(names, [.50, .49, .48, .47]))
-    worn = dict(zip(names, [.45, .40, .24, .10]))
+    worn = dict(zip(names, [.72, .60, .24, .10]))
     ancient = dict(zip(names, [.15, .48, .12, .20]))
     primary = flow.search_phrases.state(node).primary
+    candidate_ids = {im.id for im in wall if im.file_name in names}
+    primary_default = .10
+    requests = []
 
     def semantic(query, **kwargs):
-        scores, default = {primary: (scenes, .10), '破旧': (worn, .92), '古代': (ancient, .92)}[query]
+        requests.append((query, set(kwargs['allowed_image_ids'])))
+        scores, default = {primary: (scenes, primary_default), '破旧': (worn, .92), '古代': (ancient, .92)}[query]
         images = sorted([replace(im, score=scores.get(im.file_name, default)) for im in wall
                          if im.id in kwargs['allowed_image_ids']], key=lambda im: -im.score)
         return SimpleNamespace(images=images, searchable_count=len(images), candidate_limit=len(images))
@@ -172,10 +176,12 @@ def test_reference_wall_filters_narrow_only_node_candidates_and_restore_after_cl
         flow.document_search.click()
         w._poll_events()
         assert visible() == set(names)
-        include, include_mode = panel.quick_fields['include']
-        exclude, exclude_mode = panel.quick_fields['exclude']
+        assert requests == [(primary, {im.id for im in wall})]
+        # The index may now rank every previously unrelated image first.
+        primary_default = .99
+        include = panel.quick_fields['include']
+        exclude = panel.quick_fields['exclude']
         assert include.isVisible() and exclude.isVisible()
-        assert include_mode.currentData() == exclude_mode.currentData() == 'semantic'
         include.setText('破旧')
         include.returnPressed.emit()
         w._poll_events()
@@ -184,12 +190,13 @@ def test_reference_wall_filters_narrow_only_node_candidates_and_restore_after_cl
         exclude.returnPressed.emit()
         w._poll_events()
         assert visible() == {'red-plane.png'}
-        assert '语义相关：破旧' in w._match_reason_text(w.grid_view.images()[0])
+        photo = w.grid_view.images()[0]
+        assert w.grid_view._badges_by_image_id[photo.id] == [f'关键词：{primary[:20]}']
+        assert w._match_reason_text(photo).splitlines() == [f'首轮关键词：{primary}（0.5000）', '保留细筛：破旧（0.7200）']
 
         w.workspace_chrome.open_library()
-        assert include_mode.currentData() == exclude_mode.currentData() == 'filename'
-        # Reopen a pre-upgrade search: its generated keywords were stored in
-        # the first editable group, alongside the two quick conditions.
+        assert not include.text() and not exclude.text()
+        # Restore the frozen scope from disk, including a legacy plan shape.
         workflow = w.creative_workspace.store
         saved = json.loads(workflow.node(node.id)['search_json'])
         legacy = saved['view']['filter_plan']
@@ -240,6 +247,38 @@ def test_reference_wall_filters_narrow_only_node_candidates_and_restore_after_cl
         w.filter_workflow.undo()
         w._poll_events()
         assert visible() == {'red-plane.png'}
+        assert {query for query, _ in requests[1:]} == {'破旧', '古代'}
+        assert all(ids == candidate_ids for _, ids in requests[1:])
+
+        # Only a new first-round keyword search is allowed to widen the scope.
+        flow.show_planning()
+        flow.document_search.click()
+        w._poll_events()
+        assert requests[-1][0] == primary
+        assert visible() == {im.file_name for im in wall if im.file_name.startswith('unrelated-')}
+
+
+def test_empty_first_round_cannot_be_repopulated_by_a_refinement(window, library):
+    w = window
+    _, node, _ = make_project(w)
+    flow = w.creative_flow
+    primary = flow.search_phrases.state(node).primary
+    weak_matches = [replace(im, score=.10) for im in library[2]]
+
+    with patch.object(w.search_service, 'semantic_search', return_value=SimpleNamespace(
+            images=weak_matches, searchable_count=len(weak_matches), candidate_limit=len(weak_matches))) as search:
+        flow.show_planning()
+        flow.document_search.click()
+        w._poll_events()
+        assert not w.grid_view.images()
+
+        include = w.filter_panel.quick_fields['include']
+        include.setText('破旧')
+        include.returnPressed.emit()
+        w._poll_events()
+        assert not w.grid_view.images()
+        search.assert_called_once()
+        assert search.call_args.args == (primary,)
 
 
 def test_ai_review_rejects_new_wording_for_the_same_subject():

@@ -155,15 +155,15 @@ class UpscaleTasks(QDialog):
     def refresh(self, *_):
         previous = self.selected()
         selected_batch = self.batch_filter.currentData()
+        jobs = self.c.repo.all()
         with QSignalBlocker(self.batch_filter):
             self.batch_filter.clear()
             self.batch_filter.addItem('全部批次', None)
-            for batch in self.c.repo.batches():
+            for batch in self.c.repo.batches(jobs=jobs):
                 stamp = datetime.fromisoformat(batch['created_at']).astimezone().strftime('%m-%d %H:%M')
                 self.batch_filter.addItem(f"{stamp} · {batch['total']} 张 · 待审 {batch['ready']} · {batch['id'][:4]}", batch['id'])
             self.batch_filter.setCurrentIndex(max(0, self.batch_filter.findData(selected_batch)))
-        jobs = self.c.repo.all()
-        waiting = self.c.repo.waiting()
+        waiting = sorted((j for j in jobs if j['state'] == 'waiting'), key=lambda j: j['queue_order'])
         if selected_batch:
             jobs = [j for j in jobs if j.get('batch_id') == selected_batch]
             waiting = [j for j in waiting if j.get('batch_id') == selected_batch]

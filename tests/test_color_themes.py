@@ -38,15 +38,17 @@ def test_theme_refresh_ignores_destroyed_or_non_widget_wrappers(app):
 def test_theme_text_and_controls_have_readable_contrast(theme):
     c = theme.colors
     for foreground, background in (("text", "window"), ("text", "base"), ("muted", "raised"),
+                                   ("text", "field"), ("text", "sidebar"), ("text", "dialog"),
                                    ("accent_text", "accent"), ("selection_text", "selection"),
                                    ("warning", "raised"), ("text", "canvas"), ("link", "raised")):
         assert contrast(c[foreground], c[background]) >= 4.5, (theme.id, foreground, background)
 
 
-def test_theme_catalog_has_five_choices_and_safe_fallback():
-    assert len(THEMES) == len({t.id for t in THEMES}) == 5
-    assert sum(not t.dark for t in THEMES) == 2
-    assert get_theme("removed-or-corrupt-theme").id == DEFAULT_THEME
+def test_theme_catalog_and_legacy_preferences():
+    assert [t.id for t in THEMES] == ["paper", "light", "graphite"]
+    assert [t.name for t in THEMES] == ["暖纸米白", "白色", "深灰色"]
+    for old_preference in ("midnight", "forest", "removed-or-corrupt-theme"):
+        assert get_theme(old_preference).id == DEFAULT_THEME == "paper"
 
 
 def test_live_theme_changes_preserve_work_and_update_existing_content(window, app):
@@ -85,7 +87,7 @@ def test_live_theme_changes_preserve_work_and_update_existing_content(window, ap
             assert w.tags_display.item(0).text() == "材质"
             assert w.tags_display.item(0).foreground().color() == theme_color("text")
             assert board.backgroundBrush().color() == theme_color("canvas")
-            assert app.palette().color(QPalette.ColorRole.Base) == theme_color("base")
+            assert app.palette().color(QPalette.ColorRole.Base) == theme_color("field")
             assert "@raised@" not in w.filter_panel.styleSheet()
             assert theme.colors["raised"] in w.filter_panel.styleSheet()
         assert changes.count() == 0
@@ -96,16 +98,17 @@ def test_live_theme_changes_preserve_work_and_update_existing_content(window, ap
 def test_theme_preference_survives_density_change_and_startup(window, app):
     chrome = window.workspace_chrome
     try:
-        chrome.theme_combo.setCurrentIndex(chrome.theme_combo.findData("paper"))
+        assert chrome.theme_combo.currentData() == DEFAULT_THEME
+        chrome.theme_combo.setCurrentIndex(chrome.theme_combo.findData("graphite"))
         chrome.density_combo.setCurrentIndex(1)
-        assert window.store.get_setting("ui.theme") == "paper"
+        assert window.store.get_setting("ui.theme") == "graphite"
         assert window.store.get_setting("ui.density") == "comfortable"
-        assert get_theme().id == "paper"
+        assert get_theme().id == "graphite"
         # Same persisted inputs as the application startup path.
         apply_theme(app, DEFAULT_THEME)
         apply_theme(app, window.store.get_setting("ui.theme"), density=window.store.get_setting("ui.density"))
-        assert get_theme().id == "paper"
-        assert app.palette().color(QPalette.ColorRole.Text) == QColor(get_theme("paper").colors["text"])
+        assert get_theme().id == "graphite"
+        assert app.palette().color(QPalette.ColorRole.Text) == theme_color("text")
     finally:
         apply_theme(app, DEFAULT_THEME)
 

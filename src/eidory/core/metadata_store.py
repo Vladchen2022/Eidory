@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import os
 import json
+import logging
 import re
 import sqlite3
+from eidory.core.removal_archive import encode_value, decode_value
 import threading
 from itertools import islice
-from contextlib import contextmanager
+from collections import Counter
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Iterable, Iterator, Mapping, Sequence
 
@@ -155,6 +158,8 @@ class MetadataStore:
         }
         if "duration_ms" not in image_columns:
             conn.execute("ALTER TABLE images ADD COLUMN duration_ms INTEGER")
+        if "board_only" not in image_columns:
+            conn.execute("ALTER TABLE images ADD COLUMN board_only INTEGER NOT NULL DEFAULT 0")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS saved_views (
@@ -235,6 +240,16 @@ class MetadataStore:
             """
             CREATE INDEX IF NOT EXISTS idx_images_missing_pixels
             ON images(is_missing, (width * height), id)
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_gallery_pixels_asc
+            ON images(is_missing, (width IS NULL OR height IS NULL), (width * height), id)
+            WHERE board_only = 0
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_gallery_pixels_desc
+            ON images(is_missing, (width IS NULL OR height IS NULL), (width * height) DESC, id DESC)
+            WHERE board_only = 0
             """,
         ):
             conn.execute(statement)
@@ -839,7 +854,11 @@ class MetadataStore:
                 WHERE f.is_active = 1
                   AND i.is_missing = 0
                 """
-            ).fetchall()
+            )
+            per_directory = Counter(
+                (int(row["folder_id"]), os.path.dirname(str(row["file_path"])))
+                for row in image_rows
+            )
 
         folders = [self._folder_from_row(row) for row in folder_rows]
         roots = {folder.id: self._normalize_folder_prefix(folder.folder_path) for folder in folders}
@@ -847,18 +866,17 @@ class MetadataStore:
             folder.id: {roots[folder.id]: 0} for folder in folders
         }
 
-        for row in image_rows:
-            folder_id = int(row["folder_id"])
+        for (folder_id, directory), count in per_directory.items():
             root = roots.get(folder_id)
             if root is None:
                 continue
-            image_dir = self._normalize_folder_prefix(os.path.dirname(str(row["file_path"])))
+            image_dir = self._normalize_folder_prefix(directory)
             if not self._path_is_under_prefix(image_dir, root, include_self=True):
                 continue
 
             current = image_dir
             while True:
-                counts[folder_id][current] = counts[folder_id].get(current, 0) + 1
+                counts[folder_id][current] = counts[folder_id].get(current, 0) + count
                 if current == root:
                     break
                 parent = self._normalize_folder_prefix(os.path.dirname(current))
@@ -1172,6 +1190,7 @@ class MetadataStore:
                 JOIN image_collections ic ON ic.image_id = i.id
                 WHERE ic.collection_id = ?
                   AND i.is_missing = 0
+                  AND i.board_only = 0
                 ORDER BY i.file_name COLLATE NOCASE, i.id
                 """,
                 (collection_id,),
@@ -1185,6 +1204,7 @@ class MetadataStore:
                 SELECT i.*
                 FROM images i
                 WHERE i.is_missing = 0
+                  AND i.board_only = 0
                   AND NOT EXISTS (
                       SELECT 1
                       FROM image_collections ic
@@ -1220,6 +1240,7 @@ class MetadataStore:
                 JOIN image_collections ic ON ic.collection_id = ca.collection_id
                 JOIN images i ON i.id = ic.image_id
                 WHERE i.is_missing = 0
+                  AND i.board_only = 0
                 GROUP BY ca.ancestor_id
                 """
             ).fetchall()
@@ -1352,6 +1373,7 @@ class MetadataStore:
                 JOIN images i ON i.id = ic.image_id
                 WHERE ic.collection_id IN ({placeholders})
                   AND i.is_missing = 0
+                  AND i.board_only = 0
                 """,
                 tuple(collection_ids),
             ).fetchall()
@@ -1375,6 +1397,7 @@ class MetadataStore:
                     JOIN images i ON i.id = ic.image_id
                     WHERE ic.collection_id IN ({placeholders})
                       AND i.is_missing = 0
+                      AND i.board_only = 0
                     """,
                     tuple(chunk),
                 ).fetchall()
@@ -1456,8 +1479,10 @@ class MetadataStore:
                 raise ValueError("collection name already exists under the same parent") from exc
             return int(cur.rowcount) > 0
 
-    def delete_collection(self, collection_id: int) -> tuple[int, int, list[str]]:
+    def delete_collection(self, collection_id: int, *, recycle_batch: str | None = None) -> tuple[int, int, list[str]]:
         with self.connect() as conn:
+            if recycle_batch:
+                conn.execute("BEGIN IMMEDIATE")
             image_rows = conn.execute(
                 """
                 WITH RECURSIVE subtree(id) AS (
@@ -1498,7 +1523,9 @@ class MetadataStore:
                 ).fetchall()
                 keep_ids = {int(row["image_id"]) for row in keep_rows}
                 delete_ids = [image_id for image_id in image_ids if image_id not in keep_ids]
-                if delete_ids:
+                if delete_ids and recycle_batch:
+                    deleted_images = len(self._trash_images(conn, delete_ids, recycle_batch))
+                elif delete_ids:
                     delete_placeholders = ",".join("?" for _ in delete_ids)
                     thumb_rows = conn.execute(
                         f"""
@@ -1585,11 +1612,14 @@ class MetadataStore:
         collection_id: int,
         *,
         preserve_collection_ids: Sequence[int] = (),
+        recycle_batch: str | None = None,
     ) -> tuple[int, int, list[str]]:
         clean_ids = sorted({int(image_id) for image_id in image_ids})
         if not clean_ids:
             return 0, 0, []
         with self.connect() as conn:
+            if recycle_batch:
+                conn.execute("BEGIN IMMEDIATE")
             subtree_ids = self._collection_subtree_ids(conn, collection_id)
             remove_collection_ids = sorted(set(subtree_ids) - {int(value) for value in preserve_collection_ids})
             if not remove_collection_ids:
@@ -1597,6 +1627,16 @@ class MetadataStore:
 
             image_placeholders = ",".join("?" for _ in clean_ids)
             collection_placeholders = ",".join("?" for _ in remove_collection_ids)
+            if recycle_batch:
+                rows = conn.execute(
+                    f"""SELECT image_id, SUM(collection_id IN ({collection_placeholders})) AS removed_links,
+                               COUNT(*) AS total_links
+                        FROM image_collections WHERE image_id IN ({image_placeholders})
+                        GROUP BY image_id""",
+                    (*remove_collection_ids, *clean_ids),
+                ).fetchall()
+                orphan_ids = [int(row["image_id"]) for row in rows if row["removed_links"] == row["total_links"]]
+                moved = self._trash_images(conn, orphan_ids, recycle_batch)
             cur = conn.execute(
                 f"""
                 DELETE FROM image_collections
@@ -1606,6 +1646,8 @@ class MetadataStore:
                 (*clean_ids, *remove_collection_ids),
             )
             removed_links = int(cur.rowcount)
+            if recycle_batch:
+                return sum(int(row["removed_links"]) for row in rows), len(moved), []
             deleted_images, thumbnail_paths = self._delete_orphan_images(conn, clean_ids)
             self._delete_unused_tags(conn)
             self._delete_empty_folders(conn)
@@ -1740,6 +1782,7 @@ class MetadataStore:
                 FROM images
                 WHERE file_path LIKE ? ESCAPE '\\'
                   AND is_missing = 0
+                  AND board_only = 0
                 ORDER BY file_path COLLATE NOCASE
                 """,
                 (self._folder_path_like(folder_path_prefix),),
@@ -1847,7 +1890,8 @@ class MetadataStore:
                 created_at, modified_at, modified_time_ns, imported_at, last_seen_at,
                 thumbnail_status, embedding_status, is_missing
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'pending', 0)
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'pending', 0
+            WHERE NOT EXISTS (SELECT 1 FROM library_trash WHERE file_path = ?)
             ON CONFLICT(file_path) DO NOTHING
             """,
             (
@@ -1864,6 +1908,7 @@ class MetadataStore:
                 modified_time_ns,
                 now,
                 now,
+                file_path,
             ),
         )
         if int(cur.rowcount) > 0:
@@ -1873,7 +1918,7 @@ class MetadataStore:
             "SELECT * FROM images WHERE file_path = ?", (file_path,)
         ).fetchone()
         if existing is None:
-            raise RuntimeError("image upsert conflict could not be resolved")
+            return 0, "trashed"
 
         changed = (
             int(existing["file_size"]) != file_size
@@ -2207,6 +2252,8 @@ class MetadataStore:
     def list_images(
         self,
         *,
+        image_id: int | None = None,
+        image_ids: Sequence[int] | None = None,
         limit: int | None = 500,
         offset: int = 0,
         folder_id: int | None = None,
@@ -2224,8 +2271,16 @@ class MetadataStore:
         excluded_folder_path_prefixes: Sequence[str] | None = None,
         excluded_collection_ids: Sequence[int] | None = None,
     ) -> list[ImageItem]:
-        clauses: list[str] = []
+        clauses: list[str] = ["images.board_only = 0"]
         params: list[object] = []
+        if image_id is not None:
+            clauses.append("images.id = ?")
+            params.append(image_id)
+        if image_ids is not None:
+            if not image_ids:
+                return []
+            clauses.append(f"images.id IN ({','.join('?' for _ in image_ids)})")
+            params.extend(image_ids)
         if folder_id is not None:
             clauses.append("images.folder_id = ?")
             params.append(folder_id)
@@ -2340,7 +2395,7 @@ class MetadataStore:
 
         None denotes the software's uncategorized folder.
         """
-        clauses = ["images.is_missing = 0"]
+        clauses = ["images.is_missing = 0", "images.board_only = 0"]
         params: list[object] = []
         if collection_id is None:
             clauses.append("NOT EXISTS (SELECT 1 FROM image_collections ic WHERE ic.image_id = images.id)")
@@ -2381,7 +2436,7 @@ class MetadataStore:
         )
         if not tag_clause:
             return set()
-        clauses = [tag_clause]
+        clauses = [tag_clause, "images.board_only = 0"]
         params = list(tag_params)
         if not include_missing:
             clauses.append("images.is_missing = 0")
@@ -2524,7 +2579,7 @@ class MetadataStore:
 
     def count_images(self) -> int:
         with self.connect(readonly=True) as conn:
-            row = conn.execute("SELECT COUNT(*) AS c FROM images").fetchone()
+            row = conn.execute("SELECT COUNT(*) AS c FROM images WHERE board_only = 0").fetchone()
             return int(row["c"])
 
     def near_duplicate_metadata_candidates(
@@ -2535,7 +2590,7 @@ class MetadataStore:
         file_size: int,
         limit: int = 400,
     ) -> list[ImageItem]:
-        clauses = ["is_missing = 0"]
+        clauses = ["is_missing = 0", "board_only = 0"]
         params: list[object] = []
         image_placeholders = ",".join("?" for _ in SUPPORTED_IMAGE_EXTENSIONS)
         clauses.append(f"file_ext IN ({image_placeholders})")
@@ -2593,7 +2648,7 @@ class MetadataStore:
     def count_missing_images(self) -> int:
         with self.connect(readonly=True) as conn:
             row = conn.execute(
-                "SELECT COUNT(*) AS c FROM images WHERE is_missing = 1"
+                "SELECT COUNT(*) AS c FROM images WHERE is_missing = 1 AND board_only = 0"
             ).fetchone()
             return int(row["c"])
 
@@ -2603,7 +2658,7 @@ class MetadataStore:
             "images.file_ext",
             virtual_filter,
         )
-        clauses = ["images.is_missing = 0"]
+        clauses = ["images.is_missing = 0", "images.board_only = 0"]
         params: list[object] = []
         if virtual_clause:
             clauses.append(virtual_clause)
@@ -2620,10 +2675,21 @@ class MetadataStore:
         return int(row["c"])
 
     def virtual_image_filter_counts(self) -> dict[str, int]:
-        return {
-            virtual_filter: self.count_images_for_virtual_filter(virtual_filter)
-            for virtual_filter in VIRTUAL_IMAGE_FILTERS
-        }
+        clauses, params = [], []
+        # The legacy un_ai_tagged name means the same thing as the scene filter.
+        keys = ("untagged", "uncategorized", "un_ai_scene_tagged", "un_ai_character_tagged")
+        for key in keys:
+            clause, values = self._virtual_image_filter_clause("images.id", "images.file_ext", key)
+            clauses.append(f"COUNT(*) FILTER (WHERE {clause})")
+            params.extend(values)
+        with self.connect(readonly=True) as conn:
+            row = conn.execute(
+                "SELECT " + ", ".join(clauses) + " FROM images WHERE is_missing = 0 AND board_only = 0",
+                params,
+            ).fetchone()
+        counts = dict(zip(keys, row))
+        counts["un_ai_tagged"] = counts["un_ai_scene_tagged"]
+        return counts
 
     def image_ids_for_virtual_filter(self, virtual_filter: str) -> set[int]:
         virtual_clause, virtual_params = self._virtual_image_filter_clause(
@@ -2631,7 +2697,7 @@ class MetadataStore:
             "images.file_ext",
             virtual_filter,
         )
-        clauses = ["images.is_missing = 0"]
+        clauses = ["images.is_missing = 0", "images.board_only = 0"]
         params: list[object] = []
         if virtual_clause:
             clauses.append(virtual_clause)
@@ -2782,6 +2848,7 @@ class MetadataStore:
         image_placeholders = ",".join("?" for _ in SUPPORTED_IMAGE_EXTENSIONS)
         clauses = [
             "images.is_missing = 0",
+            "images.board_only = 0",
             f"images.file_ext IN ({image_placeholders})",
         ]
         params: list[object] = list(sorted(SUPPORTED_IMAGE_EXTENSIONS))
@@ -3478,7 +3545,87 @@ class MetadataStore:
             self._delete_empty_folders(conn)
             return thumbnail_paths
 
-    def snapshot_images_for_restore(self, image_ids: Sequence[int]) -> dict[str, object]:
+    def trash_images(
+        self, image_ids: Sequence[int], batch_id: str, *,
+        stored_sources: Mapping[int, tuple[str, int, int]] | None = None,
+    ) -> list[int]:
+        with self.connect() as conn:
+            if stored_sources:
+                conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("BEGIN IMMEDIATE")
+            return self._trash_images(conn, image_ids, batch_id, stored_sources=stored_sources)
+
+    def _trash_images(self, conn, image_ids, batch_id, *, stored_sources=None) -> list[int]:
+        moved: list[int] = []
+        now = utc_now_iso()
+        for image_id in self._clean_ids(image_ids):
+            snapshot = self.snapshot_images_for_restore([image_id], connection=conn)
+            if not snapshot["images"]:
+                continue
+            image = snapshot["images"][0]
+            stored = (stored_sources or {}).get(image_id)
+            if stored is not None and (image["file_size"], image["modified_time_ns"]) != stored[1:]:
+                raise ValueError(f"源文件的图库记录已变化：{image['file_name']}")
+            conn.execute(
+                """INSERT INTO library_trash
+                   (image_id, file_path, stored_path, source_pending, thumbnail_path, deleted_at, batch_id, snapshot_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (image_id, image["file_path"], stored[0] if stored else None,
+                 int(stored is not None), image["thumbnail_path"], now, batch_id,
+                 json.dumps(snapshot, ensure_ascii=False, default=encode_value)),
+            )
+            conn.execute("DELETE FROM images WHERE id=?", (image_id,))
+            moved.append(image_id)
+        self._delete_unused_tags(conn)
+        self._delete_empty_folders(conn)
+        return moved
+
+    def count_trash(self) -> int:
+        with self.connect(readonly=True) as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM library_trash").fetchone()[0])
+
+    def trash_images_for_display(self) -> list[ImageItem]:
+        with self.connect(readonly=True) as conn:
+            rows = conn.execute(
+                """SELECT stored_path, json_extract(snapshot_json, '$.images[0]') AS image
+                   FROM library_trash ORDER BY deleted_at DESC, image_id DESC"""
+            ).fetchall()
+        result = []
+        for row in rows:
+            data = json.loads(row["image"])
+            if row["stored_path"]:
+                data["file_path"] = row["stored_path"]
+                data["is_missing"] = False
+            elif data["thumbnail_path"] and Path(data["thumbnail_path"]).is_file():
+                data["is_missing"] = False
+            result.append(self._image_from_row(data))
+        return result
+
+    def trash_record(self, image_id: int, *, connection=None):
+        with (nullcontext(connection) if connection is not None else self.connect(readonly=True)) as conn:
+            return conn.execute("SELECT * FROM library_trash WHERE image_id=?", (image_id,)).fetchone()
+
+    def latest_trash_batch(self) -> tuple[str, list[int]] | None:
+        with self.connect(readonly=True) as conn:
+            batch = conn.execute(
+                "SELECT batch_id FROM library_trash ORDER BY deleted_at DESC, image_id DESC LIMIT 1"
+            ).fetchone()
+            if batch is None:
+                return None
+            ids = conn.execute("SELECT image_id FROM library_trash WHERE batch_id=?", (batch[0],))
+            return str(batch[0]), [int(row[0]) for row in ids]
+
+    def restore_trash_record(self, image_id: int, conn) -> bool:
+        record = self.trash_record(image_id, connection=conn)
+        if record is None:
+            return False
+        snapshot = json.loads(record["snapshot_json"], object_hook=decode_value)
+        if not self.restore_images_snapshot(snapshot, connection=conn):
+            raise ValueError("无法恢复图片记录")
+        conn.execute("DELETE FROM library_trash WHERE image_id=?", (image_id,))
+        return True
+
+    def snapshot_images_for_restore(self, image_ids: Sequence[int], *, connection=None) -> dict[str, object]:
         clean_ids = self._clean_ids(image_ids)
         if not clean_ids:
             return {"image_ids": []}
@@ -3487,7 +3634,7 @@ class MetadataStore:
         def rows(conn: sqlite3.Connection, sql: str, params: Sequence[object]) -> list[dict[str, object]]:
             return [dict(row) for row in conn.execute(sql, tuple(params)).fetchall()]
 
-        with self.connect() as conn:
+        with (nullcontext(connection) if connection is not None else self.connect(readonly=True)) as conn:
             image_rows = rows(
                 conn,
                 f"SELECT * FROM images WHERE id IN ({placeholders})",
@@ -3516,6 +3663,21 @@ class MetadataStore:
                     f"SELECT * FROM tags WHERE id IN ({tag_placeholders})",
                     tag_ids,
                 )
+            image_collections = rows(
+                conn, f"SELECT * FROM image_collections WHERE image_id IN ({placeholders})", clean_ids,
+            )
+            collection_ids = sorted({row["collection_id"] for row in image_collections})
+            collections = []
+            if collection_ids:
+                collection_placeholders = ",".join("?" for _ in collection_ids)
+                collections = rows(conn, f"""
+                    WITH RECURSIVE ancestors AS (
+                        SELECT * FROM collections WHERE id IN ({collection_placeholders})
+                        UNION
+                        SELECT c.* FROM collections c JOIN ancestors a ON c.id = a.parent_id
+                    )
+                    SELECT * FROM ancestors
+                    """, collection_ids)
             return {
                 "image_ids": clean_ids,
                 "folders": folder_rows,
@@ -3533,11 +3695,8 @@ class MetadataStore:
                     f"SELECT * FROM color_features WHERE image_id IN ({placeholders})",
                     clean_ids,
                 ),
-                "image_collections": rows(
-                    conn,
-                    f"SELECT * FROM image_collections WHERE image_id IN ({placeholders})",
-                    clean_ids,
-                ),
+                "image_collections": image_collections,
+                "collections": collections,
                 "search_feedback": rows(
                     conn,
                     f"SELECT * FROM search_feedback WHERE image_id IN ({placeholders})",
@@ -3558,6 +3717,7 @@ class MetadataStore:
         snapshot: Mapping[str, object],
         *,
         image_ids: Sequence[int] | None = None,
+        connection=None,
     ) -> int:
         snapshot_ids = self._clean_ids(snapshot.get("image_ids", []))  # type: ignore[arg-type]
         clean_ids = self._clean_ids(image_ids if image_ids is not None else snapshot_ids)
@@ -3570,7 +3730,7 @@ class MetadataStore:
             if not isinstance(raw_rows, list):
                 return []
             clean_rows = [dict(row) for row in raw_rows if isinstance(row, Mapping)]
-            if table in {"folders", "tags", "tag_groups"}:
+            if table in {"folders", "tags", "tag_groups", "collections"}:
                 return clean_rows
             return [row for row in clean_rows if int(row.get(id_key, 0) or 0) in id_set]
 
@@ -3595,7 +3755,7 @@ class MetadataStore:
                 if (stat.st_size, stat.st_mtime_ns) != (saved['file_size'], saved['modified_time_ns']):
                     raise ValueError("原路径的源文件已改变，未恢复旧图片的标注")
                 saved['is_missing'] = 0
-        with self.connect() as conn:
+        with (nullcontext(connection) if connection is not None else self.connect()) as conn:
             # Never attach a deleted image's annotations to a reused ID/path.
             for saved in image_rows:
                 existing = conn.execute("SELECT * FROM images WHERE id=? OR file_path=?",
@@ -3603,18 +3763,53 @@ class MetadataStore:
                 if any(row["id"] != saved["id"] or any(row[key] != saved[key] for key in
                        ("file_path", "file_size", "modified_time_ns")) for row in existing):
                     raise ValueError("图片路径或记录已被其他内容占用，未覆盖现有图片")
-            insert_rows(conn, "folders", table_rows("folders", id_key="id"))
-            insert_rows(conn, "tag_groups", table_rows("tag_groups"))
-            insert_rows(conn, "tags", table_rows("tags"))
+            def restore_named_rows(table, key, saved_rows):
+                ids = {}
+                for saved in saved_rows:
+                    insert_rows(conn, table, [saved])
+                    row = conn.execute(f"SELECT id FROM {table} WHERE {key}=?", (saved[key],)).fetchone()
+                    if row is None:
+                        raise ValueError(f"无法恢复 {saved[key]}")
+                    ids[saved["id"]] = row["id"]
+                return ids
+
+            folders = restore_named_rows("folders", "folder_path", table_rows("folders"))
+            for saved in image_rows:
+                saved["folder_id"] = folders.get(saved["folder_id"], saved["folder_id"])
+            groups = restore_named_rows("tag_groups", "name", table_rows("tag_groups"))
+            tag_rows = table_rows("tags")
+            for tag in tag_rows:
+                tag["group_id"] = groups.get(tag["group_id"])
+            tags = restore_named_rows("tags", "tag_name", tag_rows)
             insert_rows(conn, "images", image_rows)
             insert_rows(conn, "embeddings", table_rows("embeddings"))
             insert_rows(conn, "color_features", table_rows("color_features"))
-            insert_rows(conn, "image_tags", table_rows("image_tags"))
-            insert_rows(conn, "image_collections", table_rows("image_collections"))
+            image_tags = table_rows("image_tags")
+            for link in image_tags:
+                link["tag_id"] = tags.get(link["tag_id"], link["tag_id"])
+            insert_rows(conn, "image_tags", image_tags)
+            collections = self._restore_collection_paths(conn, table_rows("collections"))
+            image_collections = table_rows("image_collections")
+            for link in image_collections:
+                link["collection_id"] = collections.get(link["collection_id"], link["collection_id"])
+            insert_rows(conn, "image_collections", [
+                link for link in image_collections if conn.execute(
+                    "SELECT 1 FROM collections WHERE id=?", (link["collection_id"],)
+                ).fetchone()
+            ])
             insert_rows(conn, "search_feedback", table_rows("search_feedback"))
-            insert_rows(conn, "temporary_project_images", table_rows("temporary_project_images"))
+            insert_rows(conn, "temporary_project_images", [
+                row for row in table_rows("temporary_project_images") if conn.execute(
+                    "SELECT 1 FROM temporary_projects WHERE id=?", (row["project_id"],)
+                ).fetchone()
+            ])
             for table in ("creative_node_images", "creative_reference_decisions", "creative_reference_notes", "ai_vision_tags", "image_hashes", "image_preview_annotations"):
-                insert_rows(conn, table, table_rows(table))
+                saved_rows = table_rows(table)
+                if table.startswith("creative_"):
+                    saved_rows = [row for row in saved_rows if conn.execute(
+                        "SELECT 1 FROM creative_nodes WHERE id=?", (row["node_id"],)
+                    ).fetchone()]
+                insert_rows(conn, table, saved_rows)
             self._delete_unused_tags(conn)
             placeholders = ",".join("?" for _ in clean_ids)
             row = conn.execute(
@@ -3623,21 +3818,54 @@ class MetadataStore:
             ).fetchone()
             return int(row["count"] if row is not None else 0)
 
-    def remove_missing_images_from_library(self) -> tuple[list[str], int]:
+    @staticmethod
+    def _restore_collection_paths(conn, collections):
+        saved_by_id = {row["id"]: row for row in collections}
+        restored = {}
+
+        def ensure(collection_id):
+            if collection_id in restored:
+                return restored[collection_id]
+            if conn.execute("SELECT 1 FROM collections WHERE id=?", (collection_id,)).fetchone():
+                restored[collection_id] = collection_id
+            else:
+                saved = saved_by_id[collection_id]
+                parent = ensure(saved["parent_id"]) if saved["parent_id"] is not None else None
+                conn.execute(
+                    """INSERT OR IGNORE INTO collections(id, parent_id, name, sort_order, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (collection_id, parent, saved["name"], saved["sort_order"], saved["created_at"], saved["updated_at"]),
+                )
+                restored[collection_id] = conn.execute(
+                    "SELECT id FROM collections WHERE parent_id IS ? AND name = ? COLLATE NOCASE",
+                    (parent, saved["name"]),
+                ).fetchone()[0]
+            return restored[collection_id]
+
+        for collection_id in saved_by_id:
+            ensure(collection_id)
+        return restored
+
+    def remove_missing_images_from_library(self, *, recycle_batch: str | None = None) -> tuple[list[str], int]:
         with self.connect() as conn:
+            if recycle_batch:
+                conn.execute("BEGIN IMMEDIATE")
+                ids = [row[0] for row in conn.execute("SELECT id FROM images WHERE is_missing=1 AND board_only=0")]
+                return [], len(self._trash_images(conn, ids, recycle_batch))
             rows = conn.execute(
                 """
                 SELECT thumbnail_path
                 FROM images
                 WHERE is_missing = 1
+                  AND board_only = 0
                   AND thumbnail_path IS NOT NULL
                 """
             ).fetchall()
             count_row = conn.execute(
-                "SELECT COUNT(*) AS count FROM images WHERE is_missing = 1"
+                "SELECT COUNT(*) AS count FROM images WHERE is_missing = 1 AND board_only = 0"
             ).fetchone()
             thumbnail_paths = [str(row["thumbnail_path"]) for row in rows]
-            conn.execute("DELETE FROM images WHERE is_missing = 1")
+            conn.execute("DELETE FROM images WHERE is_missing = 1 AND board_only = 0")
             self._delete_unused_tags(conn)
             self._delete_empty_folders(conn)
             return thumbnail_paths, int(count_row["count"])
@@ -3656,8 +3884,14 @@ class MetadataStore:
             ).fetchall()
         return [self._folder_from_row(row) for row in rows]
 
-    def remove_folder_from_library(self, folder_id: int) -> tuple[list[str], int]:
+    def remove_folder_from_library(self, folder_id: int, *, recycle_batch: str | None = None) -> tuple[list[str], int]:
         with self.connect() as conn:
+            if recycle_batch:
+                conn.execute("BEGIN IMMEDIATE")
+                ids = [row[0] for row in conn.execute("SELECT id FROM images WHERE folder_id=?", (folder_id,))]
+                moved = self._trash_images(conn, ids, recycle_batch)
+                conn.execute("DELETE FROM folders WHERE id=?", (folder_id,))
+                return [], len(moved)
             rows = conn.execute(
                 """
                 SELECT thumbnail_path
@@ -3677,9 +3911,13 @@ class MetadataStore:
             self._delete_empty_folders(conn)
             return thumbnail_paths, int(count_row["count"])
 
-    def remove_images_by_folder_path_prefix(self, folder_path_prefix: str) -> tuple[list[str], int]:
+    def remove_images_by_folder_path_prefix(self, folder_path_prefix: str, *, recycle_batch: str | None = None) -> tuple[list[str], int]:
         like = self._folder_path_like(folder_path_prefix)
         with self.connect() as conn:
+            if recycle_batch:
+                conn.execute("BEGIN IMMEDIATE")
+                ids = [row[0] for row in conn.execute("SELECT id FROM images WHERE file_path LIKE ? ESCAPE ?", (like, chr(92)))]
+                return [], len(self._trash_images(conn, ids, recycle_batch))
             rows = conn.execute(
                 """
                 SELECT thumbnail_path
@@ -3871,6 +4109,7 @@ class MetadataStore:
         color_hex: str = "",
         kind: str = "semantic",
         inspiration_id: int | None = None,
+        require_available: bool = False,
     ) -> int:
         clean_name = name.strip()
         if not clean_name:
@@ -3919,6 +4158,15 @@ class MetadataStore:
                 ),
             )
             project_id = int(cur.lastrowid)
+            if require_available:
+                for chunk in self._chunks(clean_ids, self._sqlite_chunk_size):
+                    placeholders = ",".join("?" for _ in chunk)
+                    count = conn.execute(
+                        f"SELECT COUNT(*) FROM images WHERE id IN ({placeholders}) AND is_missing = 0 AND board_only = 0",
+                        chunk,
+                    ).fetchone()[0]
+                    if count != len(chunk):
+                        raise ValueError("Some reference images are no longer available")
             if inspiration_id and clean_kind == "semantic":
                 conn.execute(
                     "INSERT INTO temporary_project_states(project_id,payload_json,updated_at) VALUES(?,?,?)",
@@ -4453,21 +4701,15 @@ class MetadataStore:
     def save_temporary_project_board_layout(self, project_id: int, payload_json: str) -> None:
         now = utc_now_iso()
         with self.connect() as conn:
-            project = conn.execute(
-                "SELECT id FROM temporary_projects WHERE id = ?",
-                (project_id,),
-            ).fetchone()
-            if project is None:
-                return
             conn.execute(
                 """
                 INSERT INTO temporary_project_board_layouts(project_id, payload_json, updated_at)
-                VALUES (?, ?, ?)
+                SELECT id, ?, ? FROM temporary_projects WHERE id = ?
                 ON CONFLICT(project_id) DO UPDATE SET
                     payload_json = excluded.payload_json,
                     updated_at = excluded.updated_at
                 """,
-                (project_id, payload_json, now),
+                (payload_json, now, project_id),
             )
             conn.execute(
                 "UPDATE temporary_projects SET updated_at = ? WHERE id = ?",
@@ -5596,25 +5838,19 @@ class MetadataStore:
     def save_creative_node_board_layout(self, node_id: int, payload_json: str) -> None:
         now = utc_now_iso()
         with self.connect() as conn:
-            row = conn.execute(
-                "SELECT project_id FROM creative_nodes WHERE id = ?",
-                (node_id,),
-            ).fetchone()
-            if row is None:
-                return
             conn.execute(
                 """
                 INSERT INTO creative_node_board_layouts(node_id, payload_json, updated_at)
-                VALUES (?, ?, ?)
+                SELECT id, ?, ? FROM creative_nodes WHERE id = ?
                 ON CONFLICT(node_id) DO UPDATE SET
                     payload_json = excluded.payload_json,
                     updated_at = excluded.updated_at
                 """,
-                (node_id, payload_json, now),
+                (payload_json, now, node_id),
             )
             conn.execute(
-                "UPDATE creative_projects SET updated_at = ? WHERE id = ?",
-                (now, int(row["project_id"])),
+                "UPDATE creative_projects SET updated_at = ? WHERE id = (SELECT project_id FROM creative_nodes WHERE id = ?)",
+                (now, node_id),
             )
 
     def get_creative_node_board_layout(self, node_id: int) -> str | None:
@@ -5779,6 +6015,7 @@ class MetadataStore:
                  AND e.model_revision = ?
                  AND e.embedding_dim = ?
                 WHERE i.is_missing = 0
+                  AND i.board_only = 0
                   AND i.file_ext IN ({image_placeholders})
                   AND (e.id IS NULL OR e.status IN ('pending', 'stale'))
                 ORDER BY i.id
@@ -5961,41 +6198,49 @@ class MetadataStore:
         embedding_dim: int,
     ) -> tuple[np.ndarray, np.ndarray]:
         image_placeholders = ",".join("?" for _ in SUPPORTED_IMAGE_EXTENSIONS)
-        with self.connect() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT e.image_id, e.vector_blob
-                FROM embeddings e
-                JOIN images i ON i.id = e.image_id
-                WHERE e.model_name = ?
-                  AND e.model_revision = ?
-                  AND e.embedding_dim = ?
-                  AND e.status = 'ready'
-                  AND e.vector_blob IS NOT NULL
-                  AND i.is_missing = 0
-                  AND i.file_ext IN ({image_placeholders})
-                ORDER BY e.image_id
-                """,
-                (
-                    model_name,
-                    model_revision,
-                    embedding_dim,
-                    *sorted(SUPPORTED_IMAGE_EXTENSIONS),
-                ),
-            ).fetchall()
+        source = f"""
+            FROM embeddings e JOIN images i ON i.id = e.image_id
+            WHERE e.model_name = ? AND e.model_revision = ? AND e.embedding_dim = ?
+              AND e.status = 'ready' AND e.vector_blob IS NOT NULL
+              AND i.is_missing = 0 AND i.board_only = 0
+              AND i.file_ext IN ({image_placeholders})
+        """
+        params = (model_name, model_revision, embedding_dim, *sorted(SUPPORTED_IMAGE_EXTENSIONS))
+        bad_ids: list[int] = []
+        bad_count = written = 0
+        with self.connect(readonly=True) as conn:
+            # The allocation and cursor use the same snapshot even during indexing.
+            conn.execute("BEGIN")
+            count = conn.execute("SELECT COUNT(*) " + source, params).fetchone()[0]
+            ids = np.empty(count, dtype=np.int64)
+            matrix = np.empty((count, embedding_dim), dtype=np.float32)
+            for image_id, blob in conn.execute(
+                "SELECT e.image_id, e.vector_blob " + source + " ORDER BY e.image_id", params
+            ):
+                if isinstance(blob, bytes) and len(blob) == embedding_dim * 4:
+                    matrix[written] = np.frombuffer(blob, dtype=np.float32)
+                    ids[written] = image_id
+                    written += 1
+                else:
+                    bad_count += 1
+                    if len(bad_ids) < 10:
+                        bad_ids.append(image_id)
 
-        ids: list[int] = []
-        vectors: list[np.ndarray] = []
-        for row in rows:
-            vector = np.frombuffer(row["vector_blob"], dtype=np.float32)
-            if vector.shape[0] != embedding_dim:
-                continue
-            ids.append(int(row["image_id"]))
-            vectors.append(vector.copy())
-
-        if not vectors:
-            return np.empty((0,), dtype=np.int64), np.empty((0, embedding_dim), dtype=np.float32)
-        return np.asarray(ids, dtype=np.int64), np.vstack(vectors).astype(np.float32, copy=False)
+        # Validate in blocks to avoid allocating a second full matrix or mask.
+        mask = np.empty(written, dtype=bool)
+        for start in range(0, written, 2048):
+            stop = min(start + 2048, written)
+            mask[start:stop] = np.isfinite(matrix[start:stop]).all(axis=1)
+        if not mask.all():
+            bad_count += int(np.count_nonzero(~mask))
+            bad_ids.extend(int(i) for i in ids[:written][~mask][:10 - len(bad_ids)])
+            ids, matrix = ids[:written][mask], matrix[:written][mask]
+            written = len(ids)
+        if bad_count:
+            logging.getLogger("eidory.runtime").warning(
+                "Skipped %d invalid searchable embeddings (sample IDs: %s)", bad_count, bad_ids
+            )
+        return ids[:written], matrix[:written]
 
     def embedding_vector_for_image(
         self,
@@ -6050,6 +6295,7 @@ class MetadataStore:
         tag_match_mode: str = "any",
         status_filter: str | None = None,
         virtual_filter: str | None = None,
+        orientation: str | None = None,
         excluded_folder_path_prefixes: Sequence[str] | None = None,
         excluded_collection_ids: Sequence[int] | None = None,
     ) -> list[int]:
@@ -6058,6 +6304,7 @@ class MetadataStore:
 
         clauses = [
             "i.is_missing = 0",
+            "i.board_only = 0",
             self._image_extension_clause("i.file_ext"),
             "e.model_name = ?",
             "e.model_revision = ?",
@@ -6067,6 +6314,14 @@ class MetadataStore:
         ]
         params: list[object] = [model_name, model_revision, embedding_dim]
         params[:0] = sorted(SUPPORTED_IMAGE_EXTENSIONS)
+        if orientation is not None:
+            ratio = "CAST(i.width AS REAL) / i.height"
+            condition = {
+                "landscape": f"{ratio} > 1.08",
+                "portrait": f"{ratio} < 0.92",
+                "square": f"{ratio} BETWEEN 0.92 AND 1.08",
+            }[orientation]
+            clauses.extend(("i.width > 0", "i.height > 0", condition))
 
         if folder_id is not None:
             clauses.append("i.folder_id = ?")
@@ -6123,7 +6378,7 @@ class MetadataStore:
         if status_filter == "favorite":
             clauses.append("i.is_favorite = 1")
 
-        with self.connect() as conn:
+        with self.connect(readonly=True) as conn:
             rows = conn.execute(
                 f"""
                 SELECT i.id
@@ -6144,11 +6399,13 @@ class MetadataStore:
         embedding_dim: int,
     ) -> dict[str, int]:
         with self.connect(readonly=True) as conn:
+            conn.execute("BEGIN")
             total_row = conn.execute(
                 f"""
                 SELECT COUNT(*) AS count
                 FROM images
                 WHERE is_missing = 0
+                  AND board_only = 0
                   AND {self._image_extension_clause("file_ext")}
                 """,
                 tuple(sorted(SUPPORTED_IMAGE_EXTENSIONS)),
@@ -6192,13 +6449,14 @@ class MetadataStore:
     def thumbnail_stats(self) -> dict[str, int]:
         with self.connect(readonly=True) as conn:
             total_row = conn.execute(
-                "SELECT COUNT(*) AS count FROM images WHERE is_missing = 0"
+                "SELECT COUNT(*) AS count FROM images WHERE is_missing = 0 AND board_only = 0"
             ).fetchone()
             status_rows = conn.execute(
                 """
                 SELECT thumbnail_status AS status, COUNT(*) AS count
                 FROM images
                 WHERE is_missing = 0
+                  AND board_only = 0
                 GROUP BY thumbnail_status
                 """
             ).fetchall()
@@ -6233,6 +6491,7 @@ class MetadataStore:
                 SELECT COUNT(*) AS count
                 FROM images
                 WHERE is_missing = 0
+                  AND board_only = 0
                   AND {self._image_extension_clause("file_ext")}
                 """,
                 tuple(sorted(SUPPORTED_IMAGE_EXTENSIONS)),
@@ -6390,6 +6649,73 @@ class MetadataStore:
             )
             return int(cur.rowcount) > 0
 
+    def ai_vision_stats_snapshot(
+        self,
+        *,
+        provider_name: str,
+        model_name: str,
+        prompt_version: str = AI_VISION_PROMPT_VERSION,
+        analysis_type: str = AI_VISION_ANALYSIS_SCENE,
+    ) -> tuple[dict[str, int], list[dict[str, object]]]:
+        """Count each rule and the deduplicated combined scope in one read snapshot."""
+        analysis_type = normalize_ai_vision_analysis_type(analysis_type)
+        empty = dict(total=0, ready=0, failed=0, processing=0, stale=0, pending=0, skipped=0)
+        counts = {None: empty.copy()}
+        extensions = tuple(sorted(SUPPORTED_IMAGE_EXTENSIONS))
+        placeholders = ",".join("?" for _ in extensions)
+        with self.connect(readonly=True) as conn:
+            conn.execute("BEGIN")
+            collections = {r["id"]: (r["name"], r["parent_id"]) for r in
+                           conn.execute("SELECT id, name, parent_id FROM collections")}
+            rules = conn.execute("""
+                SELECT r.collection_id, r.mode, r.include_descendants, c.name
+                FROM ai_vision_collection_rules r JOIN collections c ON c.id = r.collection_id
+                WHERE r.mode = 'include' AND r.analysis_type = ?
+                ORDER BY r.mode DESC, c.name COLLATE NOCASE
+            """, (analysis_type,)).fetchall()
+            for row in conn.execute(f"""
+                WITH RECURSIVE branch(rule_id, collection_id, descendants) AS (
+                    SELECT collection_id, collection_id, include_descendants
+                    FROM ai_vision_collection_rules WHERE mode = 'include' AND analysis_type = ?
+                    UNION
+                    SELECT b.rule_id, c.id, b.descendants
+                    FROM branch b JOIN collections c ON c.parent_id = b.collection_id
+                    WHERE b.descendants
+                ), memberships AS (
+                    SELECT DISTINCT b.rule_id, i.id AS image_id
+                    FROM branch b JOIN image_collections ic ON ic.collection_id = b.collection_id
+                    JOIN images i ON i.id = ic.image_id
+                    WHERE i.is_missing = 0 AND i.file_ext IN ({placeholders})
+                ), scopes AS (
+                    SELECT rule_id, image_id FROM memberships
+                    UNION ALL
+                    SELECT NULL, image_id FROM memberships GROUP BY image_id
+                )
+                SELECT s.rule_id, CASE WHEN t.image_id IS NULL THEN 'pending'
+                    WHEN t.provider_name != ? OR t.model_name != ? OR t.prompt_version != ? THEN 'stale'
+                    ELSE t.status END AS state, COUNT(*) AS count
+                FROM scopes s LEFT JOIN ai_vision_tags t
+                    ON t.image_id = s.image_id AND t.analysis_type = ?
+                GROUP BY s.rule_id, state
+            """, (analysis_type, *extensions, provider_name, model_name, prompt_version, analysis_type)):
+                stats = counts.setdefault(row["rule_id"], empty.copy())
+                state = row["state"]
+                stats[state if state in stats and state != "total" else "pending"] += row["count"]
+                stats["total"] += row["count"]
+
+        result = []
+        for rule in rules:
+            identifier = rule["collection_id"]
+            names, current, seen = [], identifier, set()
+            while current in collections and current not in seen:
+                seen.add(current)
+                name, current = collections[current]
+                names.append(name)
+            result.append(dict(collection_id=identifier, name=rule["name"], path=" / ".join(reversed(names)),
+                               mode=rule["mode"], include_descendants=bool(rule["include_descendants"]),
+                               stats=counts.get(identifier, empty.copy())))
+        return counts[None], result
+
     def list_ai_vision_collection_rules_with_stats(
         self,
         *,
@@ -6398,46 +6724,10 @@ class MetadataStore:
         prompt_version: str = AI_VISION_PROMPT_VERSION,
         analysis_type: str = AI_VISION_ANALYSIS_SCENE,
     ) -> list[dict[str, object]]:
-        analysis_type = normalize_ai_vision_analysis_type(analysis_type)
-        path_by_id = {
-            collection.id: " / ".join(path)
-            for collection, path in self.collection_export_paths()
-        }
-        with self.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT r.collection_id, r.mode, r.include_descendants, c.name
-                FROM ai_vision_collection_rules r
-                JOIN collections c ON c.id = r.collection_id
-                WHERE r.mode = 'include'
-                  AND r.analysis_type = ?
-                ORDER BY r.mode DESC, c.name COLLATE NOCASE
-                """
-                ,
-                (analysis_type,),
-            ).fetchall()
-        rules: list[dict[str, object]] = []
-        for row in rows:
-            collection_id = int(row["collection_id"])
-            stats = self.ai_vision_rule_stats(
-                collection_id=collection_id,
-                include_descendants=bool(row["include_descendants"]),
-                provider_name=provider_name,
-                model_name=model_name,
-                prompt_version=prompt_version,
-                analysis_type=analysis_type,
-            )
-            rules.append(
-                {
-                    "collection_id": collection_id,
-                    "name": str(row["name"]),
-                    "path": path_by_id.get(collection_id, str(row["name"])),
-                    "mode": str(row["mode"]),
-                    "include_descendants": bool(row["include_descendants"]),
-                    "stats": stats,
-                }
-            )
-        return rules
+        return self.ai_vision_stats_snapshot(
+            provider_name=provider_name, model_name=model_name, prompt_version=prompt_version,
+            analysis_type=analysis_type,
+        )[1]
 
     def ai_vision_rule_stats(
         self,
@@ -6473,17 +6763,10 @@ class MetadataStore:
         prompt_version: str = AI_VISION_PROMPT_VERSION,
         analysis_type: str = AI_VISION_ANALYSIS_SCENE,
     ) -> dict[str, int]:
-        analysis_type = normalize_ai_vision_analysis_type(analysis_type)
-        with self.connect() as conn:
-            image_ids = self._ai_vision_effective_image_ids(conn, analysis_type=analysis_type)
-            return self._ai_vision_stats_for_image_ids(
-                conn,
-                image_ids,
-                provider_name=provider_name,
-                model_name=model_name,
-                prompt_version=prompt_version,
-                analysis_type=analysis_type,
-            )
+        return self.ai_vision_stats_snapshot(
+            provider_name=provider_name, model_name=model_name, prompt_version=prompt_version,
+            analysis_type=analysis_type,
+        )[0]
 
     def next_ai_vision_jobs(
         self,
@@ -6907,11 +7190,20 @@ class MetadataStore:
                 """
                 SELECT thumbnail_path
                 FROM images
-                WHERE thumbnail_path IS NOT NULL
-                  AND TRIM(thumbnail_path) != ''
+                WHERE thumbnail_path IS NOT NULL AND TRIM(thumbnail_path) != ''
+                UNION SELECT thumbnail_path FROM library_trash
+                WHERE thumbnail_path IS NOT NULL AND TRIM(thumbnail_path) != ''
                 """
             ).fetchall()
         return {str(row["thumbnail_path"]) for row in rows}
+
+    def thumbnail_path_in_use(self, path: str) -> bool:
+        with self.connect(readonly=True) as conn:
+            return conn.execute(
+                """SELECT 1 FROM images WHERE thumbnail_path=?
+                   UNION ALL SELECT 1 FROM library_trash WHERE thumbnail_path=? LIMIT 1""",
+                (path, path),
+            ).fetchone() is not None
 
     @classmethod
     def _ai_vision_rule_image_ids(

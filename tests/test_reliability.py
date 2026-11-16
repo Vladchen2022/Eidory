@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import pytest
 import requests
-from PySide6.QtCore import QPointF
+from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 from PySide6.QtTest import QTest
@@ -125,12 +125,9 @@ def test_undo_conflicting_source_keeps_backup_and_existing_file(window, library,
     image = library[2][0]
     source = Path(image.file_path)
     original = source.read_bytes()
-    def trash(path):
-        path.rename(tmp_path / 'trashed.png')
-        return True, ''
-    with patch.object(w, '_move_source_file_to_trash', side_effect=trash):
-        w._delete_source_files_with_undo([image])
-    backup = Path(w._last_removal_undo['source_backups'][0]['backup_path'])
+    w._delete_source_files_with_undo([image])
+    assert not source.exists()
+    backup = Path(w.store.trash_record(image.id)['stored_path'])
     source.write_bytes(b'new occupant')
     with patch.object(QMessageBox, 'warning'):
         w._undo_last_library_removal()
@@ -244,6 +241,27 @@ def test_project_undo_only_affects_current_project(window):
     assert w.creative_flow.targets()[0]['query'] == '项目 A 独有查询'
 
 
+@pytest.mark.parametrize('reset_edit_history', [False, True])
+def test_semantic_board_layout_can_be_undone_and_redone_by_keyboard(window, library, app, reset_edit_history):
+    image_id = library[2][0].id
+    project = window.store.create_temporary_project('布局键盘测试', [image_id])
+    window._show_temporary_project_board(project)
+    board = window.project_board_view
+    window.activateWindow()
+    board.setFocus()
+    app.processEvents()
+    original = board._image_items[image_id].pos()
+    moved = original + QPointF(250, 160)
+    board._image_items[image_id].setPos(moved)
+    board.flush_pending_layout_change()
+    if reset_edit_history:
+        window.edit_history.past.clear()
+    QTest.keyClick(board, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    assert board._image_items[image_id].pos() == original
+    QTest.keyClick(board, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+    assert board._image_items[image_id].pos() == moved
+
+
 def test_board_history_from_other_node_does_not_block_project_undo(window, library):
     w = window
     pid, a, b, _ = board_project(w, library[2])
@@ -257,6 +275,7 @@ def test_board_history_from_other_node_does_not_block_project_undo(window, libra
     if QApplication.focusWidget():
         QApplication.focusWidget().clearFocus()
     w.edit_history.undo()
+    w._board_writer.flush()
     assert json.loads(w.store.get_creative_node_board_layout(origin)) == before
     assert w.current_creative_node_id == b.id
 
@@ -291,7 +310,8 @@ def test_grid_queue_stays_bounded_and_drops_old_responses(app, library):
         for generation in range(50):
             grid.set_images([replace(library[2][0], id=generation + 100)])
             for index in range(48):
-                grid._schedule_pixmap_load((f'/tmp/{generation}-{index}.png', 1, 1, 256))
+                path = f'/tmp/{generation}-{index}.png'
+                grid._schedule_pixmap_load((path, 1, 1, 256), path)
         assert len(submitted) == 8
         assert len(grid._image_loader.active) == 8
         assert len(grid._image_loader.queue) <= 48

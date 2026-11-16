@@ -1,7 +1,7 @@
 """Shared language for decisions that change a library image."""
 
 REMOVE_FROM_LIBRARY = "从图库移除"
-TRASH_SOURCE = "移到废纸篓"
+TRASH_SOURCE = "移到回收站"
 
 
 def describe_review_actions(copy, replace, discard, *, copy_is_generated=False):

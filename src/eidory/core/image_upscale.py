@@ -173,12 +173,42 @@ class UpscaleJobs(GeneratedReferences):
         self.store, self.paths = store, paths
         self.root = paths.data_dir / 'image-upscale'
 
-    def all(self, image_id=None):
+    def all(self, image_id=None, *, states=None):
         sql, args = "SELECT json_remove(payload, '$.workflow') FROM image_upscale_jobs", ()
+        conditions = []
         if image_id is not None:
-            sql, args = sql + ' WHERE image_id=?', (image_id,)
+            conditions.append('image_id=?')
+            args += (image_id,)
+        if states is not None:
+            states = tuple(states)
+            if not states:
+                return []
+            conditions.append("json_extract(payload, '$.state') IN (" + ','.join('?' for _ in states) + ')')
+            args += states
+        if conditions:
+            sql += ' WHERE ' + ' AND '.join(conditions)
         with self.store.connect(readonly=True) as conn:
             return [json.loads(r[0]) for r in conn.execute(sql + ' ORDER BY created_at DESC, rowid DESC', args)]
+
+    def task_counts(self):
+        return self.poll_status()[:2]
+
+    def poll_status(self):
+        with self.store.connect(readonly=True) as conn:
+            conn.execute("BEGIN")
+            rows = dict(conn.execute("""SELECT json_extract(payload, '$.state'), COUNT(*)
+                FROM image_upscale_jobs WHERE json_extract(payload, '$.state') IN
+                ('ready', 'failed', 'missing', 'offline') GROUP BY 1"""))
+            waiting = conn.execute("""SELECT EXISTS(SELECT 1 FROM image_upscale_jobs
+                WHERE json_extract(payload, '$.state') = 'waiting')""").fetchone()[0]
+            states = tuple(sorted(ACTIVE_STATES))
+            row = conn.execute(
+                "SELECT payload FROM image_upscale_jobs WHERE json_extract(payload, '$.state') IN ("
+                + ",".join("?" for _ in states) + ") ORDER BY created_at, rowid LIMIT 1", states
+            ).fetchone()
+        active = json.loads(row[0]) if row else None
+        failed = sum(rows.get(state, 0) for state in ('failed', 'missing', 'offline'))
+        return rows.get('ready', 0), failed, bool(waiting), active
 
     def active(self):
         with self.store.connect(readonly=True) as conn:
@@ -338,45 +368,60 @@ class ImageReplacement:
             if result.size != (job['target_width'], job['target_height']):
                 raise ValueError('结果尺寸不正确。')
             result = result.convert('RGBA' if 'A' in result.getbands() else 'RGB')
-            # Keep transparency from the actual source, including palette transparency.
-            if 'A' in original.getbands() or 'transparency' in original.info:
-                alpha = oriented_pixels(original).convert('RGBA').getchannel('A')
-                result.putalpha(alpha.resize(result.size, Image.Resampling.LANCZOS))
-            fmt = job['source_info']['format']
-            options = {}
-            result, profile = _replacement_colors(result, original, fmt, preserve_gray=job.get('origin') != 'preview')
-            if profile:
-                options['icc_profile'] = profile
-            exif, omitted = _replacement_exif(original, result.size)
-            if exif:
-                options['exif'] = exif
-            if fmt == 'JPEG':
-                options.update(quality=98, subsampling=0)
-            elif fmt == 'WEBP':
-                options['lossless'] = True
-                if original.info.get('xmp'):
-                    options['xmp'] = original.info['xmp']
-            if fmt == 'PNG':
-                text = PngInfo()
-                for name, value in original.info.items():
-                    if isinstance(value, str):
-                        text.add_text(name, value)
-                options['pnginfo'] = text
-            if original.info.get('dpi'):
-                options['dpi'] = original.info['dpi']
-            result.save(prepared, fmt, **options)
+            omitted = self._write_replacement(
+                original, result, prepared, preserve_gray=job.get('origin') != 'preview')
         return self._apply(image.id, prepared, job['source_digest'], key=key, job_id=job['id'], metadata_omissions=omitted)
 
-    def restore(self, image_id):
+    @staticmethod
+    def _write_replacement(original, result, prepared, *, preserve_gray=True, preserve_alpha=True):
+        if preserve_alpha and ('A' in original.getbands() or 'transparency' in original.info):
+            alpha = oriented_pixels(original).convert('RGBA').getchannel('A')
+            result.putalpha(alpha.resize(result.size, Image.Resampling.LANCZOS))
+        fmt = original.format
+        result, profile = _replacement_colors(result, original, fmt, preserve_gray=preserve_gray)
+        options = {}
+        if profile:
+            options['icc_profile'] = profile
+        exif, omitted = _replacement_exif(original, result.size)
+        if exif:
+            options['exif'] = exif
+        if fmt == 'JPEG':
+            options.update(quality=98, subsampling=0)
+        elif fmt == 'WEBP':
+            options['lossless'] = True
+            if original.info.get('xmp'):
+                options['xmp'] = original.info['xmp']
+        if fmt == 'PNG':
+            text = PngInfo()
+            for name, value in original.info.items():
+                if isinstance(value, str):
+                    text.add_text(name, value)
+            options['pnginfo'] = text
+        if original.info.get('dpi'):
+            options['dpi'] = original.info['dpi']
+        result.save(prepared, fmt, **options)
+        return omitted
+
+    def replace_web_hd(self, image_id, source, candidate, prepared, expected_digest, indexed_signature):
+        if source.is_symlink() or digest(source) != expected_digest:
+            raise ValueError('原图已在外部发生变化，请重新打开搜索。')
+        with open_local_image(source) as original, open_local_image(candidate) as downloaded:
+            omitted = self._write_replacement(original, srgb_pixels(downloaded, strict=False), prepared,
+                                              preserve_alpha=False)
+        return self._apply(image_id, prepared, expected_digest, expected_path=str(source),
+                           indexed_signature=indexed_signature, kind='web_hd', metadata_omissions=omitted)
+
+    def restore(self, image_id, *, kind=None):
         previous = self.latest(image_id)
-        if not previous:
+        if not previous or (kind and previous.get('kind') != kind):
             raise ValueError('没有可恢复的原图。')
         return self._apply(image_id, Path(previous['backup']), previous['after_digest'], restore_of=previous['id'])
 
-    def _apply(self, image_id, candidate, expected_digest, *, key=None, job_id=None, restore_of=None, metadata_omissions=None):
+    def _apply(self, image_id, candidate, expected_digest, *, key=None, job_id=None, restore_of=None,
+               metadata_omissions=None, expected_path=None, indexed_signature=None, kind=None):
         image = self.store.get_image(image_id)
-        if image is None:
-            raise ValueError('图片已移出图库。')
+        if image is None or (expected_path is not None and image.file_path != expected_path):
+            raise ValueError('图片已移动或移出图库。')
         source = Path(image.file_path)
         if source.is_symlink() or digest(source) != expected_digest:
             raise ValueError('原图已在外部发生变化，操作已停止。')
@@ -395,6 +440,8 @@ class ImageReplacement:
                       before_digest=expected_digest, after_digest=digest(candidate), state='prepared',
                       created_at=utc_now_iso(), job_id=job_id, restore_of=restore_of,
                       metadata_omissions=metadata_omissions or [])
+        if kind:
+            record['kind'] = kind
         if job_id:
             with self.store.connect(readonly=True) as conn:
                 row = conn.execute('SELECT payload FROM generated_reference_jobs WHERE id=?', (job_id,)).fetchone()
@@ -421,9 +468,12 @@ class ImageReplacement:
             with self.store.connect() as conn:
                 conn.execute('PRAGMA synchronous=FULL')
                 conn.execute('BEGIN IMMEDIATE')
-                current = conn.execute('SELECT file_path FROM images WHERE id=?', (image_id,)).fetchone()
+                current = conn.execute('SELECT file_path,file_size,modified_time_ns FROM images WHERE id=?',
+                                       (image_id,)).fetchone()
                 if not current or current[0] != str(source) or digest(source) != expected_digest:
                     raise ValueError('原图已改变，未替换。')
+                if indexed_signature is not None and tuple(current)[1:] != indexed_signature:
+                    raise ValueError('原图的图库记录与磁盘不同步，请重新扫描后再替换。')
                 processing = conn.execute("SELECT 1 FROM embeddings WHERE image_id=? AND status='processing' UNION ALL SELECT 1 FROM ai_vision_tags WHERE image_id=? AND status='processing' LIMIT 1", (image_id, image_id)).fetchone()
                 if processing:
                     raise ValueError('此图正在建立 AI 索引，请等索引完成后再替换。')
@@ -447,7 +497,7 @@ class ImageReplacement:
                      (stat.st_size, record['width'], record['height'], stat.st_mtime_ns,
                       timestamp_ns_to_iso(stat.st_mtime_ns), record['image_id']))
         conn.execute('DELETE FROM image_hashes WHERE image_id=?', (record['image_id'],))
-        # SeedVR2 preserves framing. Relative ink geometry survives replacement/restore.
+        # Same-framing replacements retain relative ink geometry.
         conn.execute('''UPDATE image_preview_annotations SET file_size=?,modified_time_ns=? WHERE image_id=?
                         AND file_size=? AND modified_time_ns=?''',
                      (stat.st_size, stat.st_mtime_ns, record['image_id'],

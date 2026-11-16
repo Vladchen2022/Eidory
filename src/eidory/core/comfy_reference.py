@@ -262,9 +262,11 @@ class GeneratedReferences:
             row = conn.execute("SELECT json_remove(payload, '$.workflow') FROM generated_reference_jobs WHERE json_extract(payload, '$.state') IN ('submitting','unknown','queued','running','downloading','offline') ORDER BY created_at LIMIT 1").fetchone()
         return json.loads(row[0]) if row else None
 
-    def get(self, job_id):
-        with self.store.connect(readonly=True) as conn:
-            row = conn.execute('SELECT payload FROM generated_reference_jobs WHERE id=?', (job_id,)).fetchone()
+    def get(self, job_id, conn=None):
+        if conn is None:
+            with self.store.connect(readonly=True) as read_conn:
+                return self.get(job_id, read_conn)
+        row = conn.execute('SELECT payload FROM generated_reference_jobs WHERE id=?', (job_id,)).fetchone()
         if not row:
             raise ValueError('生成记录不存在。')
         return json.loads(row[0])

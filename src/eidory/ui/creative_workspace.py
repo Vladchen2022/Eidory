@@ -260,9 +260,12 @@ class CreativeWorkspace(QObject):
         data["stage"] = stage
         w.store.set_setting(f"ui.project_resume.{pid}", json.dumps(data))
 
+    def resume_state(self, project_id):
+        return decode_state(self.w.store.get_setting(f"ui.project_resume.{project_id}"))
+
     def open_project(self, project_id):
         w = self.w
-        state = decode_state(w.store.get_setting(f"ui.project_resume.{project_id}")) or {}
+        state = self.resume_state(project_id)
         node_ids = {n.id for n in w.store.list_creative_nodes(project_id)}
         stage = state.get("stage")
         board_node = state.get("board_node")
@@ -370,7 +373,6 @@ class CreativeWorkspace(QObject):
         is_gallery = w.center_result_stack.currentWidget() is w.grid_view
         w.filter_panel.setVisible(is_gallery)
         self.probe_tuning.setVisible(is_gallery and w.current_result_mode == "inspiration")
-        self.group_button.setVisible(is_gallery)
         for button in self.board_buttons:
             button.setVisible(w.center_result_stack.currentWidget() is w.project_board_view)
         if not is_gallery:
@@ -470,6 +472,7 @@ class CreativeWorkspace(QObject):
             scope.update(filter_plan=plan.to_payload(), search_filters=[])
         else:
             scope.update(filter_plan=plan.to_payload(), search_filters=[], excluded_image_ids=[], excluded_collection_ids=[])
+        scope.pop("reference_scope", None)
         self.store.save_project(node.project_id, scope=scope)
         self.search_node_id = node.id
         self.search_source = source
@@ -499,6 +502,8 @@ class CreativeWorkspace(QObject):
         w = self.w
         node = w._current_creative_node()
         if node is None:
+            if w.current_temp_project_id is not None:
+                w._load_temporary_project(w.current_temp_project_id)
             w._show_gallery_view()
             return
         state = self.search_states.get(node.id) or decode_state(self.store.node(node.id)["search_json"])
@@ -549,14 +554,14 @@ class CreativeWorkspace(QObject):
             w.right_tab_widget.setCurrentIndex(w.creative_flow.reference_index)
             w.creative_flow.refresh()
 
-    def search_finished(self):
+    def search_finished(self, *, search_return=None):
         w = self.w
         self.refresh_project_references()
         if self.search_node_id and self.search_node_id == w.current_creative_node_id:
             badges = w.store.creative_node_image_badges(w.current_creative_project_id)
             w.grid_view.set_images(w.current_chain_filtered_images, badges_by_image_id=badges)
         if hasattr(w, 'workflow_upgrade'):
-            w.workflow_upgrade.search_finished()
+            w.workflow_upgrade.search_finished(search_return=search_return)
         if self.restore_position is not None:
             scroll, selected = self.restore_position
             self.restore_position = None
@@ -863,7 +868,10 @@ class CreativeWorkspace(QObject):
         is_board = w.center_result_stack.currentWidget() is w.project_board_view
         selected = w.store.images_by_ids(w.project_board_view.selected_image_ids()) if is_board else w._selected_grid_images()
         self.collect_button.setEnabled(bool(node and selected and not is_board))
-        self.group_button.setEnabled(len(selected) >= 4 and not is_board)
+        can_group = (w.center_result_stack.currentWidget() is w.grid_view
+                     and sum(image.embedding_status == 'ready' for image in selected) >= 4)
+        self.group_button.setVisible(can_group)
+        self.group_button.setEnabled(can_group)
         key = None
         if node and len(selected) == 1 and selected[0].id in w.store.creative_node_image_ids(node.id):
             key = (node.id, selected[0].id)
@@ -891,8 +899,8 @@ class CreativeWorkspace(QObject):
             from eidory.core.creative_export import export_creative_project
             self.save_context()
             w._save_current_creative_node_editor_snapshot()
-            w._save_current_board_layout_if_needed()
             try:
+                w._flush_board_layout_writes()
                 path = export_creative_project(w.store, w.current_creative_project_id, folder, render_board=self.render_board)
                 QMessageBox.information(w, "创作参考包已导出", f"已保存到：\n{path}\n打开 index.html 可查看设定、参考说明和看板。")
             except Exception as exc:

@@ -441,13 +441,8 @@ def test_delete_backs_up_only_target_and_undo_restores_source(window, library, t
     target = images[0]
     original = Path(target.file_path).read_bytes()
 
-    def trash(path):
-        path.rename(tmp_path / "trashed.png")
-        return True, ""
-
-    with patch.object(window, "_move_source_file_to_trash", side_effect=trash) as move:
-        dialog.request_action("delete", target.id)
-    move.assert_called_once_with(Path(target.file_path))
+    dialog.request_action("delete", target.id)
+    assert window.store.count_trash() == 1
     assert not Path(target.file_path).exists()
     assert Path(images[1].file_path).is_file()
     assert window.store.get_image(target.id) is None
@@ -483,7 +478,7 @@ def test_failed_trash_keeps_source_index_and_comparison(window, library):
     results = window._duplicate_results_dialog
     results.open_comparison()
     dialog = results.compare_dialog
-    with patch.object(window, "_move_source_file_to_trash", return_value=(False, "permission denied")), \
+    with patch("eidory.core.recycle_bin.shutil.copy2", side_effect=PermissionError("permission denied")), \
          patch.object(QMessageBox, "warning") as warning:
         dialog.request_action("delete", images[0].id)
     warning.assert_called_once()

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from math import isfinite
 from weakref import ref, WeakMethod
 
 from PySide6.QtCore import QObject, Qt, QTimer
 from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QMenu, QMessageBox, QVBoxLayout
 
-from eidory.core.search_filters import FilterGroup, FilterPlan, SearchFilter, SCORED_FILTER_KINDS
+from eidory.core.search_filters import FilterGroup, FilterPlan, SearchFilter, SCORED_FILTER_KINDS, search_filter_to_payload
 from eidory.core.filter_engine import refresh_annotation_matches, rethreshold_result, same_filter_criteria
 from eidory.ui.filter_panel import FilterPanel
 from eidory.ui.theme_colors import set_theme_rich_text
@@ -23,6 +24,15 @@ def _weak_callback(method):
     return call
 
 
+@dataclass(frozen=True)
+class SearchReturnState:
+    scroll: int
+    selected_ids: tuple[int, ...]
+    result_mode: str | None
+    toolbar_sort: bool
+    manual_order: tuple[int, ...]
+
+
 class FilterWorkflow(QObject):
     """Adapts the staged rule editor to the existing gallery/project lifecycle."""
 
@@ -32,6 +42,7 @@ class FilterWorkflow(QObject):
         self.include_groups = ()
         self.exclude_groups = ()
         self.reference_filters = ()
+        self.reference_scores: dict[SearchFilter, dict[int, float]] | None = None
         self.quick_include = self.quick_exclude = None
         self.scope = {"kind": "sidebar"}
         self.history = []
@@ -46,6 +57,7 @@ class FilterWorkflow(QObject):
         self.panel.undoRequested.connect(self.undo)
         self.panel.inspectExcludedRequested.connect(self.inspect_excluded)
         self.panel.strengthChanged.connect(self.adjust_strength)
+        self.panel.quickStrengthChanged.connect(self.adjust_strength)
         self.panel.strengthFinished.connect(self.finish_strength)
         self.panel.result_label.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse)
         self.panel.result_label.linkActivated.connect(self.open_index_panel)
@@ -114,6 +126,7 @@ class FilterWorkflow(QObject):
                 legacy = legacy[len(self.reference_filters):]
             else:
                 self.reference_filters = ()
+                self.reference_scores = None
             self.include_groups = (FilterGroup(legacy),) if legacy else ()
             self.quick_include = None
         if plan.negative_filters != tuple(w.result_exclusion_filters):
@@ -125,6 +138,8 @@ class FilterWorkflow(QObject):
     def set_plan(self, plan):
         self.cancel_strength()
         w = self.window
+        if self.reference_filters != plan.reference:
+            self.reference_scores = None
         self.include_groups, self.exclude_groups = plan.include, plan.exclude
         self.quick_include, self.quick_exclude = plan.quick_include, plan.quick_exclude
         self.reference_filters = plan.reference
@@ -135,6 +150,43 @@ class FilterWorkflow(QObject):
         w._sync_legacy_search_state_from_filters()
         self.panel.set_plan(plan, force=True)
 
+    def capture_reference_scores(self, result):
+        if self.reference_scores is None and result.reference_matches:
+            self.reference_scores = {condition: {image.id: image.score for image in images if image.score is not None}
+                                     for condition, images in result.reference_matches.items()}
+
+    def reference_scope_payload(self):
+        scores = self.reference_scores
+        if scores is not None:
+            return {"keywords": [search_filter_to_payload(condition) for condition in scores],
+                    "scores": [[list(hit) for hit in hits.items()] for hits in scores.values()]}
+        return None
+
+    def restore_reference_scope(self, plan, payload):
+        self.reference_scores = None
+        if not plan.reference or not isinstance(payload, dict):
+            return
+        if payload.get("keywords") != [search_filter_to_payload(condition) for condition in plan.reference]:
+            return
+        rows = payload.get("scores")
+        if not isinstance(rows, list) or len(rows) != len(plan.reference):
+            return
+        scores = {}
+        for condition, row in zip(plan.reference, rows):
+            if not isinstance(row, list):
+                return
+            hits = {}
+            for hit in row:
+                if not isinstance(hit, list) or len(hit) != 2:
+                    return
+                image_id, score = hit
+                if (type(image_id) is not int or image_id <= 0 or type(score) not in (int, float)
+                        or not -1.001 <= score <= 1.001 or not isfinite(score)):
+                    return
+                hits[image_id] = float(score)
+            scores[condition] = hits
+        self.reference_scores = scores
+
     def _can_adjust_strength(self, plan):
         w = self.window
         result = w.current_chain_result
@@ -142,6 +194,7 @@ class FilterWorkflow(QObject):
         return (w.current_result_mode == "search_chain" and w.search_button.isEnabled()
                 and not self.panel.error and not self.panel.clear_context_on_apply
                 and result.ranked_scope_images is not None and result.evaluated_plan == self.plan()
+                and result.evaluated_plan.reference == plan.reference
                 and same_filter_criteria(result.evaluated_plan, plan))
 
     def adjust_strength(self, plan):
@@ -176,7 +229,8 @@ class FilterWorkflow(QObject):
         w._handle_search_chain_done(filters=plan.positive_filters, result=result)
 
     def _finish_idle_strength(self):
-        if any(slider.isSliderDown() for slider in self.panel.strength_sliders.values()):
+        sliders = (*self.panel.strength_sliders.values(), *self.panel.quick_strength_sliders.values())
+        if any(slider.isSliderDown() for slider in sliders):
             return
         self.finish_strength()
 
@@ -197,15 +251,31 @@ class FilterWorkflow(QObject):
         node = w.current_creative_node_id if flow and flow.is_phrase_search() else None
         if node != self._history_node:
             self._history_node = node
-            self.history.clear()
-            self.panel.undo_button.setEnabled(False)
+            self.clear_history()
 
-    def remember(self):
+    def clear_history(self):
+        self.history.clear()
+        self._refresh_undo_button()
+
+    def _refresh_undo_button(self):
+        returning = bool(self.history and self.history[-1][1] is not None)
+        self.panel.undo_button.setText('返回搜索结果' if returning else '撤销')
+        self.panel.undo_button.setEnabled(bool(self.history))
+
+    def remember(self, *, folder_jump=False):
         self._sync_history_scope()
         if not self.restoring:
-            self.history.append(self.window._current_view_payload())
+            w = self.window
+            position = None
+            if folder_jump and w.current_result_mode == 'search_chain':
+                wall = w.grid_view
+                results = w.workflow_upgrade
+                position = SearchReturnState(wall.verticalScrollBar().value(), tuple(wall.selected_image_ids()),
+                                             results.result_mode.currentData(), results._toolbar_sort_requested,
+                                             tuple(w.manual_result_order_ids or ()))
+            self.history.append((w._current_view_payload(), position))
             self.history = self.history[-30:]
-            self.panel.undo_button.setEnabled(True)
+            self._refresh_undo_button()
 
     def capture_external_scope(self):
         w = self.window
@@ -270,6 +340,7 @@ class FilterWorkflow(QObject):
 
     def follow_sidebar(self):
         self.cancel_strength()
+        self.reference_scores = None
         self.scope = {"kind": "sidebar"}
         if self.window.current_result_mode in {"temp_project", "creative_node", "inspiration", "duplicate_group"}:
             self.window.current_result_mode = "search_chain"
@@ -316,23 +387,13 @@ class FilterWorkflow(QObject):
         plan = self.plan()
         self.panel.set_plan(plan)
         label = self.scope_label()
-        self.panel.scope_button.setText(label + " ▾")
+        self.panel.scope_button.setText(f"搜索范围：{label} ▾")
         self.panel.scope_button.setToolTip(label)
         self.panel.set_busy(not w.search_button.isEnabled())
         self.panel.set_live_available(self._can_adjust_strength(plan))
         unfinished = self.panel._busy or bool(self.panel.error)
         w.sort_combo.setEnabled(not unfinished)
         w.sort_order_combo.setEnabled(not unfinished)
-        if unfinished:
-            w.save_result_set_button.setEnabled(False)
-        actions = [(label, callback) for label, callback in w._context_filter_actions() if not label.startswith(("文件夹：", "聚类："))]
-        actions.extend(w._result_management_filter_actions())
-        omitted = len(w._search_excluded_collection_ids()) + len(w._search_excluded_folder_prefixes())
-        if omitted:
-            actions.append((f"有 {omitted} 个文件夹停用搜索", self.show_disabled_folders))
-        self.panel.scope_limits.setText(f"{omitted} 个文件夹停用搜索" if omitted else "")
-        self.panel.scope_limits.setVisible(bool(omitted))
-        self.panel.set_context_actions(actions)
         count = len(w.grid_view.images())
         excluded = w._result_exclusion_filter_image_ids() | w.result_excluded_image_ids | w.result_excluded_collection_image_ids
         available_excluded = [im for im in w.current_chain_images if im.id in excluded]
@@ -341,10 +402,10 @@ class FilterWorkflow(QObject):
         if w.current_result_mode == "search_chain" and result.filters_applied:
             reference = bool(result.reference_matches)
             scope_count = len({im.id for hits in result.reference_matches.values() for im in hits}) if reference else result.scope_count
-            scope_label = '节点候选' if reference else '纳入'
+            scope_label = '首轮候选' if reference else '纳入'
             details = f"{scope_label} {scope_count} 张  ·  保留命中 {len(result.images)} 张  ·  排除 {len(available_excluded)} 张  ·  显示 {count} 张"
             total = len(w.current_chain_filtered_images)
-            self.panel.result_label.setText(f"{scope_label} {scope_count:,} 张 · 命中 {total:,} 张" if reference
+            self.panel.result_label.setText(f"首轮 {scope_count:,} 张 · 细筛后 {total:,} 张" if reference
                                             else f"纳入 {scope_count:,} 张 · 命中 {total:,} 张 · 已加载 {count:,} 张")
             if self.panel._busy or self.panel.error or result.evaluated_plan != plan:
                 self.panel.result_label.setText("上次结果 · " + self.panel.result_label.text())
@@ -372,11 +433,23 @@ class FilterWorkflow(QObject):
 
     def choose_scope(self):
         self.finish_strength()
+        w = self.window
         menu = QMenu(self.panel)
+        current = menu.addAction(f"当前范围：{self.scope_label()}")
+        current.setEnabled(False)
         menu.addAction("全部图库", self.select_all_scope)
         menu.addAction("选择文件夹…", self.select_collection_scope)
         action = menu.addAction("将当前结果固定为基础范围", self.freeze_scope)
-        action.setEnabled(bool(self.window.grid_view.images()))
+        action.setEnabled(bool(w.grid_view.images()))
+        restrictions = [(label, callback) for label, callback in w._context_filter_actions() if label.startswith("状态：")]
+        restrictions.extend(w._result_management_filter_actions())
+        omitted = len(w._search_excluded_collection_ids()) + len(w._search_excluded_folder_prefixes())
+        if omitted:
+            restrictions.append((f"查看 {omitted} 个停用搜索的文件夹…", self.show_disabled_folders))
+        if restrictions:
+            menu.addSection("当前限制")
+            for label, callback in restrictions:
+                menu.addAction(label, callback)
         menu.exec(self.panel.scope_button.mapToGlobal(self.panel.scope_button.rect().bottomLeft()))
 
     def open_index_panel(self, _link="index"):
@@ -421,6 +494,7 @@ class FilterWorkflow(QObject):
             return
         self.remember()
         draft = self.panel.draft
+        self.reference_scores = None
         self.scope = {"kind": "collections", "collection_ids": list(ids)}
         w.collection_tree.blockSignals(True)
         w.collection_tree.clearSelection()
@@ -451,13 +525,13 @@ class FilterWorkflow(QObject):
         self._sync_history_scope()
         if not self.history:
             return
-        payload = self.history.pop()
+        payload, position = self.history.pop()
         self.restoring = True
         try:
-            self.window._apply_view_payload(payload)
+            self.window._apply_view_payload(payload, search_return=position)
         finally:
             self.restoring = False
-        self.panel.undo_button.setEnabled(bool(self.history))
+        self._refresh_undo_button()
 
     def pick_values(self, kind, current):
         w = self.window

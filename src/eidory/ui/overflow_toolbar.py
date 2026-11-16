@@ -21,6 +21,7 @@ class OverflowToolbar(QWidget):
         row.addWidget(self.more)
         self.more.hide()
         self.overflow = []
+        self.menu_actions = []
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.refresh)
@@ -28,6 +29,11 @@ class OverflowToolbar(QWidget):
 
     def add_button(self, button):
         self.layout().insertWidget(self.layout().count() - 2, button)
+
+    def add_menu_action(self, action):
+        self.menu_actions.append(action)
+        action.visibleChanged.connect(self.refresh)
+        self.refresh()
 
     def minimumSizeHint(self):
         return QSize(0, self.sizeHint().height())
@@ -53,7 +59,9 @@ class OverflowToolbar(QWidget):
         available = self.width() - margins.left() - margins.right()
         spacing = row.spacing()
         count = len(buttons)
-        if sum(widths) + spacing * max(0, count - 1) > available:
+        has_menu_actions = any(action.isVisible() for action in self.menu_actions)
+        extra_width = self.more.sizeHint().width() + spacing if has_menu_actions else 0
+        if sum(widths) + spacing * max(0, count - 1) + extra_width > available:
             remaining = available - self.more.sizeHint().width()
             count = 0
             for width in widths:
@@ -64,7 +72,7 @@ class OverflowToolbar(QWidget):
         self.overflow = buttons[count:]
         for index, button in enumerate(buttons):
             button.setVisible(index < count)
-        self.more.setVisible(bool(self.overflow))
+        self.more.setVisible(bool(self.overflow or has_menu_actions))
 
     def build_menu(self):
         self.menu.clear()
@@ -78,3 +86,9 @@ class OverflowToolbar(QWidget):
                 action.setCheckable(button.isCheckable())
                 action.setChecked(button.isChecked())
                 action.triggered.connect(lambda _checked=False, b=button: b.click())
+        extra_actions = [action for action in self.menu_actions if action.isVisible()]
+        if extra_actions:
+            if self.overflow:
+                self.menu.addSeparator()
+            for action in extra_actions:
+                self.menu.addAction(action)

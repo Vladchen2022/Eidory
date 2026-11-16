@@ -1,6 +1,6 @@
 [project]
 name = "eidory"
-version = "0.1.24"
+version = "0.1.49"
 description = "Local-first semantic image library for personal use."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -15,6 +15,7 @@ classifiers = [
 ]
 dependencies = [
     "einops>=0.8",
+    "mcp>=2.3,<3",
     "numpy>=1.26",
     "opencv-contrib-python-headless>=4.10",
     "pillow>=10.0",
@@ -25,6 +26,7 @@ dependencies = [
     "torch>=2.3",
     "torchvision>=0.18",
     "transformers>=4.57,<5",
+    "uvicorn>=0.30,<1",
 ]
 
 [project.optional-dependencies]

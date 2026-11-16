@@ -8,6 +8,8 @@ from PySide6.QtCore import QEvent, QObject, QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QComboBox, QGridLayout, QLabel, QPushButton, QScrollArea, QSizePolicy, QTextEdit, QVBoxLayout, QWidget
 
+from eidory.core.media_types import is_supported_image
+from eidory.core.preview_ai import MAX_CREATION_REFERENCES
 from eidory.core.project_state import PURPOSES, REFERENCE_STATUSES
 from eidory.ui.board_shortcuts import set_board_button_text
 
@@ -86,11 +88,12 @@ class BoardInspector(QObject):
         row.setSpacing(6)
         self.selection_label = QLabel('先在看板选图')
         self.selection_label.setMinimumWidth(0)
+        self.scope.setParent(self.actions)
         self.scope.setMaximumWidth(240)
         self.scope.setMinimumWidth(0)
         self.quick_grades = {}
         for status, title in REFERENCE_STATUSES.items():
-            b = QPushButton(('★ ' if status == 'primary' else '') + title)
+            b = QPushButton(('★ ' if status == 'primary' else '') + title, self.actions)
             b.setAccessibleName('看板设为' + title)
             b.setCheckable(True)
             # macOS accessibility activates checkable buttons through toggled.
@@ -100,8 +103,13 @@ class BoardInspector(QObject):
         self.remove_button.setToolTip('移除所选图片在当前看板分支中的关联；保留图库源文件，可撤销。')
         self.remove_button.clicked.connect(self.remove_selected)
         self._action_widgets = [self.selection_label, self.scope, *self.quick_grades.values(), self.remove_button]
+        self.generate_button = QPushButton('用所选图片生图…', self.actions)
+        self.generate_button.setProperty('variant', 'primary')
+        self.generate_button.setAutoDefault(False)
+        self.generate_button.clicked.connect(self.open_reference_creation)
+        self.generate_button.hide()
         self._action_layout = row
-        self._wrapped_actions = None
+        self._action_layout_state = None
         self.actions.installEventFilter(self)
         self.layout_actions()
         center_layout = window.center_result_stack.parentWidget().layout()
@@ -130,26 +138,35 @@ class BoardInspector(QObject):
         return False
 
     def layout_actions(self):
-        needed = sum(widget.sizeHint().width() for widget in self._action_widgets) + 5 * 6
+        has_node = self.w._current_board_node_id is not None
+        widgets = list(self._action_widgets if has_node else [self.selection_label, self.remove_button])
+        show_generation = bool(self.selected_ids())
+        if show_generation:
+            widgets.append(self.generate_button)
+        needed = sum(widget.sizeHint().width() for widget in widgets) + (len(widgets) - 1) * 6
         wrapped = self.actions.width() < needed
-        if wrapped == self._wrapped_actions:
+        layout_state = (has_node, wrapped, show_generation)
+        if layout_state == self._action_layout_state:
             return
-        self._wrapped_actions = wrapped
+        self._action_layout_state = layout_state
         row = self._action_layout
-        for widget in self._action_widgets:
+        for widget in (*self._action_widgets, self.generate_button):
             row.removeWidget(widget)
-        for column in range(7):
+        self.generate_button.setVisible(show_generation)
+        for widget in self._action_widgets[1:-1]:
+            widget.setVisible(has_node)
+        for column in range(8):
             row.setColumnStretch(column, 0)
-        if wrapped:
+        if wrapped and has_node:
             row.addWidget(self.selection_label, 0, 0, 1, 2)
             row.addWidget(self.scope, 0, 2, 1, 3)
-            for column, widget in enumerate(self._action_widgets[2:]):
+            for column, widget in enumerate(widgets[2:]):
                 row.addWidget(widget, 1, column)
-            row.setColumnStretch(4, 1)
+            row.setColumnStretch(len(widgets) - 2, 1)
         else:
-            for column, widget in enumerate(self._action_widgets):
+            for column, widget in enumerate(widgets):
                 row.addWidget(widget, 0, column)
-            row.setColumnStretch(6, 1)
+            row.setColumnStretch(len(widgets), 1)
 
     @property
     def w(self):
@@ -166,6 +183,47 @@ class BoardInspector(QObject):
 
     def selected_ids(self):
         return self.w.project_board_view.selected_image_ids()
+
+    def reference_images(self):
+        selected = set(self.selected_ids())
+        return [image for image_id, image in self.w._board_image_by_id.items() if image_id in selected]
+
+    def reference_selection_issue(self, images):
+        if not 1 <= len(images) <= MAX_CREATION_REFERENCES:
+            return f'请选择 1–{MAX_CREATION_REFERENCES} 张参考图。'
+        if any(image.is_missing or not is_supported_image(image.file_path) for image in images):
+            return '请只选择可用的静态图片。'
+        return ''
+
+    def open_reference_creation(self):
+        w = self.w
+        if w.center_result_stack.currentWidget() is not w.project_board_view:
+            return
+        self.flush_note()
+        images = self.reference_images()
+        issue = self.reference_selection_issue(images)
+        if issue:
+            w.statusBar().showMessage(issue)
+            return
+        notes = {}
+        for link in self._links:
+            note = link['reference_note'] or link['reference_purpose'] or ''
+            if note:
+                notes.setdefault(link['image_id'], set()).add(note)
+        references = []
+        for image in images:
+            choices = notes.get(image.id, set())
+            instruction = next(iter(choices)) if len(choices) == 1 else ''
+            references.append(dict(image_id=image.id, name=image.file_name, instruction=instruction))
+        node = w.store.get_creative_node(w._current_board_node_id) if w._current_board_node_id is not None else None
+        if node:
+            board = dict(kind='creative', project_id=node.project_id, node_id=node.id)
+        elif w._current_board_temp_project_id is not None:
+            board = dict(kind='temporary', project_id=w._current_board_temp_project_id)
+        else:
+            w.statusBar().showMessage('请先打开要保存生图结果的项目看板。')
+            return
+        w.preview_ai.open(None, 'reference', resume=False, references=references, board=board)
 
     def refresh_preview(self, image_id):
         if self.selected_ids() == [image_id]:
@@ -203,8 +261,9 @@ class BoardInspector(QObject):
             pending = self._pending_note
             if pending and (ids != [pending[1]] or self._selection_key[0] != w._current_board_node_id):
                 self.flush_note()
-            self.selection_label.setText(f'已选 {len(ids)} 张' if ids else '先在看板选图')
             node = w.store.get_creative_node(w._current_board_node_id) if w._current_board_node_id else None
+            for widget in (self.scope_label, self.purpose_label, self.purpose, self.note_label, self.note, self.hint):
+                widget.setVisible(node is not None)
             self._links = w.store.creative_node_image_links_for_branch(node.id, ids) if node and ids else []
             selection_key = (w._current_board_node_id, w._current_board_temp_project_id, tuple(sorted(ids)),
                              tuple((r['node_id'], r['image_id']) for r in self._links))
@@ -234,12 +293,18 @@ class BoardInspector(QObject):
                     pixmap = item.source_pixmap() if hasattr(item, 'source_pixmap') else QPixmap()
                     self.preview.setPixmap(pixmap.scaled(240, 140, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
                 else:
-                    self.info.setText(f'已选 {len(ids)} 张，可批量设置参考等级和用途。' if ids else '在看板中选择图片，直接调整参考等级和用途。')
+                    if node:
+                        self.info.setText(f'已选 {len(ids)} 张，可批量设置参考等级和用途。' if ids else '在看板中选择图片，直接调整参考等级和用途。')
+                    else:
+                        self.info.setText(f'已选 {len(ids)} 张' if ids else '在看板中选择图片查看属性。')
                 self.preview.setVisible(image is not None)
             active = self.active_links()
             scope_name = self.scope.currentText() if active else '先选择修改范围'
             self.scope_label.setText('修改范围：' + scope_name + (f' · {len(active)} 处关联' if active else ''))
-            self.selection_label.setText(f'已选 {len(ids)} 张 · 将修改 {len(active)} 处' if ids else '先在看板选图')
+            selection_text = f'已选 {len(ids)} 张' if ids else '先在看板选图'
+            if ids and node:
+                selection_text += f' · 将修改 {len(active)} 处'
+            self.selection_label.setText(selection_text)
             statuses = {r['reference_status'] or 'candidate' for r in active}
             purposes = {r['reference_purpose'] or '' for r in active}
             status = next(iter(statuses)) if len(statuses) == 1 else None
@@ -256,6 +321,9 @@ class BoardInspector(QObject):
                 b.setChecked(value == status)
                 b.setToolTip('直接设置所选图片的参考等级，保留看板视角。' if active else '先在看板选图；多处使用的图片需在此工具栏选择用途所属节点。')
             self.remove_button.setEnabled(bool(ids))
+            issue = self.reference_selection_issue(self.reference_images())
+            self.generate_button.setEnabled(not issue)
+            self.generate_button.setToolTip(issue or '把选中的看板图片带入多图参考生图。')
             removal_count = len(self._links) if node else len(ids)
             self.remove_button.setText(f"移出当前看板 · {removal_count} 处" if ids else "移出当前看板")
             self.remove_button.setToolTip(f"移除 {len(ids)} 张图片在当前看板内的 {removal_count} 处关联；保留图库记录与源文件，可撤销。")
@@ -267,9 +335,7 @@ class BoardInspector(QObject):
             if self.note.toPlainText() != text:
                 self.note.setPlainText(text)
             self.note.setEnabled(note_key is not None)
-            if ids and not node:
-                hint = '此看板不属于创作节点；参考等级按创作节点记录。'
-            elif self._links and not active:
+            if self._links and not active:
                 hint = '图片用于多个节点，请先选择要修改哪一处。'
             elif len(active) > 1:
                 hint = f'修改将应用到 {len(active)} 处参考关联；用途说明请单独选图编辑。'

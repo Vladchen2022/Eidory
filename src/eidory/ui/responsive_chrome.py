@@ -19,7 +19,7 @@ class ResponsiveChrome(QObject):
         self.timer.timeout.connect(self.refresh)
         window.installEventFilter(self)
         window.root_splitter.widget(1).installEventFilter(self)
-        for label in (window.creative_workspace.context_label, window.workflow_upgrade.result_hint, window.creative_flow.search_context):
+        for label in (window.creative_workspace.context_label, window.creative_flow.search_context):
             label.setMinimumWidth(0)
             label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.refresh()
@@ -36,7 +36,7 @@ class ResponsiveChrome(QObject):
     def refresh(self):
         w = self.w
         narrow = w.root_splitter.widget(1).width() < 850
-        for widget in (w.saved_view_combo, w.sort_combo, w.sort_order_combo):
+        for widget in (w.sort_combo, w.sort_order_combo):
             widget.setVisible(not narrow)
         # The sort caption belongs to the same row, not the sidebar form.
         row = w.filter_panel.scope_row
@@ -46,7 +46,6 @@ class ResponsiveChrome(QObject):
                 widget.setVisible(not narrow)
         self.more.setVisible(narrow)
         w.creative_project_combo.setMaximumWidth(210 if w.width() < 1250 else 340)
-        w.workflow_upgrade.result_hint.setToolTip(w.workflow_upgrade.result_hint.text())
         w.creative_workspace.context_label.setToolTip(w.creative_workspace.context_label.text())
         w.thumbnail_size_slider.setMaximumWidth(100 if narrow else 180)
         w.thumbnail_size_label.setVisible(not narrow and w.grid_view.isVisible())
@@ -54,7 +53,7 @@ class ResponsiveChrome(QObject):
     def build_menu(self):
         self.menu.clear()
         self.submenus = []
-        for title, combo in [('排序', self.w.sort_combo), ('顺序', self.w.sort_order_combo), ('筛选预设', self.w.saved_view_combo)]:
+        for title, combo in [('排序', self.w.sort_combo), ('顺序', self.w.sort_order_combo)]:
             menu = QMenu(title, self.menu)
             self.menu.addMenu(menu)
             self.submenus.append(menu)

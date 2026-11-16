@@ -62,6 +62,11 @@ def threshold_matches(condition: SearchFilter, images: Sequence[ImageItem]) -> l
     return [image for image in images if image.score is not None and image.score >= threshold]
 
 
+def semantic_refinement_matches(condition: SearchFilter, images: Sequence[ImageItem]) -> list[ImageItem]:
+    """Keep the relative cutoff while rejecting weak matches in small candidate sets."""
+    return [image for image in threshold_matches(condition, images) if image.score is not None and image.score >= .22]
+
+
 def _reference_tail(images, fraction, score_floor, *, small_scope_allowance):
     scores = np.asarray([im.score for im in images if im.score is not None], dtype=np.float32)
     scores = scores[np.isfinite(scores)]
@@ -148,9 +153,8 @@ def evaluate_plan_matches(plan, raw_matches, matches, base_ids, reference):
     refined = {}
     for condition in dict.fromkeys((*plan.refinement_include, *plan.negative_filters)):
         local = [im for im in raw_matches[condition] if im.id in candidates]
-        selected = threshold_matches(condition, local)
-        if condition.kind == 'semantic':
-            selected = [im for im in selected if im.score is not None and im.score >= .22]
+        selected = (semantic_refinement_matches(condition, local) if condition.kind == 'semantic'
+                    else threshold_matches(condition, local))
         refined[condition] = tuple(selected)
     refined_ids = {condition: {im.id for im in hits} for condition, hits in refined.items()}
     return (*matching_plan_ids(plan, refined_ids, candidates), refined)
@@ -161,14 +165,21 @@ def rethreshold_result(result: SearchChainResult, plan: FilterPlan) -> SearchCha
     if result.ranked_scope_images is None or not same_filter_criteria(result.evaluated_plan, plan):
         raise ValueError("Live strength adjustment requires the same evaluated criteria")
     raw = {(f.kind, f.value): images for f, images in result.filter_matches.items()}
-    raw_matches = {f: raw[(f.kind, f.value)] for f in (*plan.positive_filters, *plan.negative_filters)}
+    raw_matches = {f: raw[(f.kind, f.value)] for f in (*plan.refinement_include, *plan.negative_filters)}
     matches = {f: {im.id for im in threshold_matches(f, images)} for f, images in raw_matches.items()}
-    reference = _reference_matches(plan, raw_matches)
+    reference_raw = result.reference_raw_matches
+    if plan.reference == result.evaluated_plan.reference:
+        reference = result.reference_matches
+    else:
+        if plan.has_refinements or not reference_raw:
+            raise ValueError("Changing keyword strength requires a new candidate search")
+        reference_raw = dict(zip(plan.reference, reference_raw.values()))
+        reference = _reference_matches(plan, reference_raw)
     positive_ids, excluded_ids, refined = evaluate_plan_matches(
         plan, raw_matches, matches, {im.id for im in result.ranked_scope_images}, reference)
     updated = replace(result, images=[im for im in result.ranked_scope_images if im.id in positive_ids],
-                   excluded_image_ids=frozenset(excluded_ids), filter_matches=raw_matches, evaluated_plan=plan,
-                   reference_matches=reference, refinement_matches=refined)
+                   excluded_image_ids=frozenset(excluded_ids), filter_matches={**reference_raw, **raw_matches}, evaluated_plan=plan,
+                   reference_matches=reference, refinement_matches=refined, reference_raw_matches=reference_raw)
     return replace(updated, images=rank_phrase_results(updated.images, updated)) if reference else updated
 
 
@@ -191,8 +202,12 @@ class FilterEngine:
         self.store = store
         self.search_service = search_service
 
-    def evaluate(self, plan: FilterPlan, base_images: Sequence[ImageItem]) -> SearchChainResult:
+    def evaluate(
+        self, plan: FilterPlan, base_images: Sequence[ImageItem], *,
+        reference_scores: dict[SearchFilter, dict[int, float]] | None = None,
+    ) -> SearchChainResult:
         base = list(base_images)
+        original_base = base
         base_ids = {image.id for image in base}
         raw_cache: dict[tuple[str, object], list[ImageItem]] = {}
         raw_matches: dict[SearchFilter, tuple[ImageItem, ...]] = {}
@@ -200,9 +215,10 @@ class FilterEngine:
         stats: dict[str, int] = {}
         tags: dict[int, list[str]] | None = None
 
-        for condition in (*plan.positive_filters, *plan.negative_filters):
+        def collect(condition: SearchFilter) -> None:
+            nonlocal tags
             if condition in matches:
-                continue
+                return
             key = (condition.kind, condition.value)
             if key not in raw_cache:
                 if not base_ids:
@@ -253,31 +269,53 @@ class FilterEngine:
             raw_matches[condition] = tuple(found)
             matches[condition] = {im.id for im in threshold_matches(condition, found)}
 
-        reference = _reference_matches(plan, raw_matches)
+        reference_raw = {}
+        if reference_scores is None or tuple(reference_scores) != plan.reference:
+            for condition in plan.reference:
+                collect(condition)
+            reference = _reference_matches(plan, raw_matches)
+            reference_raw = raw_matches.copy()
+        else:
+            by_id = {image.id: image for image in base}
+            reference = {condition: tuple(replace(by_id[image_id], score=score)
+                                          for image_id, score in scores.items() if image_id in by_id)
+                         for condition, scores in reference_scores.items()}
+
+        if plan.reference:
+            candidate_ids = {image.id for hits in reference.values() for image in hits}
+            base = [image for image in base if image.id in candidate_ids]
+            base_ids = candidate_ids
+            # Even a refinement with the same text as a keyword has its own scope.
+            raw_cache.clear()
+            raw_matches.clear()
+            matches.clear()
+        for condition in (*plan.refinement_include, *plan.negative_filters):
+            collect(condition)
+
         positive_ids, excluded_ids, refined = evaluate_plan_matches(plan, raw_matches, matches, base_ids, reference)
-        ranked = base
+        ranked = original_base
         # Exclusion scores never replace positive ranking. Metadata-only filters
         # retain the base order, including an explicitly frozen result set.
-        for condition in reversed(plan.positive_filters):
-            if condition.kind in {"semantic", "similar", "color"}:
-                ranked_matches = raw_cache[(condition.kind, condition.value)]
+        if not plan.reference:
+            scored = [f for f in plan.positive_filters if f.kind in {'semantic', 'similar', 'color'}]
+            if len(set(scored)) > 1:
+                ranked = balanced_rank(base, scored, raw_matches)
+            elif scored:
+                ranked_matches = raw_matches[scored[0]]
                 scored_ids = {im.id for im in ranked_matches}
                 ranked = [*ranked_matches, *(replace(im, score=None) for im in base if im.id not in scored_ids)]
-                break
-        scored = [f for f in plan.positive_filters if f.kind in {'semantic', 'similar', 'color'}]
-        if len(set(scored)) > 1 and not reference:
-            ranked = balanced_rank(base, scored, raw_matches)
         result = SearchChainResult(
             images=[im for im in ranked if im.id in positive_ids],
             excluded_image_ids=frozenset(excluded_ids),
             filters_applied=True,
-            filter_matches=raw_matches,
-            scope_count=len(base_ids),
+            filter_matches={**reference_raw, **raw_matches},
+            scope_count=len(original_base),
             evaluated_plan=plan,
             ranked_scope_images=tuple(ranked),
             reference_queries=tuple(str(f.value) for f in plan.reference),
             reference_matches=reference,
             refinement_matches=refined,
+            reference_raw_matches=reference_raw,
             **stats,
         )
         return replace(result, images=rank_phrase_results(result.images, result)) if reference else result

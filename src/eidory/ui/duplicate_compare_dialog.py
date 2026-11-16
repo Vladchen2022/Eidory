@@ -127,9 +127,9 @@ class DuplicateCompareDialog(QDialog):
         root.addWidget(self.selection_label)
         modifier = "⌘" if sys.platform == "darwin" else "Ctrl+"
         help_label = QLabel(
-            f"点击图片选中后：Delete 移到废纸篓 · {modifier}Delete 从图库移除 · "
+            f"点击图片选中后：Delete 移到回收站 · {modifier}Delete 从图库移除 · "
             f"← / → 切换组 · ↑ / ↓ 切换本组副本 · {modifier}Z 撤销\n"
-            "删除会先保存回收备份，再移到废纸篓；移除保留硬盘上的源文件。"
+            "删除会将图片和源文件移到回收站；移除只将图库记录移到回收站。"
         )
         help_label.setWordWrap(True)
         help_label.setProperty("role", "muted")
@@ -472,7 +472,7 @@ class DuplicateCompareDialog(QDialog):
         remove.setToolTip("仅移除这一张的图库记录，保留硬盘源文件。")
         delete = QPushButton(TRASH_SOURCE)
         delete.setObjectName("deleteDuplicate")
-        delete.setToolTip("先保存回收备份，再把这一张的源文件移到废纸篓。")
+        delete.setToolTip("把这一张及其源文件移到回收站。")
         for button, mode in ((remove, "remove"), (delete, "delete")):
             button.setAutoDefault(False)
             button.clicked.connect(lambda _checked=False, m=mode, iid=image.id: self.request_action(m, iid))

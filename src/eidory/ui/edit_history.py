@@ -91,24 +91,25 @@ class EditHistory(QObject):
         return result
 
     @contextmanager
-    def record(self, label):
+    def record(self, label, *, project_id=None):
         if self.busy or self.depth:
             yield
             return
         self.w.project_board_view.flush_pending_layout_change()
         context = self.context()
+        snapshot_context = context if project_id is None else (project_id, None)
         past, _future = self._histories.setdefault(context, ([], []))
         self.depth += 1
         try:
             typing_key = (self.w.current_creative_project_id, self.w.current_creative_node_id) if label == '修改找图目标' else None
             tables = ('creative_node_options',) if typing_key else None
-            before = self.snapshot(tables, context=context)
+            before = self.snapshot(tables, context=snapshot_context)
             previous = self._typing
             merge = (typing_key is not None and previous is not None and previous[0] == typing_key
                      and time.monotonic() - previous[1] < 1.2 and past
                      and past[-1] is previous[3] and before == previous[4])
             yield
-            after = self.snapshot(tables, context=context)
+            after = self.snapshot(tables, context=snapshot_context)
             if merge:
                 before = previous[2]
             changes = []
@@ -187,10 +188,20 @@ class EditHistory(QObject):
                 getter, setter, target = ((w.store.get_creative_node_board_layout, w.store.save_creative_node_board_layout, node_id)
                     if node_id else (w.store.get_creative_board_layout, w.store.save_creative_board_layout, pid)
                     if pid else (w.store.get_temporary_project_board_layout, w.store.save_temporary_project_board_layout, temp_id))
-                saved = getter(target)
+                if node_id or temp_id and not pid:
+                    board_key = ("node", target) if node_id else ("temporary", target)
+                    saved = w._board_writer.latest(board_key) or getter(target)
+                else:
+                    board_key = None
+                    saved = getter(target)
                 if not saved or json.loads(saved) != expected:
                     return False
-                setter(target, json.dumps(payload, ensure_ascii=False))
+                serialized = json.dumps(payload, ensure_ascii=False)
+                if board_key is not None:
+                    w._board_writer.submit(board_key, serialized)
+                    w._board_save_watch.start()
+                else:
+                    setter(target, serialized)
                 return True
             if set(payload.get('items', {})) != set(w.project_board_view.layout_payload().get('items', {})):
                 return False
@@ -227,6 +238,8 @@ class EditHistory(QObject):
         if not source:
             if backwards:
                 self.w._handle_undo_shortcut()
+            elif self.w._project_board_has_keyboard_focus():
+                self.w.project_board_view.redo_layout()
             return
         command = source[-1]
         self.busy = True

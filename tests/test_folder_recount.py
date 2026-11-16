@@ -199,11 +199,8 @@ def test_wall_delete_and_undo_update_sidebar_immediately(window, library, tmp_pa
     window._refresh_collections(select_collection_id=parent)
     window._on_collection_selection_changed()
     window._collection_image_counts_for_status()  # Prime the former stale cache.
-    def trash(path):
-        path.rename(tmp_path / ('trashed-' + path.name))
-        return True, ''
-    with patch.object(window, '_move_source_file_to_trash', side_effect=trash):
-        window._delete_source_files_with_undo(images[:2])
+    window._delete_source_files_with_undo(images[:2])
+    assert all(not Path(image.file_path).exists() for image in images[:2])
     assert window.collection_tree.currentItem().text(1) == '2'
     assert window._collection_image_counts_for_status()[parent] == 2
     assert len(window.grid_view.images()) == 2

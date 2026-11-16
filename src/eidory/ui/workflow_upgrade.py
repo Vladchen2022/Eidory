@@ -66,9 +66,6 @@ class WorkflowUpgrade(QObject):
         self.project_commands.setVisible(w.current_creative_project_id is not None)
         settings = w.settings_sections["backup"]
         utilities = QHBoxLayout()
-        readiness = QPushButton('功能准备检查…')
-        readiness.clicked.connect(self.show_readiness)
-        w.settings_sections["models"].addWidget(readiness)
         self.backup_hint = QLabel('自动备份：正在检查（每天一次，保留最近 7 份）')
         self.backup_hint.setWordWrap(True)
         utilities.addWidget(self.backup_hint, 1)
@@ -103,18 +100,16 @@ class WorkflowUpgrade(QObject):
         self.purpose.currentIndexChanged.connect(self.save_decision)
         self.results_bar = QWidget()
         results = QHBoxLayout(self.results_bar)
-        results.setContentsMargins(0, 2, 0, 2)
-        results.addWidget(QLabel('候选视图'))
+        results.setContentsMargins(0, 0, 0, 0)
         self.result_mode = QComboBox()
-        self.result_mode.setAccessibleName('综合推荐或按条目查看')
+        self.result_mode.setAccessibleName('候选视图')
+        self.result_mode.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.result_mode.setMinimumContentsLength(7)
+        self.result_mode.setMaximumWidth(160)
         self.result_mode.addItem('综合推荐', None)
         self.result_mode.currentIndexChanged.connect(self.result_mode_changed)
         results.addWidget(self.result_mode)
-        self.result_hint = QLabel('分别检索，合并去重；标记表示命中的搜索目标')
-        self.result_hint.setProperty('role', 'muted')
-        results.addWidget(self.result_hint, 1)
-        w.center_result_stack.parentWidget().layout().insertWidget(
-            w.center_result_stack.parentWidget().layout().indexOf(w.center_result_stack), self.results_bar)
+        w.filter_panel.result_row.insertWidget(1, self.results_bar)
         self.results_bar.hide()
         self.collection_bar = QWidget()
         collected = QHBoxLayout(self.collection_bar)
@@ -167,7 +162,8 @@ class WorkflowUpgrade(QObject):
             self.status.setCurrentIndex(self.status.findData(d['status']))
             self.purpose.setCurrentIndex(self.purpose.findData(d['purpose']))
             self.collection_bar.setVisible(self.w.current_result_mode == 'creative_node' and self.w.center_result_stack.currentWidget() is self.w.grid_view)
-            self.results_bar.setVisible(self.w.current_result_mode == 'search_chain' and self.w.center_result_stack.currentWidget() is self.w.grid_view)
+            self.results_bar.setVisible(bool(getattr(self, 'match_ids', None)) and
+                self.w.current_result_mode == 'search_chain' and self.w.center_result_stack.currentWidget() is self.w.grid_view)
         finally:
             self.refreshing = False
         if hasattr(self.w, 'creative_flow'):
@@ -244,11 +240,14 @@ class WorkflowUpgrade(QObject):
         dialog.resize(900, 440)
         dialog.exec()
 
-    def search_finished(self):
+    def search_finished(self, *, search_return=None):
         result = self.w.current_chain_result
         if not result:
             return
         current = self.result_mode.currentData()
+        if search_return is not None:
+            current = search_return.result_mode
+            self._toolbar_sort_requested = search_return.toolbar_sort
         self.result_mode.blockSignals(True)
         self.result_mode.clear()
         self.result_mode.addItem('综合推荐', None)
@@ -257,8 +256,12 @@ class WorkflowUpgrade(QObject):
         self.match_badges = {}
         self.match_ids = {}
         self.match_reasons = {}
+        self.refinement_reasons = {}
         self.match_result = result
-        for f in result.evaluated_plan.positive_filters if result.evaluated_plan else ():
+        plan = result.evaluated_plan
+        reference = bool(result.reference_matches)
+        badge_filters = (plan.reference if reference else plan.positive_filters) if plan else ()
+        for f in badge_filters:
             if f.kind != 'semantic':
                 continue
             key = str(f.value)
@@ -268,11 +271,17 @@ class WorkflowUpgrade(QObject):
             self.result_mode.addItem(f'{key[:32]} · {len(ids)} 张', key)
             for im in matches:
                 self.match_reasons.setdefault(im.id, {})[key] = im.score
-        badge_prefix = '相关：' if result.reference_matches else '命中：'
+        badge_prefix = '关键词：' if reference else '命中：'
         for image_id, reasons in self.match_reasons.items():
             ordered = sorted(reasons.items(), key=lambda hit: (-(hit[1] or 0), hit[0]))
             self.match_reasons[image_id] = ordered
             self.match_badges[image_id] = [badge_prefix + key[:20] for key, _ in ordered]
+        if reference and plan:
+            for condition in dict.fromkeys(plan.refinement_include):
+                label = str(condition.value) if condition.kind == 'semantic' else self.w._filter_label(condition)
+                for im in result.refinement_matches.get(condition, ()):
+                    if im.id in allowed:
+                        self.refinement_reasons.setdefault(im.id, []).append((label, im.score))
         # Folder/tag/size filters have no recommendation rank to choose from.
         if not self.match_ids:
             current = '__toolbar__'
@@ -283,6 +292,9 @@ class WorkflowUpgrade(QObject):
 
     def semantic_reasons(self, image_id, result):
         return self.match_reasons.get(image_id, ()) if getattr(self, 'match_result', None) is result else ()
+
+    def reference_refinement_reasons(self, image_id, result):
+        return self.refinement_reasons.get(image_id, ()) if getattr(self, 'match_result', None) is result else ()
 
     def request_toolbar_sort(self):
         self._toolbar_sort_requested = True
@@ -320,9 +332,12 @@ class WorkflowUpgrade(QObject):
         scores = {}
         if target and target != '__toolbar__':
             images = [im for im in images if im.id in self.match_ids.get(target, set())]
-            scores = {im.id: im.score for f in self.w.current_chain_result.evaluated_plan.positive_filters
+            result = self.w.current_chain_result
+            plan = result.evaluated_plan
+            filters = plan.reference if result.reference_matches else plan.positive_filters
+            scores = {im.id: im.score for f in filters
                       if f.kind == 'semantic' and str(f.value) == target
-                      for im in result_filter_matches(self.w.current_chain_result, f)}
+                      for im in result_filter_matches(result, f)}
         if toolbar_order:
             if scores and self.w.current_sort_key == 'score':
                 images = [replace(im, score=scores.get(im.id)) for im in images]
@@ -343,7 +358,7 @@ class WorkflowUpgrade(QObject):
         self.w.grid_view.select_image_ids(selected)
         guidance = ('总体场景优先；细节图也须与总体场景相关' if self.w.current_chain_result.reference_matches
                     else '分别检索，合并去重')
-        self.result_hint.setText(f'当前视图 {len(images)} 张 · {guidance}')
+        self.result_mode.setToolTip(f'当前视图 {len(images)} 张 · {guidance}')
         if hasattr(self.w, 'creative_flow'):
             self.w.creative_flow.refresh_search_status()
 
@@ -485,6 +500,11 @@ class WorkflowUpgrade(QObject):
             self.w.statusBar().showMessage('先选择创作项目')
             return
         self.flush()
+        try:
+            self.w._flush_board_layout_writes()
+        except (OSError, TimeoutError) as exc:
+            QMessageBox.warning(self.w, '看板尚未保存', str(exc))
+            return
         dialog = QDialog(self.w)
         dialog.setWindowTitle('方案版本 · 文字、勾选、参考图和布局一起保存')
         layout = QVBoxLayout(dialog)
@@ -560,8 +580,11 @@ class WorkflowUpgrade(QObject):
         folder = QFileDialog.getExistingDirectory(self.w, '选择项目包保存位置')
         if folder:
             from eidory.core.project_package import export_project_package
+            def export():
+                self.w._board_writer.flush()
+                return export_project_package(self.w.store, pid, folder, include_files=mode.startswith('连同'))
             self.run_job('正在导出项目与素材…',
-                lambda: export_project_package(self.w.store, pid, folder, include_files=mode.startswith('连同')),
+                export,
                 lambda target: QMessageBox.information(self.w, '项目包已保存', str(target)+'\n从项目选择器的「导入项目包」继续编辑。'))
 
     def import_package(self):
@@ -632,30 +655,40 @@ class WorkflowUpgrade(QObject):
         folder.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
-    def show_readiness(self):
+    def show_diagnostics(self):
         dialog = QDialog(self.w)
-        dialog.setWindowTitle('功能准备检查')
+        dialog.setWindowTitle('诊断')
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel('图库浏览、语义索引和 AI 补全分别检查；一种服务不可用不影响其他已就绪功能。'))
+        layout.addWidget(QLabel('检查数据目录、数据库、语义索引和模型服务。'))
         output = QTextEdit()
         output.setReadOnly(True)
-        output.setAccessibleName('功能准备检查结果')
-        output.setPlainText('点击“检查准备情况”检查本地图库、索引与模型服务。\n“测试 AI 生成”会向当前配置的模型发出一次小请求。')
+        output.setAccessibleName('诊断结果')
+        output.setPlainText('点击“运行诊断”查看各项状态。\n“测试 AI 生成”会向当前配置的模型发出一次小请求。')
         layout.addWidget(output)
         actions = QHBoxLayout()
-        service = self.w._llm_service_key()
-        endpoint, model, key = self.w._llm_endpoint(service), self.w._llm_model(service), self.w._llm_api_key(service)
-        def check(generation=False):
-            from eidory.core.readiness import library_readiness, check_model_service
+        report = []
+
+        def render(items):
+            output.setPlainText('\n\n'.join(('就绪' if ok else '需处理') + ' · ' + name + '\n' + message
+                                             for name, ok, message in items))
+
+        def checked(items):
+            report[:] = items
+            render(report)
+
+        def test_generation():
+            from eidory.core.readiness import check_model_service
+            service = self.w._llm_service_key()
+            endpoint, model, key = self.w._llm_endpoint(service), self.w._llm_model(service), self.w._llm_api_key(service)
+
             def work():
-                report = library_readiness(self.w.store)
-                ok, message = check_model_service(endpoint, model, key, generate=generation)
-                report.append(('AI 实际生成' if generation else 'AI 模型服务', ok, message))
-                return report
-            self.run_job('正在测试 AI 生成…' if generation else '正在检查…', work,
-                         lambda report: output.setPlainText('\n\n'.join(('就绪' if ok else '需处理')+' · '+name+'\n'+message for name, ok, message in report)))
-        self.button('检查准备情况', lambda: check(), actions)
-        self.button('测试 AI 生成', lambda: check(True), actions)
+                ok, message = check_model_service(endpoint, model, key, generate=True)
+                return ('AI 实际生成', ok, message)
+
+            self.run_job('正在测试 AI 生成…', work, lambda item: render([*report, item]))
+
+        self.button('运行诊断', lambda: self.run_job('正在诊断…', self.w._build_self_check_report, checked), actions)
+        self.button('测试 AI 生成', test_generation, actions)
         self.button('关闭', dialog.accept, actions)
         layout.addLayout(actions)
         dialog.resize(780, 500)

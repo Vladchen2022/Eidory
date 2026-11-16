@@ -1,7 +1,7 @@
 """Lightweight overview and node jumps; never mutate saved board geometry."""
 from weakref import ref
 from PySide6.QtCore import QObject, QRectF, Qt, QEvent, QTimer
-from PySide6.QtGui import QPainter, QPen
+from PySide6.QtGui import QAction, QPainter, QPen
 from PySide6.QtWidgets import QWidget, QPushButton, QMenu
 from eidory.ui.theme_colors import theme_color
 from eidory.ui.board_shortcuts import set_board_button_text
@@ -68,11 +68,17 @@ class BoardNavigation(QObject):
         self.map_enabled = True
         self.primary_only = False
         self.button = QPushButton('定位 ▾')
-        self.button.setAccessibleName('看板定位与主参考突出显示')
+        self.button.setAccessibleName('看板定位')
         self.menu = QMenu(self.button)
         self.button.setMenu(self.menu)
         self.menu.aboutToShow.connect(self.build_menu)
-        window.workspace_chrome.board_tools.layout().insertWidget(2, self.button)
+        toolbar = window.workspace_chrome.board_tools
+        toolbar.layout().insertWidget(2, self.button)
+        self.primary_action = QAction('突出主参考', toolbar)
+        self.primary_action.setCheckable(True)
+        self.primary_action.setVisible(False)
+        self.primary_action.toggled.connect(self.set_primary)
+        toolbar.add_menu_action(self.primary_action)
         self.board.viewport().installEventFilter(self)
         self.board.horizontalScrollBar().valueChanged.connect(lambda _: self.timer.start(0))
         self.board.verticalScrollBar().valueChanged.connect(lambda _: self.timer.start(0))
@@ -97,19 +103,15 @@ class BoardNavigation(QObject):
         self.map.setVisible(self.board.isVisible() and self.map_enabled and len(self.board._image_items) >= 12)
         self.map.raise_()
         self.map.update()
-        set_board_button_text(self.button, "主参考突出 ▾" if self.primary_only else "定位 ▾")
+        set_board_button_text(self.button, "定位 ▾")
         has_primary = any("主参考" in labels for labels in self.board._board_badges.values())
+        self.primary_action.setVisible(has_primary)
         for iid, item in self.board._image_items.items():
             primary = any('主参考' in label for label in self.board._board_badges.get(iid, []))
             item.setOpacity(1.0 if not self.primary_only or not has_primary or primary else .25)
 
     def build_menu(self):
         self.menu.clear()
-        self.menu.addAction('适应全部', self.board.fit_all_images)
-        action = self.menu.addAction('突出主参考')
-        action.setCheckable(True)
-        action.setChecked(self.primary_only)
-        action.toggled.connect(self.set_primary)
         action = self.menu.addAction('显示导航图（12 张以上）')
         action.setCheckable(True)
         action.setChecked(self.map_enabled)

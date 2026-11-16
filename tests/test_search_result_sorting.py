@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from eidory.models import ImageItem
-from eidory.core.search_filters import SearchFilter
+from eidory.core.search_filters import FilterGroup, FilterPlan, SearchChainResult, SearchFilter
 from eidory.ui.main_window import MainWindow
 from eidory.ui.workflow_upgrade import WorkflowUpgrade
 
@@ -30,8 +30,9 @@ def presenter(images, key='width', desc=False, target=None, semantic=False, requ
     grid = Mock()
     grid.selected_image_ids.return_value = [2]
     condition = SearchFilter('semantic', 'target')
-    result = SimpleNamespace(ranked_scope_images=list(reversed(images)),
-                             filter_matches={condition: images} if semantic else {})
+    result = SearchChainResult(images, ranked_scope_images=tuple(reversed(images)),
+                               evaluated_plan=FilterPlan(include=(FilterGroup((condition,)),)) if semantic else FilterPlan(),
+                               filter_matches={condition: tuple(images)} if semantic else {})
     w = SimpleNamespace(current_result_mode='search_chain', grid_view=grid,
                         current_chain_filtered_images=images, current_chain_result=result,
                         current_sort_key=key, current_sort_desc=desc, manual_result_order_ids=None,
@@ -41,9 +42,9 @@ def presenter(images, key='width', desc=False, target=None, semantic=False, requ
     w._apply_manual_result_order = partial(MainWindow._apply_manual_result_order, w)
     w.simple_search.sort.side_effect = lambda rows: list(reversed(rows))
     upgrade = SimpleNamespace(w=w, _toolbar_sort_requested=requested,
-                              result_mode=SimpleNamespace(currentData=lambda: target),
+                              result_mode=SimpleNamespace(currentData=lambda: target, setToolTip=Mock()),
                               match_ids={'target': {im.id for im in images}} if semantic else {},
-                              match_badges={}, decorate_references=Mock(), result_hint=Mock())
+                              match_badges={}, decorate_references=Mock())
     return upgrade
 
 
@@ -81,7 +82,7 @@ def test_sort_keeps_single_target_membership(images, descending, expected):
 def test_target_similarity_sort_uses_that_targets_scores(images):
     upgrade = presenter(images, key='score', target='target', semantic=True, requested=True)
     condition = next(iter(upgrade.w.current_chain_result.filter_matches))
-    upgrade.w.current_chain_result.filter_matches[condition] = [replace(im, score=1-im.score if im.score is not None else None) for im in images]
+    upgrade.w.current_chain_result.filter_matches[condition] = tuple(replace(im, score=1-im.score if im.score is not None else None) for im in images)
     WorkflowUpgrade.display_results(upgrade)
     assert [im.id for im in upgrade.w.grid_view.set_images.call_args.args[0]] == [2,1,3,4]
 
@@ -116,8 +117,10 @@ def test_folder_only_search_selects_toolbar_order_on_completion(images):
         blockSignals=lambda _: False, clear=entries.clear,
         addItem=lambda label, value: entries.append((label, value)),
         findData=lambda value: next((i for i, row in enumerate(entries) if row[1] == value), -1),
-        setCurrentIndex=lambda index: selected.__setitem__(0, index))
-    upgrade.w.current_chain_result.evaluated_plan = SimpleNamespace(positive_filters=[SearchFilter('collection', (1,2,3,4,5,6,7))])
+        setCurrentIndex=lambda index: selected.__setitem__(0, index), setToolTip=Mock())
+    condition = SearchFilter('collection', '1,2,3,4,5,6,7')
+    upgrade.w.current_chain_result = replace(upgrade.w.current_chain_result,
+                                             evaluated_plan=FilterPlan(include=(FilterGroup((condition,)),)))
     upgrade.display_results = partial(WorkflowUpgrade.display_results, upgrade)
     upgrade.refresh = Mock()
     WorkflowUpgrade.search_finished(upgrade)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -334,6 +335,42 @@ class JustifiedImageGridSelectionTest(unittest.TestCase):
 
         self.assertEqual(len(grid._pixmap_cache), 2)
         self.assertEqual(len(grid._loaded_pixmap_results), 3)
+
+    def test_async_pixmap_request_uses_known_original_without_scanning_images(self) -> None:
+        class NoScanList(list):
+            def __iter__(self):
+                raise AssertionError("Thumbnail requests must not scan the image wall")
+
+        grid = JustifiedImageGridView(thumbnail_size=90, spacing=4)
+        grid._images = NoScanList()
+        original = self._image(1, file_path="/tmp/original.jpg")
+        thumbnail = replace(original, thumbnail_path="/tmp/thumbnail.jpg")
+        with patch.object(grid._image_loader, "request") as request:
+            grid._pixmap_for(thumbnail, schedule_load=True)
+            self.assertEqual(request.call_args.args[1], ["/tmp/thumbnail.jpg", "/tmp/original.jpg"])
+            grid._pixmap_for(original, schedule_load=True)
+            self.assertEqual(request.call_args.args[1], ["/tmp/original.jpg"])
+
+    def test_decoded_pixmap_waiting_for_flush_is_not_requested_again(self) -> None:
+        grid = JustifiedImageGridView(thumbnail_size=90, spacing=4)
+        item = self._image(1)
+        decoded = QImage(12, 12, QImage.Format.Format_RGB32)
+        decoded.fill(QColor("#336699"))
+        with patch.object(grid._image_loader, "request") as request, patch.object(grid, "_schedule_loaded_pixmap_flush"):
+            grid._pixmap_for(item, schedule_load=True)
+            token = request.call_args.args[0]
+            grid._handle_current_pixmap_loaded(token, decoded, item.file_path)
+            for _ in range(3):
+                grid._pixmap_for(item, schedule_load=True)
+            self.assertEqual(request.call_count, 1)
+            grid._flush_loaded_pixmap_results()
+            self.assertFalse(grid._pixmap_for(item, schedule_load=True).isNull())
+            self.assertEqual(request.call_count, 1)
+
+            grid._pixmap_cache.clear()
+            grid._reset_image_requests()
+            grid._pixmap_for(item, schedule_load=True)
+            self.assertEqual(request.call_count, 2)
 
     def test_thumbnail_size_change_clears_stale_pending_pixmap_loads(self) -> None:
         grid = JustifiedImageGridView(thumbnail_size=90, spacing=4)

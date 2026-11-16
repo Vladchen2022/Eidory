@@ -81,11 +81,11 @@ def test_independent_library_leaves_all_project_context(window, library, stage):
     assert w.current_result_mode == 'library'
     assert {im.id for im in w.grid_view.images()} == {im.id for im in library[2]}
     assert w.filter_workflow.plan() == FilterPlan()
-    assert not w.workspace_chrome.stage_buttons[3].isEnabled()
-    assert sum(b.isChecked() for b in w.workspace_chrome.stage_buttons) == 1
-    assert w.workspace_chrome.stage_buttons[1].isChecked()
-    w.workspace_chrome.stage_buttons[3].click()
-    assert w.center_result_stack.currentWidget() is w.grid_view
+    assert w.filter_panel.isVisible()
+    assert not w.creative_workspace.navigation.isVisible()
+    assert not w.reference_generation.entry.isVisible()
+    assert not w.creative_workspace.collect_button.isVisible()
+    assert not w.creative_workspace.group_button.isVisible()
     assert w.store.creative_node_image_ids(node.id) == [iid]
     if stage == 'board':
         assert w.creative_workspace.store.reference_note(node.id, iid) == '切换前未到防抖时间的用途'
@@ -130,7 +130,7 @@ def test_reference_set_has_explicit_context_and_can_exit_to_library(window, libr
     w._show_temporary_project_board(tid)
     w.workspace_chrome.refresh()
     assert w.creative_project_combo.currentText() != '独立图库'
-    assert w.workspace_chrome.stage_buttons[3].isEnabled() == (kind != 'search')
+    assert w.workspace_chrome.stage_buttons[3].isVisible() == (kind != 'search')
     w.creative_project_combo.setCurrentIndex(0)
     assert w.current_temp_project_id is None
     assert w.center_result_stack.currentWidget() is w.grid_view

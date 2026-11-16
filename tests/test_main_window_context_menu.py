@@ -14,7 +14,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAccessible, QColor, QKeySequence, QPixmap
+from PySide6.QtGui import QAccessible, QColor, QPixmap
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QListWidgetItem, QMessageBox, QPushButton, QTreeWidget, QTreeWidgetItem
 from PIL import Image
@@ -48,7 +48,6 @@ from eidory.ui.main_window import (
     DETAIL_PREVIEW_LOAD_DEBOUNCE_MS,
     DuplicateResultsDialog,
     EqualWidthTabBar,
-    FolderTreeItemDelegate,
     FOLDER_SEARCH_EXCLUDED_DIRECT_ROLE,
     LEFT_SIDEBAR_WIDTH,
     MainWindow,
@@ -56,9 +55,6 @@ from eidory.ui.main_window import (
     PROJECT_LIST_KIND_ROLE,
     PROJECT_LIST_SECTION_ID_ROLE,
     RIGHT_SIDEBAR_WIDTH,
-    SAVED_VIEW_DELETE_ACTION,
-    SAVED_VIEW_RENAME_ACTION,
-    SAVED_VIEW_SAVE_ACTION,
     SIDEBAR_COLLAPSE_THRESHOLD,
     SIDEBAR_COUNT_COLUMN_WIDTH,
     TAG_GROUP_HEADER_ROLE,
@@ -190,15 +186,14 @@ class MainWindowContextMenuTest(unittest.TestCase):
             self.assertTrue(window.filter_panel.isVisible())
             self.assertFalse(window.search_input.isVisible())
             self.assertFalse(window.advanced_search_widget.isVisible())
-            self.assertIs(window.saved_view_combo.parentWidget(), window.filter_panel)
-            self.assertTrue(window.saved_view_combo.isVisible() or window.responsive_chrome.more.isVisible())
-            self.assertEqual(window.saved_view_combo.currentText(), "未选择预设")
-            self.assertEqual(window.saved_view_combo.contextMenuPolicy(), Qt.ContextMenuPolicy.NoContextMenu)
-            self.assertGreaterEqual(window.saved_view_combo.count(), 2)
-            self.assertEqual(window.saved_view_combo.itemData(1), SAVED_VIEW_SAVE_ACTION)
-            self.assertEqual(window.saved_view_combo.itemText(1), "保存当前筛选为预设")
-            self.assertEqual(window.saved_view_combo.findData(SAVED_VIEW_RENAME_ACTION), -1)
-            self.assertEqual(window.saved_view_combo.findData(SAVED_VIEW_DELETE_ACTION), -1)
+            self.assertIs(window.save_search_button.parentWidget(), window.filter_panel)
+            self.assertTrue(window.save_search_button.isVisible())
+            window._build_save_search_menu()
+            self.assertEqual(
+                [action.text() for action in window.save_search_menu.actions()],
+                ["保存筛选条件（下次重跑）…", "保存当前这批图片（0 张）…"],
+            )
+            self.assertFalse(window.save_search_menu.actions()[1].isEnabled())
             window.close()
 
     def test_image_preview_opens_modelessly(self) -> None:
@@ -248,7 +243,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             self.assertEqual(len(window._preview_dialogs), 0)
             window.close()
 
-    def test_saved_view_combo_save_action_is_available_from_left_click_menu(self) -> None:
+    def test_save_search_menu_loads_and_renames_saved_conditions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
@@ -260,44 +255,20 @@ class MainWindowContextMenuTest(unittest.TestCase):
             store = MetadataStore(paths.database_path)
             store.initialize()
             window = MainWindow(paths=paths, store=store)
-            window.show()
-            self.app.processEvents()
+            window._build_save_search_menu()
+            with patch("eidory.ui.main_window.QInputDialog.getText", return_value=("常用筛选", True)):
+                window.save_search_menu.actions()[0].trigger()
+            saved_view_id = store.list_saved_views()[0].id
 
-            save_index = window.saved_view_combo.findData(SAVED_VIEW_SAVE_ACTION)
-            self.assertGreaterEqual(save_index, 0)
-            window.saved_view_combo.setCurrentIndex(save_index)
-            with patch.object(window, "_save_current_view", return_value=None) as save_current_view:
-                window._handle_saved_view_combo_activated(save_index)
-            save_current_view.assert_called_once()
-            self.assertEqual(window.saved_view_combo.currentText(), "未选择预设")
-            window.close()
-
-    def test_saved_view_combo_management_actions_are_left_click_items(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            paths = AppPaths(
-                data_dir=Path(tmp) / "data",
-                thumbnail_dir=Path(tmp) / "data" / "thumbs",
-                database_path=Path(tmp) / "data" / "eidory.sqlite3",
-                log_dir=Path(tmp) / "data" / "logs",
-            )
-            paths.ensure()
-            store = MetadataStore(paths.database_path)
-            store.initialize()
-            saved_view_id = store.upsert_saved_view("常用筛选", json.dumps({"version": 1}))
-            window = MainWindow(paths=paths, store=store)
-            window.show()
-            self.app.processEvents()
-
-            window._refresh_saved_views(select_saved_view_id=saved_view_id)
-            self.assertEqual(window.saved_view_combo.findData(SAVED_VIEW_RENAME_ACTION), 2)
-            self.assertEqual(window.saved_view_combo.findData(SAVED_VIEW_DELETE_ACTION), 3)
-            self.assertEqual(window.saved_view_combo.contextMenuPolicy(), Qt.ContextMenuPolicy.NoContextMenu)
-            rename_index = window.saved_view_combo.findData(SAVED_VIEW_RENAME_ACTION)
-            window.saved_view_combo.setCurrentIndex(rename_index)
-            with patch.object(window, "_rename_selected_saved_view") as rename_saved_view:
-                window._handle_saved_view_combo_activated(rename_index)
-            rename_saved_view.assert_called_once()
+            window._build_save_search_menu()
+            load = self._action_by_text(window.save_search_menu, "载入筛选预设").menu()
+            with patch.object(window, "_apply_view_payload") as apply:
+                self._action_by_text(load, "常用筛选").trigger()
+            apply.assert_called_once()
             self.assertEqual(window._selected_saved_view_id(), saved_view_id)
+            with patch("eidory.ui.main_window.QInputDialog.getText", return_value=("重新命名", True)):
+                self._action_by_text(window.save_search_menu, "重命名当前预设…").trigger()
+            self.assertEqual(store.get_saved_view(saved_view_id).name, "重新命名")
             window.close()
 
     def test_headless_main_window_disables_unused_accessibility_backend(self) -> None:
@@ -660,6 +631,9 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.show()
             self.app.processEvents()
             window._refresh_ai_vision_stats()
+            deadline = time.monotonic() + 3
+            while window.ai_character_vision_rule_tree.topLevelItemCount() == 0 and time.monotonic() < deadline:
+                QTest.qWait(10)
 
             self.assertEqual(window.ai_vision_rule_tree.columnCount(), 5)
             self.assertEqual(window.ai_vision_rule_tree.headerItem().text(0), "文件夹")
@@ -984,7 +958,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.root_splitter.setSizes([LEFT_SIDEBAR_WIDTH, 900, RIGHT_SIDEBAR_WIDTH])
             self.app.processEvents()
 
-            self.assertTrue(window.board_focus_shortcut.isEnabled())
+            self.assertTrue(window.window_commands.focus_board.isEnabled())
             self.assertIs(window.center_result_stack.currentWidget(), window.grid_view)
 
             window._toggle_board_focus_mode()
@@ -1014,12 +988,23 @@ class MainWindowContextMenuTest(unittest.TestCase):
             paths.ensure()
             store = MetadataStore(paths.database_path)
             store.initialize()
+            image_path = Path(tmp) / "reference.png"
+            Image.new("RGB", (80, 60)).save(image_path)
+            image_id, _ = store.upsert_image(
+                folder_id=store.add_folder(tmp),
+                file_path=str(image_path),
+                file_size=image_path.stat().st_size,
+                width=80,
+                height=60,
+                created_time_ns=None,
+                modified_time_ns=image_path.stat().st_mtime_ns,
+            )
             window = MainWindow(paths=paths, store=store)
             window.resize(1500, 900)
             window.show()
             self.app.processEvents()
-            window.center_result_stack.setCurrentWidget(window.project_board_view)
-            window._set_board_toolbar_visible(True)
+            project_id = store.create_temporary_project("测试参考集", [image_id], kind="quick")
+            window._show_temporary_project_board(project_id)
             window.root_splitter.setSizes([LEFT_SIDEBAR_WIDTH, 900, RIGHT_SIDEBAR_WIDTH])
             self.app.processEvents()
 
@@ -1616,7 +1601,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             self.assertEqual(store.collection_image_counts().get(collection_id), 1)
             window.close()
 
-    def test_main_window_has_minimize_shortcut(self) -> None:
+    def test_main_window_shortcuts_minimize_and_close(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
@@ -1629,15 +1614,22 @@ class MainWindowContextMenuTest(unittest.TestCase):
             store.initialize()
             window = MainWindow(paths=paths, store=store)
             window.show()
+            window.activateWindow()
             self.app.processEvents()
-
-            self.assertIn(QKeySequence("Meta+M"), window.minimize_window_action.shortcuts())
-            self.assertIn(QKeySequence("Ctrl+M"), window.minimize_window_action.shortcuts())
-            self.assertEqual(
-                window.minimize_window_action.shortcutContext(),
-                Qt.ShortcutContext.WindowShortcut,
-            )
-            window.close()
+            try:
+                QTest.keyClick(window.grid_view, Qt.Key.Key_M, Qt.KeyboardModifier.ControlModifier)
+                self.assertTrue(window.isMinimized())
+                window.showNormal()
+                window.activateWindow()
+                self.app.processEvents()
+                QTest.keyClick(window.grid_view, Qt.Key.Key_W, Qt.KeyboardModifier.ControlModifier)
+                for _ in range(100):
+                    if not window.isVisible():
+                        break
+                    QTest.qWait(10)
+                self.assertFalse(window.isVisible())
+            finally:
+                self._close_test_windows()
 
     def test_collection_tree_starts_collapsed_and_preserves_user_expansion(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3306,7 +3298,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             self.assertNotIn("未AI标签", top_labels)
             self.assertNotIn("未AI场景标签", top_labels)
             self.assertNotIn("未AI角色标签", top_labels)
-            self.assertEqual(top_labels[-1], "未分类")
+            self.assertEqual(top_labels[-2:], ["未分类", "回收站"])
             tag_labels = [window.tag_list.item(index).text() for index in range(window.tag_list.count())]
             self.assertTrue(any(label.startswith("未标签") for label in tag_labels))
             ai_labels = [
@@ -3952,15 +3944,12 @@ class MainWindowContextMenuTest(unittest.TestCase):
             self.assertEqual(child_actions["exclude_from_search"].text(), "已被上级文件夹排除")
             self.assertFalse(child_actions["exclude_from_search"].isEnabled())
             self.assertFalse(child_actions["include_in_search"].isEnabled())
-            self.assertTrue(parent_item.text(0).endswith("⊘"))
-            self.assertEqual(
-                parent_item.foreground(0).color().name(),
-                FolderTreeItemDelegate.EXCLUDED_NAME_COLOR.name(),
-            )
-            self.assertFalse(parent_item.icon(0).isNull())
+            self.assertEqual(parent_item.text(0), "ML-09 线稿")
+            self.assertEqual(parent_item.data(0, Qt.ItemDataRole.AccessibleDescriptionRole), "已排除出搜索结果")
             self.assertTrue(parent_item.data(0, COLLECTION_SEARCH_EXCLUDED_DIRECT_ROLE))
             self.assertEqual(parent_item.data(0, COLLECTION_SEARCH_EXCLUDED_MATCH_ROLE), parent_id)
-            self.assertTrue(child_item.text(0).endswith("⊘"))
+            self.assertEqual(child_item.text(0), "子线稿")
+            self.assertEqual(child_item.data(0, Qt.ItemDataRole.AccessibleDescriptionRole), "已被上级文件夹排除出搜索结果")
             self.assertFalse(child_item.data(0, COLLECTION_SEARCH_EXCLUDED_DIRECT_ROLE))
             self.assertEqual(child_item.data(0, COLLECTION_SEARCH_EXCLUDED_MATCH_ROLE), parent_id)
             self.assertCountEqual(
@@ -4034,13 +4023,12 @@ class MainWindowContextMenuTest(unittest.TestCase):
             reexcluded_parent = self._collection_item(window.collection_tree, parent_id)
             self.assertIsNotNone(reexcluded_parent)
             assert reexcluded_parent is not None
-            self.assertTrue(reexcluded_parent.text(0).endswith("⊘"))
+            self.assertEqual(reexcluded_parent.text(0), "ML-09 线稿")
             self.assertTrue(reexcluded_parent.data(0, COLLECTION_SEARCH_EXCLUDED_DIRECT_ROLE))
             window.close()
 
     def test_folder_search_exclusion_marks_tree_filters_search_not_browsing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(FolderTreeItemDelegate.EXCLUDED_NAME_COLOR.name(), "#4f83ff")
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",
@@ -4095,13 +4083,9 @@ class MainWindowContextMenuTest(unittest.TestCase):
 
             self.assertIsNotNone(child_item)
             assert child_item is not None
-            self.assertTrue(child_item.text(0).endswith("⊘"))
+            self.assertEqual(child_item.text(0), "ML-01")
             self.assertTrue(child_item.data(0, FOLDER_SEARCH_EXCLUDED_DIRECT_ROLE))
-            self.assertEqual(
-                child_item.foreground(0).color().name(),
-                FolderTreeItemDelegate.EXCLUDED_NAME_COLOR.name(),
-            )
-            self.assertFalse(child_item.icon(0).isNull())
+            self.assertEqual(child_item.data(0, Qt.ItemDataRole.AccessibleDescriptionRole), "已排除出搜索结果")
             self.assertCountEqual(
                 [image.id for image in window.grid_view.images()],
                 [keep_id, excluded_id],
@@ -4394,10 +4378,10 @@ class MainWindowContextMenuTest(unittest.TestCase):
                     "对比查看",
                     "AI 放大…",
                     "查找相似图片",
+                    "搜索高清图片…",
                     "文件与导出",
                     "收藏与标签",
                     "语义探针项目",
-                    "创作节点项目",
                     "暂时收藏",
                     "文件夹归类",
                     "当前结果",
@@ -4405,7 +4389,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             )
             self.assertEqual(
                 self._submenu_texts(menu, "文件与导出"),
-                ["打开源文件", "进入此图片所在的文件夹", "在 Finder 中显示", "复制路径", "导出选中图片", "删除/移除图片..."],
+                ["打开源文件", "进入此图片所在的文件夹", "在 Finder 中显示", "复制路径", "导出选中图片", "移除图片…"],
             )
             self.assertEqual(
                 self._submenu_texts(menu, "收藏与标签"),
@@ -4417,12 +4401,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
                     "保存选中为语义探针项目",
                     "加入已有语义探针项目",
                     "从当前语义探针项目移除",
-                    "AI 分组选中图片",
                 ],
-            )
-            self.assertEqual(
-                self._submenu_texts(menu, "创作节点项目"),
-                ["存入当前创作节点", "从当前节点移除"],
             )
             self.assertEqual(
                 self._submenu_texts(menu, "暂时收藏"),
@@ -4434,7 +4413,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             )
             self.assertEqual(
                 self._submenu_texts(menu, "当前结果"),
-                ["保存当前搜索结果集", "从当前结果排除选中", "排除此图所在的文件夹"],
+                ["从当前结果排除选中", "排除此图所在的文件夹"],
             )
             self.assertTrue(self._action_by_text(menu, "快速预览").isEnabled())
             self.assertFalse(self._action_by_text(menu, "对比查看").isEnabled())
@@ -4446,10 +4425,9 @@ class MainWindowContextMenuTest(unittest.TestCase):
                 "export_selection",
             )
             self.assertEqual(
-                self._submenu_action_by_text(menu, "文件与导出", "删除/移除图片...").data(),
+                self._submenu_action_by_text(menu, "文件与导出", "移除图片…").data(),
                 "delete_source",
             )
-            self.assertEqual(window.export_selection_button.text(), "导出图片")
             self.assertTrue(window.rebuild_selected_thumbnails_button.isEnabled())
             self.assertTrue(window.remove_selected_index_button.isEnabled())
             window.close()
@@ -4476,7 +4454,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
                 width=100,
                 height=100,
                 created_time_ns=None,
-                modified_time_ns=1,
+                modified_time_ns=media_path.stat().st_mtime_ns,
             )
             image = store.list_images()[0]
             window = MainWindow(paths=paths, store=store)
@@ -4484,13 +4462,11 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.grid_view.set_images([image], selected_image_ids=[image_id])
             self.app.processEvents()
 
-            with (
-                patch.object(window, "_ask_delete_or_remove_mode", return_value="source"),
-                patch("eidory.ui.main_window.QFile.moveToTrash", return_value=True) as move_to_trash,
-            ):
+            with patch.object(window, "_ask_delete_or_remove_mode", return_value="source"):
                 window._delete_selected_source_files()
 
-            move_to_trash.assert_called_once_with(str(media_path))
+            self.assertFalse(media_path.exists())
+            self.assertEqual(store.count_trash(), 1)
             self.assertEqual(store.list_images(), [])
             window.close()
 
@@ -4573,14 +4549,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.grid_view.set_images([image], selected_image_ids=[image_id])
             self.app.processEvents()
 
-            def fake_trash(path: str) -> bool:
-                Path(path).unlink()
-                return True
-
-            with (
-                patch.object(window, "_ask_delete_or_remove_mode", return_value="source"),
-                patch("eidory.ui.main_window.QFile.moveToTrash", side_effect=fake_trash),
-            ):
+            with patch.object(window, "_ask_delete_or_remove_mode", return_value="source"):
                 window._delete_selected_source_files()
 
             self.assertFalse(media_path.exists())
@@ -5480,13 +5449,6 @@ class MainWindowContextMenuTest(unittest.TestCase):
             self.assertEqual(project.name, "当前结果")
             self.assertEqual(project.kind, "search")
             self.assertEqual(store.temporary_project_image_ids(project.id), saved_order)
-            state_payload = json.loads(str(store.get_temporary_project_state(project.id)))
-            self.assertEqual(state_payload["visible_image_ids"], saved_order)
-            self.assertEqual(state_payload["view"]["score_threshold"], 64)
-            self.assertEqual(
-                state_payload["view"]["search_filters"],
-                [{"kind": "color", "score_threshold": 64, "value": [240, 152, 196]}],
-            )
             self.assertTrue(window.project_sidebar_expanded_sections["search"])
             self.assertFalse(window.project_sidebar_expanded_sections["creative"])
             self.assertFalse(window.project_sidebar_expanded_sections["temporary"])
@@ -5505,11 +5467,12 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.temp_project_list.setCurrentItem(search_item)
             with patch.object(window, "_execute_search_chain") as execute_search:
                 window._load_selected_temporary_project()
-                execute_search.assert_called_once()
+                execute_search.assert_not_called()
             self.assertEqual(window.current_temp_project_id, project.id)
             self.assertEqual(window.current_search_result_set_project_id, project.id)
-            self.assertEqual(window.search_filters, [SearchFilter("color", (240, 152, 196), 64)])
-            self.assertEqual(window.score_threshold_slider.value(), 64)
+            self.assertEqual(window.search_filters, [])
+            self.assertEqual([im.id for im in window.grid_view.images()], saved_order)
+            self.assertEqual(window.filter_workflow.scope["image_ids"], saved_order)
             self.assertEqual(window.center_result_stack.currentWidget(), window.grid_view)
             window._show_current_project_board()
             self.assertEqual(window.center_result_stack.currentWidget(), window.grid_view)
@@ -8641,6 +8604,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
 
             window._mark_current_board_layout_dirty()
             window._autosave_current_board_layout()
+            window._board_writer.flush()
 
             payload_json = store.get_temporary_project_board_layout(project_id)
             self.assertIsNotNone(payload_json)

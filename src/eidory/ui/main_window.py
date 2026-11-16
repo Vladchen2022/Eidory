@@ -30,7 +30,6 @@ from typing import Callable, Iterator, Mapping, Sequence
 
 import numpy as np
 from PySide6.QtCore import (
-    QFile,
     QBuffer,
     QEvent,
     QFileSystemWatcher,
@@ -39,6 +38,7 @@ from PySide6.QtCore import (
     QRect,
     QRunnable,
     QSize,
+    QSignalBlocker,
     QStringListModel,
     Qt,
     QThread,
@@ -52,15 +52,15 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QDesktopServices,
+    QFont,
+    QFontMetrics,
     QIcon,
     QImage,
     QImageReader,
     QKeySequence,
     QPainter,
-    QPalette,
     QPixmap,
     QPen,
-    QShortcut,
     QTextOption,
 )
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -195,7 +195,7 @@ from eidory.ui.image_preview_dialog import ImagePreviewDialog
 from eidory.ui.justified_image_grid import JustifiedImageGridView
 from eidory.ui.near_duplicate_dialog import NearDuplicateDecision, NearDuplicateDialog
 from eidory.ui.project_board import ProjectBoardView
-from eidory.ui.filter_workflow import FilterWorkflow
+from eidory.ui.filter_workflow import FilterWorkflow, SearchReturnState
 from eidory.ui.creative_workspace import CreativeWorkspace
 from eidory.ui.workspace_chrome import WorkspaceChrome
 from eidory.ui.edit_history import undoable
@@ -246,9 +246,6 @@ class CreativeNodeEditorDraft:
     query_user_edited: bool = False
 
 
-SAVED_VIEW_SAVE_ACTION = "__eidory_save_current_filter_preset__"
-SAVED_VIEW_RENAME_ACTION = "__eidory_rename_current_filter_preset__"
-SAVED_VIEW_DELETE_ACTION = "__eidory_delete_current_filter_preset__"
 VIRTUAL_COLLECTION_FILTERS = (
     ("untagged", "未标签", "没有用户手动标签的图片/视频。"),
     ("un_ai_tagged", "未AI场景标签", "还没有可用 AI 场景视觉标签的图片。"),
@@ -256,6 +253,7 @@ VIRTUAL_COLLECTION_FILTERS = (
     ("un_ai_character_tagged", "未AI角色标签", "还没有可用 AI 角色视觉标签的图片。"),
     ("uncategorized", "未分类", "没有放入任何 Eidory 文件夹的图片/视频。"),
 )
+RECYCLE_BIN_KEY = "recycle_bin"
 TEMPORARY_IMPORT_COLLECTION_NAME = "临时文件夹"
 RIGHT_TAB_DETAIL = 0
 RIGHT_TAB_AI = 1
@@ -408,56 +406,42 @@ class ProjectSidebarListWidget(QListWidget):
 
 
 class FolderTreeItemDelegate(QStyledItemDelegate):
-    EXCLUDED_NAME_COLOR = QColor("#4f83ff")
-
-    @staticmethod
-    def _is_excluded_index(index, text: str | None = None) -> bool:
-        source_index = index.siblingAtColumn(0)
-        if source_index.data(FOLDER_SEARCH_EXCLUDED_MATCH_ROLE) is not None:
-            return True
-        if text is None:
-            text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
-        return "⊘" in text
-
-    def initStyleOption(self, option: QStyleOptionViewItem, index) -> None:
-        super().initStyleOption(option, index)
-        if not self._is_excluded_index(index, option.text):
-            return
-        if option.state & QStyle.StateFlag.State_Selected:
-            return
-        if index.column() == 0:
-            option.palette.setColor(QPalette.ColorRole.Text, theme_color("marker"))
-            option.palette.setColor(QPalette.ColorRole.WindowText, theme_color("marker"))
-
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
         if (
-            not self._is_excluded_index(index)
-            or index.column() != 0
-            or option.state & QStyle.StateFlag.State_Selected
+            index.data(FOLDER_SEARCH_EXCLUDED_MATCH_ROLE) is None
+            and index.data(COLLECTION_SEARCH_EXCLUDED_MATCH_ROLE) is None
         ):
             super().paint(painter, option, index)
             return
 
         item_option = QStyleOptionViewItem(option)
         self.initStyleOption(item_option, index)
-        original_text = item_option.text
-        item_option.text = ""
-        super().paint(painter, item_option, index)
-
         widget = item_option.widget
         style = widget.style() if widget is not None else QApplication.style()
-        item_option.text = original_text
-        text_rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, item_option, widget)
-        alignment = Qt.AlignmentFlag.AlignVCenter
-        alignment |= Qt.AlignmentFlag.AlignRight if index.column() == 1 else Qt.AlignmentFlag.AlignLeft
-        text = item_option.fontMetrics.elidedText(
-            item_option.text,
-            Qt.TextElideMode.ElideRight,
-            max(1, text_rect.width()),
-        )
+        text_rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, item_option, widget).adjusted(4, 0, -5, 0)
+        caption = "已排除"
+        badge_font = QFont(item_option.font)
+        badge_font.setPointSizeF(max(8, badge_font.pointSizeF() - 1))
+        metrics = QFontMetrics(badge_font)
+        badge_width = metrics.horizontalAdvance(caption) + 12
+        if text_rect.width() < badge_width + 24:
+            item_option.backgroundBrush = QBrush(theme_color("raised"))
+            style.drawControl(QStyle.ControlElement.CE_ItemViewItem, item_option, painter, widget)
+            return
+        item_option.text = item_option.fontMetrics.elidedText(
+            item_option.text, Qt.TextElideMode.ElideRight, text_rect.width() - badge_width - 8)
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, item_option, painter, widget)
+        badge_height = min(text_rect.height() - 4, metrics.height() + 4)
+        badge_rect = QRect(text_rect.right() - badge_width + 1, text_rect.center().y() - badge_height // 2,
+                           badge_width, badge_height)
         painter.save()
-        painter.setPen(theme_color("marker"))
-        painter.drawText(text_rect, alignment, text)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(theme_color("border"))
+        painter.setBrush(theme_color("raised") if not option.state & QStyle.StateFlag.State_Selected else theme_color("base"))
+        painter.drawRoundedRect(badge_rect, 4, 4)
+        painter.setFont(badge_font)
+        painter.setPen(theme_color("muted"))
+        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, caption)
         painter.restore()
 
 
@@ -744,18 +728,6 @@ def _creative_node_note_marker_icon() -> QIcon:
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(QColor("#4f83ff"))
     painter.drawEllipse(3, 3, 6, 6)
-    painter.end()
-    return QIcon(pixmap)
-
-
-def _folder_search_excluded_marker_icon() -> QIcon:
-    pixmap = QPixmap(12, 12)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(theme_color("marker"))
-    painter.drawEllipse(2, 2, 8, 8)
     painter.end()
     return QIcon(pixmap)
 
@@ -1613,6 +1585,14 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._board_focus_widget_visibility: dict[QWidget, bool] = {}
         self._board_window_pinned = False
         self._board_layout_dirty = False
+        from eidory.core.board_layout_writer import BoardLayoutWriter
+        self._board_writer = BoardLayoutWriter(self.store)
+        self._board_save_watch = QTimer(self)
+        self._board_save_watch.setInterval(75)
+        self._board_save_watch.timeout.connect(self._check_board_layout_save)
+        self._board_close_waiting = False
+        self._board_close_confirmed = False
+        self._board_save_explicit = False
         self.search_filters: list[SearchFilter] = []
         self.active_filter_index: int | None = None
         self.current_chain_images: list[ImageItem] = []
@@ -1694,6 +1674,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._background_threads_lock = threading.Lock()
         self._background_futures = set()
         self._latest_search_future = None
+        self._latest_gallery_future = None
         self._event_poll_pending = False
         self._background_executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix='Eidory-background')
         self._interactive_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='Eidory-search')
@@ -1784,10 +1765,19 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._connect_signals()
         self.creative_workspace = CreativeWorkspace(self)
         self.workspace_chrome = WorkspaceChrome(self)
+        from eidory.ui.library_mcp import LibraryMCPSettings
+        self.library_mcp = LibraryMCPSettings(self)
         from eidory.ui.workflow_upgrade import WorkflowUpgrade
         self.workflow_upgrade = WorkflowUpgrade(self)
         from eidory.ui.creative_flow import CreativeFlow
         self.creative_flow = CreativeFlow(self)
+        from eidory.ui.conversation_search import ConversationSearchPanel
+        self.conversation_search = ConversationSearchPanel(self)
+        self.right_tab_widget.addTab(self.conversation_search, "找图")
+        self.conversation_search.retranslate()
+        tab_bar = self.right_tab_widget.tabBar()
+        visible_tabs = sum(tab_bar.isTabVisible(index) for index in range(tab_bar.count()))
+        tab_bar.setMinimumWidth(tab_bar.minimum_width_for_tab_count(visible_tabs))
         from eidory.ui.simple_search import SimpleSearch
         from eidory.ui.edit_history import EditHistory
         self.edit_history = EditHistory(self)
@@ -1814,6 +1804,14 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.task_center = TaskCenter(self)
         from eidory.ui.removal_recovery import RemovalRecovery
         self.removal_recovery = RemovalRecovery(self)
+        from eidory.core.recycle_bin import RecycleBin
+        self.recycle_bin = RecycleBin(self.store, self.paths.data_dir, self.paths.thumbnail_dir)
+        self._trash_undo_context = None
+        self.recycle_page.set_language(self.current_language)
+        self.recycle_page.restoreRequested.connect(self._restore_recycle_images)
+        self.recycle_page.deleteRequested.connect(self._purge_recycle_images)
+        self.center_result_stack.currentChanged.connect(self._sync_recycle_view)
+        self._refresh_removal_undo_action()
         startup_removed_roots, startup_removed_images = self._cleanup_missing_active_scan_roots()
         self._ensure_temporary_import_collection()
         self._refresh_folders()
@@ -1825,6 +1823,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._refresh_saved_views()
         self._reload_images()
         self._refresh_search_operation_controls()
+        from eidory.ui.index_statistics import IndexStatistics
+        self.index_statistics = IndexStatistics(self)
         self._refresh_embedding_stats()
         self._refresh_ai_vision_stats()
         self._refresh_index_health()
@@ -1968,7 +1968,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             )(("objc_msgSend", objc))
             color = color_send(
                 ns_color, sel("colorWithSRGBRed:green:blue:alpha:"),
-                *theme_color("base").getRgbF(),
+                *theme_color("header").getRgbF(),
             )
             send_void_id(window, "setBackgroundColor:", color)
         return True
@@ -1977,15 +1977,40 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         if self._shutdown_ready:
             super().closeEvent(event)
             return
-        if self._closing:
+        if self._closing or self._board_close_waiting:
             event.ignore()
             return
-        # Resolve unsaved preview ink before stopping workers or closing child windows.
-        for preview in list(getattr(self, "_preview_dialogs", ())):
-            if not preview.annotation_controls.flush(interactive=True):
+        if not self._board_close_confirmed:
+            # Resolve unsaved preview ink before stopping workers or closing child windows.
+            for preview in list(getattr(self, "_preview_dialogs", ())):
+                if not preview.annotation_controls.flush(interactive=True):
+                    event.ignore()
+                    return
+            if hasattr(self, 'preview_ai') and not self.preview_ai.confirm_board_archive_on_exit():
+                event.ignore()
+                return
+            self._board_close_confirmed = True
+        if hasattr(self, "_board_writer"):
+            self._save_current_board_layout_if_needed()
+            self._board_writer.retry_failed()
+            busy, error = self._board_writer.status()
+            if busy or error:
+                self._board_close_waiting = True
+                self.setEnabled(False)
+                self.statusBar().showMessage("正在保存看板布局…")
+                self._board_save_watch.start()
                 event.ignore()
                 return
         self._closing = True
+        if hasattr(self, "conversation_search"):
+            self.conversation_search.cancel()
+        if hasattr(self, "library_mcp"):
+            self.library_mcp.server.stop()
+        if browser_search := getattr(self, '_web_hd_browser_search', None):
+            browser_search.close()
+        from eidory.ui.web_hd_search import WebHDSearchDialog
+        for dialog in self.findChildren(WebHDSearchDialog):
+            dialog.cancelled.set()
         if hasattr(self, 'reference_generation'):
             self.reference_generation.close()
         if hasattr(self, 'image_upscaler'):
@@ -2032,7 +2057,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.creative_workspace.save_resume_position()
         self._save_pending_note()
         self._detail_preview_pending_token = None
-        self._save_current_board_layout_if_needed()
+        if hasattr(self, "_board_writer"):
+            self._board_writer.shutdown()
         self._clear_last_removal_undo(cleanup_backups=True)
         self._database_maintenance_active = True
         self._stop_file_watcher_for_maintenance()
@@ -2046,7 +2072,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         # Already accepted writes finish; neither threads nor DB transactions are
         # terminated. Wait through the event loop instead of freezing the window.
         self._background_executor.shutdown(wait=False)
-        self._interactive_executor.shutdown(wait=False)
+        self._interactive_executor.shutdown(wait=False, cancel_futures=True)
         if hasattr(self, "_file_watch_thread"):
             self._file_watch_thread.quit()
             self._file_watch_thread.wait(30)
@@ -2083,6 +2109,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._shutdown_timer.start()
 
     def _shutdown_idle(self) -> bool:
+        if hasattr(self, "library_mcp") and (self.library_mcp.server.running or self.library_mcp.server.busy):
+            return False
         with self._background_threads_lock:
             if self._background_threads or any(not f.done() for f in self._background_futures):
                 return False
@@ -2132,11 +2160,13 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                     self._background_threads.discard(thread)
 
         executor = self._interactive_executor if name.startswith('search') else self._background_executor
-        if name == 'search' and self._latest_search_future is not None:
-            self._latest_search_future.cancel()  # Only queued, superseded reads.
+        latest_slot = {'search': '_latest_search_future', 'search-gallery': '_latest_gallery_future'}.get(name)
+        previous = getattr(self, latest_slot, None) if latest_slot else None
+        if previous is not None:
+            previous.cancel()  # Only queued, superseded reads.
         future = executor.submit(run_and_unregister)
-        if name == 'search':
-            self._latest_search_future = future
+        if latest_slot:
+            setattr(self, latest_slot, future)
         with self._background_threads_lock:
             self._background_futures.add(future)
         def completed(done):
@@ -2151,7 +2181,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             with self._background_threads_lock:
                 threads = [thread for thread in self._background_threads if thread.is_alive()]
                 pending = any(not f.done() for f in self._background_futures)
-            if not threads and not pending:
+            mcp_busy = hasattr(self, "library_mcp") and self.library_mcp.server.busy
+            if not threads and not pending and not mcp_busy:
                 return True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -2189,6 +2220,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         *,
         restart_index_workers: bool = False,
     ) -> Iterator[None]:
+        self._flush_board_layout_writes()
         previous_state = self._database_maintenance_active
         restart_embedding = (
             restart_index_workers
@@ -2207,6 +2239,10 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         )
         workers_stopped = False
         self._database_maintenance_active = True
+        if hasattr(self, "conversation_search"):
+            self.conversation_search.cancel()
+        if hasattr(self, "index_statistics"):
+            self.index_statistics.invalidate()
         self._stop_file_watcher_for_maintenance()
         try:
             if not self._stop_index_workers_for_maintenance(timeout_seconds=5.0):
@@ -2220,6 +2256,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self._database_maintenance_active = previous_state
             if not previous_state:
                 self._refresh_file_watcher()
+                if hasattr(self, "index_statistics"):
+                    self.index_statistics.request(0)
                 if workers_stopped:
                     self._restart_index_workers_after_maintenance(
                         restart_embedding=restart_embedding,
@@ -2319,11 +2357,12 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             return
         self._enforcing_sidebar_widths = True
         try:
+            hide_details = self._in_recycle_bin() or (self._in_mcp_results() and not self._in_conversation_results())
             for index, visible in self._sidebar_visible.items():
-                self.root_splitter.widget(index).setVisible(visible)
+                self.root_splitter.widget(index).setVisible(visible and (index != 2 or not hide_details))
             total = max(1, sum(self.root_splitter.sizes()))
             left = (220 if self.width() < 1250 else LEFT_SIDEBAR_WIDTH) if self._sidebar_visible[0] else 0
-            right = (260 if self.width() < 1250 else RIGHT_SIDEBAR_WIDTH) if self._sidebar_visible[2] else 0
+            right = (260 if self.width() < 1250 else RIGHT_SIDEBAR_WIDTH) if self._sidebar_visible[2] and not hide_details else 0
             center = max(1, total - left - right)
             self.root_splitter.setSizes([left, center, right])
         finally:
@@ -2368,6 +2407,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.collection_tree.setIndentation(14)
         self.collection_tree.setMinimumWidth(0)
         self._configure_sidebar_count_tree(self.collection_tree)
+        self.collection_tree.setItemDelegateForColumn(0, FolderTreeItemDelegate(self.collection_tree))
         self.collection_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
 
         self.temp_project_list = ProjectSidebarListWidget()
@@ -2461,11 +2501,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.embedding_progress_bar.setValue(0)
         self.embedding_stats_label = QLabel("索引：0 / 0")
         self.embedding_stats_label.setWordWrap(True)
-        self.saved_view_combo = QComboBox()
-        self.save_view_button = QPushButton("保存")
-        self.apply_view_button = QPushButton("载入")
-        self.rename_view_button = QPushButton("重命名")
-        self.delete_view_button = QPushButton("删除")
 
         layout.addWidget(QLabel("文件夹"))
         layout.addWidget(self.add_collection_button)
@@ -2518,14 +2553,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             kind = button.property("eidoryBoardIcon")
             if kind:
                 button.setIcon(_board_control_icon(kind))
-        if hasattr(self, "collection_tree"):
-            def visit(item):
-                if item.data(0, COLLECTION_SEARCH_EXCLUDED_MATCH_ROLE) is not None:
-                    item.setIcon(0, _folder_search_excluded_marker_icon())
-                for index in range(item.childCount()):
-                    visit(item.child(index))
-            for index in range(self.collection_tree.topLevelItemCount()):
-                visit(self.collection_tree.topLevelItem(index))
 
     def _build_library_panel(self) -> QWidget:
         panel = QWidget()
@@ -2629,9 +2656,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             search_operation_row.addWidget(operation_button)
         search_operation_row.addStretch(1)
 
-        self.saved_view_combo.setMinimumWidth(190)
-        self.saved_view_combo.setToolTip("保存、载入、重命名或删除筛选预设")
-        self.saved_view_combo.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
 
         metadata_filter_row = QHBoxLayout()
         metadata_filter_row.setContentsMargins(0, 0, 0, 0)
@@ -2739,7 +2763,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.shuffle_results_button.setToolTip("随机打乱当前显示的图片顺序，不改变筛选条件")
         self.shuffle_results_button.setMinimumWidth(TOOL_BUTTON_MIN_WIDTH)
         sort_filter_row.addStretch(1)
-        sort_filter_row.addWidget(self.saved_view_combo)
 
         ai_scene_filter_row = QHBoxLayout()
         ai_scene_filter_row.setContentsMargins(0, 0, 0, 0)
@@ -2764,10 +2787,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.filter_chain_layout.addWidget(self.filter_chain_label)
         self.filter_chain_layout.addStretch(1)
 
-        self.save_result_set_button = QPushButton("保存当前搜索结果集")
-        self.save_result_set_button.setToolTip("把当前图片墙结果保存为搜索结果集")
-        self.save_result_set_button.setMinimumWidth(TOOL_BUTTON_MIN_WIDTH)
-        self.save_result_set_button.setEnabled(False)
 
         threshold_row = QHBoxLayout()
         threshold_row.setContentsMargins(0, 0, 0, 0)
@@ -2803,6 +2822,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.center_result_stack = QStackedWidget()
         self.center_result_stack.addWidget(self.grid_view)
         self.center_result_stack.addWidget(self.project_board_view)
+        from eidory.ui.recycle_bin import RecycleBinPage
+        self.recycle_page = RecycleBinPage(self.initial_thumbnail_size)
+        self.center_result_stack.addWidget(self.recycle_page)
 
         self.load_more_button = QPushButton("加载更多", panel)
         self.load_more_button.hide()
@@ -2891,7 +2913,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         thumbnail_size_row.addWidget(self.board_toggle_local_display_button)
         thumbnail_size_row.addStretch(1)
         thumbnail_size_row.addWidget(self.shuffle_results_button)
-        thumbnail_size_row.addWidget(self.save_result_set_button)
         thumbnail_size_row.addSpacing(12)
         thumbnail_size_row.addWidget(self.thumbnail_size_label)
         thumbnail_size_row.addWidget(self.thumbnail_size_slider)
@@ -2924,14 +2945,22 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.legacy_search_controls.hide()
         self.filter_workflow = FilterWorkflow(self)
         self.filter_panel = self.filter_workflow.panel
-        self.filter_panel.scope_row.addWidget(self.saved_view_combo)
+        self.save_search_button = QPushButton("保存搜索")
+        self.save_search_menu = QMenu(self.save_search_button)
+        self.saved_presets_menu = QMenu("载入筛选预设", self.save_search_button)
+        self.save_search_menu.aboutToShow.connect(self._build_save_search_menu)
+        self.save_search_button.setMenu(self.save_search_menu)
+        result_row = self.filter_panel.result_row
+        result_row.insertWidget(result_row.indexOf(self.filter_panel.undo_button), self.save_search_button)
         self.filter_panel.scope_row.addWidget(QLabel("排序"))
         self.filter_panel.scope_row.addWidget(self.sort_combo)
         self.filter_panel.scope_row.addWidget(self.sort_order_combo)
         layout.addWidget(self.filter_panel)
         layout.addLayout(compact_status_row)
         layout.addWidget(self.center_result_stack, 1)
-        layout.addLayout(thumbnail_size_row)
+        self.library_footer = QWidget(panel)
+        self.library_footer.setLayout(thumbnail_size_row)
+        layout.addWidget(self.library_footer)
         return panel
 
     def _build_detail_panel(self) -> QWidget:
@@ -3087,7 +3116,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._loaded_creative_node_note_text: str = ""
         self._loaded_creative_node_query_text: str = ""
         self.delete_source_button = QPushButton("移除图片…")
-        self.delete_source_button.setToolTip("选择删除源文件，或只从 Eidory 移除索引")
+        self.delete_source_button.setToolTip("将图片移到回收站，可选择是否同时移走源文件")
         self.play_pause_button = QPushButton("播放", panel)
         self.open_original_button = QPushButton("打开源文件", panel)
         self.reveal_in_finder_button = QPushButton("Finder 中显示", panel)
@@ -3550,8 +3579,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         settings_root.addWidget(self.settings_categories, 1)
         self.settings_sections = {}
         for key, title in (("appearance", "外观"), ("models", "模型"),
-                           ("library", "图库维护"), ("backup", "备份与迁移")):
+                           ("library", "图库维护"), ("backup", "备份与迁移"), ("mcp", "MCP")):
             page = QWidget()
+            page.setObjectName("settingsPage")
             section = QVBoxLayout(page)
             section.setAlignment(Qt.AlignmentFlag.AlignTop)
             scroll = QScrollArea()
@@ -3599,7 +3629,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.workspace_migration_button = QPushButton("工作区迁移 / 换电脑…")
         self.workspace_migration_button.setToolTip("携带图片、已有向量、AI 标签、项目及检索模型；恢复后无需重新识图")
         self.workspace_migration_button.clicked.connect(self._open_workspace_migration)
-        self.run_self_check_button = QPushButton("运行启动自检")
+        self.run_self_check_button = QPushButton("诊断…")
         self.show_error_log_button = QPushButton("查看错误日志")
         self.show_operation_history_button = QPushButton("操作历史")
         self.file_watch_checkbox = QCheckBox("自动监听文件变化")
@@ -3617,8 +3647,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.more_maintenance_button = QPushButton("更多维护")
         self.more_maintenance_button.setCheckable(True)
         self.export_library_button = QPushButton("导出图库")
-        self.export_selection_button = QPushButton("导出图片")
-        self.export_selection_button.setEnabled(False)
         self.path_remap_old_combo = QComboBox()
         self.path_remap_old_combo.setEditable(True)
         self.path_remap_new_input = QLineEdit()
@@ -3632,6 +3660,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         model_hint = QLabel("LM Studio 和 Ollama 可以使用本机服务。API Key 不会写入日志。")
         model_hint.setWordWrap(True)
         settings_layout.addWidget(model_hint)
+        from eidory.ui.web_hd_search import WebSearchSettings
+        settings_layout.addSpacing(12)
+        settings_layout.addWidget(WebSearchSettings())
         settings_layout = self.settings_sections["library"]
         settings_layout.addSpacing(4)
         settings_layout.addWidget(QLabel("路径修复"))
@@ -3690,7 +3721,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         export_row = QHBoxLayout()
         export_row.setContentsMargins(0, 0, 0, 0)
         export_row.addWidget(self.export_library_button)
-        export_row.addWidget(self.export_selection_button)
         settings_layout.addLayout(export_row)
         settings_layout = self.settings_sections["backup"]
         settings_layout.addSpacing(4)
@@ -3762,7 +3792,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.advanced_search_toggle_button.toggled.connect(self._toggle_advanced_search_tools)
         self.search_button.clicked.connect(self._run_search)
         self.clear_search_button.clicked.connect(self._clear_search)
-        self.save_result_set_button.clicked.connect(self._save_current_visible_results_as_search_result_set)
         self.search_input.returnPressed.connect(self._run_search)
         self.search_input.textEdited.connect(self._switch_to_semantic_search_for_typed_query)
         self.similar_image_button.clicked.connect(self._find_similar_to_selected_image)
@@ -3813,6 +3842,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.grid_view.imageContextMenuRequested.connect(self._show_grid_context_menu)
         self.grid_view.filesDropped.connect(self._import_dropped_files_to_selected_collection)
         self.grid_view.dropPayloadDropped.connect(self._import_drop_payload_to_selected_collection)
+        self.grid_view.replacementFileDropped.connect(self._open_hd_file_replacement)
         self.rename_file_button.clicked.connect(self._rename_current_file)
         self.file_name_input.returnPressed.connect(self._rename_current_file)
         self.favorite_checkbox.toggled.connect(self._save_current_favorite)
@@ -3829,15 +3859,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.undo_removal_action.setEnabled(False)
         self.undo_removal_action.triggered.connect(self._handle_undo_shortcut)
         self.addAction(self.undo_removal_action)
-        self.minimize_window_action = QAction("最小化窗口", self)
-        self.minimize_window_action.setShortcuts([QKeySequence("Meta+M"), QKeySequence("Ctrl+M")])
-        self.minimize_window_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
-        self.minimize_window_action.triggered.connect(self._minimize_window)
-        self.addAction(self.minimize_window_action)
-        self.board_focus_shortcut = QShortcut(QKeySequence("Ctrl+Shift+F"), self)
-        self.board_focus_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
-        self.board_focus_shortcut.setEnabled(True)
-        self.board_focus_shortcut.activated.connect(self._toggle_board_focus_mode)
+        from eidory.ui.window_commands import WindowCommands
+        self.window_commands = WindowCommands(self)
+        self.window_commands.retranslate(self.current_language == "en")
         self.open_collection_import_dir_button.clicked.connect(self._open_selected_collection_import_dir)
         self.open_original_button.clicked.connect(self._open_selected_original)
         self.reveal_in_finder_button.clicked.connect(self._reveal_selected_in_finder)
@@ -3904,7 +3928,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.rebuild_selected_thumbnails_button.clicked.connect(self._batch_rebuild_thumbnails)
         self.remove_selected_index_button.clicked.connect(self._batch_remove_from_library)
         self.export_library_button.clicked.connect(self._export_library)
-        self.export_selection_button.clicked.connect(self._export_selected_images)
         self.folder_tree.itemSelectionChanged.connect(self._on_folder_selection_changed)
         self.collection_tree.itemSelectionChanged.connect(self._on_collection_selection_changed)
         self.collection_tree.treeReordered.connect(self._save_collection_tree_order)
@@ -3945,7 +3968,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.open_data_dir_button.clicked.connect(self._open_data_directory)
         self.backup_database_button.clicked.connect(self._backup_database)
         self.restore_database_button.clicked.connect(self._restore_database_from_file)
-        self.run_self_check_button.clicked.connect(self._run_self_check_from_settings)
+        self.run_self_check_button.clicked.connect(lambda: self.workflow_upgrade.show_diagnostics())
         self.show_error_log_button.clicked.connect(self._show_error_log_window)
         self.show_operation_history_button.clicked.connect(self._show_operation_history)
         self.refresh_path_candidates_button.clicked.connect(self._refresh_path_remap_candidates)
@@ -3953,12 +3976,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.apply_path_remap_button.clicked.connect(self._apply_path_remap)
         self.run_performance_check_button.clicked.connect(self._run_performance_check)
         self.more_maintenance_button.toggled.connect(self._toggle_more_maintenance)
-        self.saved_view_combo.currentIndexChanged.connect(self._refresh_saved_view_buttons)
-        self.saved_view_combo.activated.connect(self._handle_saved_view_combo_activated)
-        self.save_view_button.clicked.connect(self._save_current_view)
-        self.apply_view_button.clicked.connect(self._apply_selected_saved_view)
-        self.rename_view_button.clicked.connect(self._rename_selected_saved_view)
-        self.delete_view_button.clicked.connect(self._delete_selected_saved_view)
 
     def _install_creative_node_editor_commit_guards(self) -> None:
         for widget in (
@@ -3995,9 +4012,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         if event_type in {QEvent.Type.WindowDeactivate, QEvent.Type.Close}:
             return watched is self
         return False
-
-    def _minimize_window(self) -> None:
-        self.showMinimized()
 
     def _toggle_advanced_search_tools(self, checked: bool) -> None:
         self.advanced_search_widget.setVisible(checked)
@@ -4056,8 +4070,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             value = 0.7
         return max(0.0, min(2.0, value))
 
-    def _make_llm_provider(self) -> LMStudioProvider:
-        service = self._llm_service_key()
+    def _make_llm_provider(self, service: str | None = None) -> LMStudioProvider:
+        service = service or self._llm_service_key()
         return LMStudioProvider(
             base_url=self._llm_endpoint(service),
             model_name=self._llm_model(service) or None,
@@ -4215,6 +4229,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                         panel.deleteLater()
                 self._load_creative_project(None, save_current_editor=False)
                 install_database(self.store, restore_temp_path, backup_path)
+            self.conversation_search.reset()
             self._refresh_after_database_change()
         except Exception as exc:
             if restore_temp_path is not None:
@@ -4335,6 +4350,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._refresh_tags()
         self._refresh_saved_views()
         self._refresh_inspiration_history()
+        self._refresh_removal_undo_action()
         self._reload_images()
         self._refresh_embedding_stats()
         self._refresh_file_watcher()
@@ -4372,9 +4388,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
             return
         self._run_self_check(show_success=False)
-
-    def _run_self_check_from_settings(self) -> None:
-        self._run_self_check(show_success=True)
 
     def _run_self_check(self, *, show_success: bool) -> None:
         self.run_self_check_button.setEnabled(False)
@@ -4497,7 +4510,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             (self.inspiration_term_list, "灵感方向列表", "使用空格勾选或取消当前灵感方向"),
             (self.collection_tree, "Library folders", "Nested Eidory folder tree"),
             (self.temp_project_list, "Project list", "Saved temporary reference groups and creative projects"),
-            (self.right_tab_widget, "Right side panel", "Details, AI, tag, index and settings pages"),
+            (self.right_tab_widget, "Right side panel", "Details, tags and conversational image search"),
             (self.preview_label, "Selected item preview", "Preview of selected image or folder state"),
             (self.tags_display, "Selected item tags", "Read-only tags for the selected image"),
             (self.use_ai_scene_tags_checkbox, "Use AI scene tags", "Generate scene tag filters together with semantic probes"),
@@ -4514,6 +4527,13 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                 continue
 
     def _apply_runtime_language_settings(self) -> None:
+        if hasattr(self, "library_mcp"):
+            self.library_mcp.retranslate()
+        if hasattr(self, "conversation_search"):
+            self.conversation_search.retranslate()
+        if hasattr(self, "window_commands"):
+            self.window_commands.retranslate(self.current_language == "en")
+        self.recycle_page.set_language(self.current_language)
         if self.current_language == "en":
             self.add_collection_button.setText("New Folder")
             self.add_folder_button.setText("Import Images")
@@ -4536,14 +4556,11 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self.advanced_search_toggle_button.setToolTip(
                 "Hide advanced filters" if self.advanced_search_toggle_button.isChecked() else "Show advanced filters"
             )
-            self.saved_view_combo.setToolTip("Save, load, rename, or delete filter presets")
             self.search_within_results_button.setText("Filter Current")
             self.search_merge_results_button.setText("Add to Current")
             self.search_replace_results_button.setText("Replace Results")
             self.search_operation_label.setText("Result Scope")
             self.shuffle_results_button.setText("Shuffle")
-            self.save_result_set_button.setText("Save Search Result Set")
-            self.save_result_set_button.setToolTip("Save the current image wall as a search result set")
             self.rename_file_button.setText("Rename")
             self.rename_file_button.setToolTip("Rename the source file on disk")
             self.delete_source_button.setText("Delete / Remove")
@@ -4667,11 +4684,10 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self.run_performance_check_button.setText("Benchmark")
             self.more_maintenance_button.setText("Hide More" if self.more_maintenance_button.isChecked() else "More Maintenance")
             self.export_library_button.setText("Export Library")
-            self.export_selection_button.setText("Export Images")
             self.open_data_dir_button.setText("Open Data")
             self.backup_database_button.setText("Backup DB")
             self.restore_database_button.setText("Restore DB")
-            self.run_self_check_button.setText("Startup Check")
+            self.run_self_check_button.setText("Diagnostics…")
             self.show_error_log_button.setText("Error Log")
             self.show_operation_history_button.setText("Operation History")
             self.path_remap_new_input.setPlaceholderText("Choose the new root folder")
@@ -4705,18 +4721,15 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self.advanced_search_toggle_button.setToolTip(
                 "收起更多筛选条件" if self.advanced_search_toggle_button.isChecked() else "展开更多筛选条件"
             )
-            self.saved_view_combo.setToolTip("保存、载入、重命名或删除筛选预设")
             self.search_within_results_button.setText("在结果内筛")
             self.search_merge_results_button.setText("合并进结果")
             self.search_replace_results_button.setText("替换结果")
             self.search_operation_label.setText("结果范围")
             self.shuffle_results_button.setText("打乱排序")
-            self.save_result_set_button.setText("保存当前搜索结果集")
-            self.save_result_set_button.setToolTip("把当前图片墙结果保存为搜索结果集")
             self.rename_file_button.setText("重命名")
             self.rename_file_button.setToolTip("重命名硬盘上的源文件")
             self.delete_source_button.setText("移除图片…")
-            self.delete_source_button.setToolTip("选择删除源文件，或只从 Eidory 移除索引")
+            self.delete_source_button.setToolTip("将图片移到回收站，可选择是否同时移走源文件")
             self.tag_panel_pick_button.setText("给选中图片添加标签")
             self.tag_panel_remove_button.setText("移除标签")
             self.tag_panel_clear_button.setText("清空标签")
@@ -4836,11 +4849,10 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self.run_performance_check_button.setText("性能压测")
             self.more_maintenance_button.setText("收起维护" if self.more_maintenance_button.isChecked() else "更多维护")
             self.export_library_button.setText("导出图库")
-            self.export_selection_button.setText("导出图片")
             self.open_data_dir_button.setText("打开数据")
             self.backup_database_button.setText("备份数据库")
             self.restore_database_button.setText("恢复数据库")
-            self.run_self_check_button.setText("启动自检")
+            self.run_self_check_button.setText("诊断…")
             self.show_error_log_button.setText("错误日志")
             self.show_operation_history_button.setText("操作历史")
             self.path_remap_new_input.setPlaceholderText("选择移动后的新根目录")
@@ -4991,11 +5003,13 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         )
         if confirm != QMessageBox.StandardButton.Yes:
             return
-        thumbnail_paths, removed = self.store.remove_missing_images_from_library()
+        batch = uuid.uuid4().hex
+        thumbnail_paths, removed = self.store.remove_missing_images_from_library(recycle_batch=batch)
         self._delete_thumbnail_files(thumbnail_paths)
         self.vector_index.invalidate()
         self._refresh_after_database_change()
-        message = f"已清理 {removed} 个丢失索引"
+        self._set_recycle_undo(batch, removed)
+        message = f"已将 {removed} 个丢失索引放入回收站"
         self.settings_status_label.setText(message)
         self.statusBar().showMessage(message)
 
@@ -5092,6 +5106,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         )
 
     def _export_library(self) -> None:
+        if self._export_controls_enabled is False:
+            return
         target_dir = QFileDialog.getExistingDirectory(self, "选择图库导出位置")
         if not target_dir:
             return
@@ -5112,6 +5128,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         )
 
     def _export_selected_images(self) -> None:
+        if self._export_controls_enabled is False:
+            return
         images = self._selected_grid_images()
         if not images:
             self.statusBar().showMessage("没有选中图片")
@@ -5142,18 +5160,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         )
 
     def _set_export_controls_enabled(self, enabled: bool) -> None:
-        enabled = bool(enabled)
-        selection_enabled = enabled and bool(self._selected_grid_images())
-        if (
-            self._export_controls_enabled == enabled
-            and self.export_selection_button.isEnabled() == selection_enabled
-        ):
-            return
-        self._export_controls_enabled = enabled
-        if self.export_library_button.isEnabled() != enabled:
-            self.export_library_button.setEnabled(enabled)
-        if self.export_selection_button.isEnabled() != selection_enabled:
-            self.export_selection_button.setEnabled(selection_enabled)
+        self._export_controls_enabled = bool(enabled)
+        self.export_library_button.setEnabled(self._export_controls_enabled)
 
     def _set_import_controls_enabled(self, enabled: bool) -> None:
         enabled = bool(enabled)
@@ -6978,6 +6986,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self,
         operation_mode: str = "refine",
         operation_context: tuple[list[ImageItem], list[ImageItem], set[int] | None, str | None] | None = None,
+        *,
+        search_return: SearchReturnState | None = None,
     ) -> None:
         if (
             not self.search_filters
@@ -6996,6 +7006,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         revision = self.semantic_search_revision
         filters = tuple(self.search_filters)
         filter_plan = self.filter_workflow.plan()
+        reference_scores = self.filter_workflow.reference_scores
+        if reference_scores is not None and tuple(reference_scores) != filter_plan.reference:
+            reference_scores = None
         folder_path_prefix = self._selected_folder_path_prefix()
         collection_id = self._selected_collection_id()
         virtual_filter = self._selected_virtual_filter()
@@ -7018,7 +7031,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.current_chain_base_label = base_label
         self.current_chain_operation_mode = operation_mode
         base_prefix = f"{base_label} ｜ " if base_label else ""
-        self._set_result_status(f"筛选中：{base_prefix}{self._format_filter_chain(filters)}")
+        self._set_result_status(f"筛选中：{base_prefix}{self._format_filter_chain(filters)}", status_message="正在筛选…")
         self.search_diagnostics_label.setText("搜索诊断：-")
         self._refresh_feedback_buttons(self.selected_image)
         self._refresh_filter_chain_ui()
@@ -7040,8 +7053,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                     base_image_ids=base_image_ids,
                     merge_base_images=merge_base_images,
                     filter_plan=filter_plan,
+                    reference_scores=reference_scores,
                 )
-                self.events.put(("search_chain_done", (revision, filters, result)))
+                self.events.put(("search_chain_done", (revision, filters, result, search_return)))
             except Exception as exc:
                 self.events.put(("search_chain_error", (revision, str(exc))))
 
@@ -7121,8 +7135,12 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         base_image_ids: set[int] | None = None,
         merge_base_images: list[ImageItem] | None = None,
         filter_plan: FilterPlan | None = None,
+        reference_scores: dict[SearchFilter, dict[int, float]] | None = None,
     ) -> SearchChainResult:
         plan = filter_plan or FilterPlan((FilterGroup(filters),))
+        if reference_scores is not None:
+            candidate_ids = {image_id for scores in reference_scores.values() for image_id in scores}
+            base_image_ids = candidate_ids if base_image_ids is None else base_image_ids & candidate_ids
         include_missing = any(f.kind == "status" and f.value == "missing" for f in (*plan.positive_filters, *plan.negative_filters))
         if base_image_ids is None:
             images = self.store.list_images(
@@ -7138,16 +7156,15 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                 limit=None,
             )
         else:
-            allowed = self._filter_search_excluded_image_ids(
-                base_image_ids,
+            images = self._filter_search_excluded_images(
+                self.store.images_by_ids(sorted(base_image_ids)),
                 excluded_folder_path_prefixes=excluded_folder_path_prefixes,
                 excluded_collection_ids=excluded_collection_ids,
             )
-            images = self.store.images_by_ids(sorted(allowed))
             if status_filter:
                 status_condition = SearchFilter("status", status_filter)
                 images = [image for image in images if FilterEngine._matches_metadata(image, status_condition)]
-        result = FilterEngine(self.store, self.search_service).evaluate(plan, images)
+        result = FilterEngine(self.store, self.search_service).evaluate(plan, images, reference_scores=reference_scores)
         if merge_base_images and not plan.reference:
             # Legacy callers can still explicitly union a frozen result set.
             from dataclasses import replace
@@ -7341,8 +7358,10 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         *,
         filters: tuple[SearchFilter, ...],
         result: SearchChainResult,
+        search_return: SearchReturnState | None = None,
     ) -> None:
         result = self.filter_workflow.refresh_annotations_in_result(result)
+        self.filter_workflow.capture_reference_scores(result)
         self.filter_panel.error = ""
         self.current_chain_result = result
         self.current_chain_images = list(result.images)
@@ -7361,6 +7380,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             }
         else:
             self._recompute_result_exclusion_filter_matches_for_current_source()
+        if search_return is not None:
+            self.manual_result_order_ids = list(search_return.manual_order) or None
         self._apply_search_chain_filters()
         images = self.current_chain_filtered_images
         self.grid_view.set_images(images)
@@ -7369,7 +7390,10 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._refresh_feedback_buttons(self.selected_image)
 
         if hasattr(self, "creative_workspace"):
-            self.creative_workspace.search_finished()
+            self.creative_workspace.search_finished(search_return=search_return)
+        if search_return is not None:
+            self.grid_view.select_image_ids(search_return.selected_ids)
+            self.grid_view.restore_scroll_position(search_return.scroll)
 
     def _handle_inspiration_done(
         self,
@@ -7616,9 +7640,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         base_prefix = f"{self.current_chain_base_label} ｜ " if self.current_chain_base_label else ""
         suffix = self._result_management_status_suffix()
         if len(images) == source_count:
-            self._set_result_status(f"筛选结果：{base_prefix}{len(images)} ｜ {chain}{suffix}")
+            self._set_result_status(f"筛选结果：{base_prefix}{len(images)} ｜ {chain}{suffix}", status_message="筛选完成")
         else:
-            self._set_result_status(f"筛选结果：{base_prefix}{len(images)} / 原始 {source_count} ｜ {chain}{suffix}")
+            self._set_result_status(f"筛选结果：{base_prefix}{len(images)} / 原始 {source_count} ｜ {chain}{suffix}", status_message="筛选完成")
 
     def _update_search_chain_diagnostics(
         self,
@@ -7839,7 +7863,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self.filter_chain_layout.addWidget(QLabel("无"))
         self.filter_chain_layout.addStretch(1)
         self._refresh_score_threshold_controls()
-        self._refresh_result_management_buttons()
         if hasattr(self, "filter_workflow"):
             self.filter_workflow.sync()
 
@@ -7892,12 +7915,14 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         if search_filter.kind not in SCORED_FILTER_KINDS:
             self.statusBar().showMessage(f"{self._filter_label(search_filter)} 没有相似度强度")
 
-    def _refresh_result_management_buttons(self) -> None:
-        if not hasattr(self, "save_result_set_button"):
-            return
-        has_result_context = self._has_result_context()
-        has_visible_results = bool(self.grid_view.images()) if hasattr(self, "grid_view") else False
-        self.save_result_set_button.setEnabled(has_result_context and has_visible_results)
+    def _can_save_search_results(self) -> bool:
+        return (
+            self.center_result_stack.currentWidget() is self.grid_view
+            and self.search_button.isEnabled()
+            and not self.filter_panel.error
+            and self._has_result_context()
+            and bool(self.grid_view.images())
+        )
 
     def _remove_search_filter(self, index: int) -> None:
         if index < 0 or index >= len(self.search_filters):
@@ -8214,7 +8239,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._save_pending_note()
         if self.workspace_chrome._has_project_context:
             self.workspace_chrome.open_library()
-        self.filter_workflow.remember()
+        self.filter_workflow.remember(folder_jump=True)
         self.filter_workflow.reset_library_scope()
         previous = self.collection_tree.blockSignals(True)
         self.collection_tree.setCurrentItem(item)
@@ -8224,7 +8249,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.collection_tree.scrollToItem(item)
         self.search_input.clear()
         self._reload_images(reveal_image_id=image.id)
-        self.grid_view.select_image_id(image.id)
         self.grid_view.setFocus()
         self.workspace_chrome.refresh()
 
@@ -8278,6 +8302,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             QTimer.singleShot(0, self._show_duplicate_results_dialog)
 
     def _refresh_current_results_for_filters(self) -> None:
+        if self._in_recycle_bin():
+            self._refresh_recycle_wall()
+            return
         self._refresh_filter_chain_ui()
         if self.search_filters or self.result_exclusion_filters or self.current_result_mode == "search_chain":
             if self.search_button.isEnabled():
@@ -8453,11 +8480,10 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
 
         self._reload_images()
 
-    def _set_result_status(self, message: str) -> None:
+    def _set_result_status(self, message: str, *, status_message: str | None = None) -> None:
         display_message = self._format_unified_result_status(message)
         self.result_state_label.setText(display_message)
-        self.statusBar().showMessage(message)
-        self._refresh_result_management_buttons()
+        self.statusBar().showMessage(message if status_message is None else status_message)
         self._refresh_search_operation_controls()
         if hasattr(self, "filter_workflow"):
             self.filter_workflow.sync()
@@ -8619,8 +8645,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self.save_selection_to_creative_node_button.setEnabled(
                 count > 0 and self.current_creative_node_id is not None
             )
-        if hasattr(self, "export_selection_button"):
-            self.export_selection_button.setEnabled(count > 0)
         if hasattr(self, "rebuild_selected_thumbnails_button"):
             self.rebuild_selected_thumbnails_button.setEnabled(count > 0)
         if hasattr(self, "remove_selected_index_button"):
@@ -8629,16 +8653,12 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self.save_temp_project_button.setText(
                 f"Save {count} Selected" if count else "Save Selected"
             )
-            if hasattr(self, "export_selection_button"):
-                self.export_selection_button.setText("Export Images")
         else:
             self.save_temp_project_button.setText(
                 (f"收集 {count} 张到当前项目" if count else "收集到当前项目")
                 if self.current_result_mode == "inspiration" and self.semantic_workspace_id else
                 (f"存为语义探针 {count} 张" if count else "存为语义探针项目")
             )
-            if hasattr(self, "export_selection_button"):
-                self.export_selection_button.setText("导出图片")
 
     @staticmethod
     def _temporary_project_ui_kind(project) -> str:
@@ -8731,16 +8751,11 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             )
 
     def _save_current_visible_results_as_search_result_set(self) -> None:
+        if not self._can_save_search_results():
+            self.statusBar().showMessage("当前没有可保存的搜索结果")
+            return
         images = self.grid_view.images()
-        if not images:
-            self.statusBar().showMessage("当前没有可保存的结果")
-            return
-        if not self._confirm_batch_operation(
-            "保存当前搜索结果集",
-            "把当前图片墙结果保存为搜索结果集",
-            images,
-        ):
-            return
+        summary = self._current_result_set_summary()
         default_name = self._suggest_current_result_set_name(images)
         name, ok = QInputDialog.getText(
             self,
@@ -8758,28 +8773,13 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         project_id = self.store.create_temporary_project(
             clean_name,
             [image.id for image in images],
-            summary=self._current_result_set_summary(),
+            summary=summary,
             kind="search",
-        )
-        self.store.save_temporary_project_state(
-            project_id,
-            json.dumps(
-                self._current_search_result_set_state_payload(images),
-                ensure_ascii=False,
-                sort_keys=True,
-            ),
         )
         self._expand_project_sidebar_section("search")
         self._refresh_temporary_projects(select_project_id=project_id, select_kind="search")
         self._record_operation_history(f"保存当前搜索结果集“{clean_name}”：{len(images)} 张")
         self.statusBar().showMessage(f"已保存当前搜索结果集 {len(images)} 张到“{clean_name}”")
-
-    def _current_search_result_set_state_payload(self, images: Sequence[ImageItem]) -> dict[str, object]:
-        return {
-            "version": 1,
-            "view": self._current_view_payload(),
-            "visible_image_ids": [image.id for image in images],
-        }
 
     def _current_result_set_summary(self) -> str:
         if self.search_filters:
@@ -9236,7 +9236,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         dialog.favoriteChanged.connect(self._handle_preview_favorite_changed)
         dialog.annotationMembershipChanged.connect(self.filter_workflow.annotation_membership_changed)
         dialog.feedbackSaved.connect(self._handle_preview_feedback_saved)
-        dialog.indexRemoved.connect(self._handle_preview_index_removed)
+        dialog.recycle_image = lambda image: self._move_images_to_recycle(
+            [image], move_source=False, label="移除预览图片", keep_preview=dialog,
+        )
         dialog.setModal(False)
         dialog.setWindowModality(Qt.WindowModality.NonModal)
         dialog.finished.connect(lambda _result, preview=dialog: self._handle_preview_dialog_finished(preview))
@@ -9283,9 +9285,10 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._preview_dialogs.discard(dialog)
         dialog.deleteLater()
         self.workspace_chrome.refresh()
-        self.creative_workspace.collect_button.setVisible(not any(p.collect_title for p in self._preview_dialogs))
 
     def _preview_images_for(self, start_image: ImageItem) -> list[ImageItem]:
+        if self._in_mcp_results():
+            return self.library_mcp.results_page.grid.images()
         if (
             self.center_result_stack.currentWidget() is self.project_board_view
             and start_image.id in self._board_image_by_id
@@ -9305,6 +9308,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
 
     def _sync_preview_selection(self, image: ImageItem, context=None) -> None:
         if context is not None and context != self._preview_selection_context():
+            return
+        if self._in_mcp_results():
+            self.library_mcp.results_page.grid.select_image_id(image.id)
             return
         if self.center_result_stack.currentWidget() is self.project_board_view:
             if image.id not in self._board_image_by_id:
@@ -9329,27 +9335,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self.selected_image = image
             self._refresh_feedback_buttons(image)
         self._update_search_diagnostics(self.current_semantic_filtered_images)
-
-    def _handle_preview_index_removed(self, image: ImageItem) -> None:
-        if self.selected_image is not None and self.selected_image.id == image.id:
-            self.selected_image = None
-        self.vector_index.invalidate()
-        self._refresh_folders()
-        self._refresh_collections()
-        self._refresh_tags()
-        if self.current_result_mode == "temp_project" and self.current_temp_project_id is not None:
-            if (
-                self.center_result_stack.currentWidget() is self.project_board_view
-                and self._current_board_temp_project_id == self.current_temp_project_id
-            ):
-                self._show_temporary_project_board(self.current_temp_project_id)
-            else:
-                self._load_temporary_project(self.current_temp_project_id)
-        else:
-            self._refresh_current_results_for_filters()
-        self._refresh_embedding_stats()
-        self._refresh_ai_vision_stats()
-        self.statusBar().showMessage(f"已从图库移除索引：{image.file_name}")
 
     def _refresh_feedback_buttons(self, image: ImageItem | None) -> None:
         can_feedback = (
@@ -9520,6 +9505,10 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self.image_upscaler.open_selection(selected_images)
         elif command == "find_similar":
             self._find_similar_to_image(context_image)
+        elif command == "search_web_hd":
+            self._open_web_hd_search(context_image, open_google=True)
+        elif command == "restore_web_hd":
+            self._restore_hd_file(context_image)
         elif command == "open":
             self._open_selected_original()
         elif command == "reveal":
@@ -9542,16 +9531,19 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self._save_selected_images_as_temporary_project(kind="quick")
         elif command == "save_to_creative_node":
             self._save_selection_to_current_creative_node()
+        elif isinstance(command, str) and command.startswith("save_to_previous_creative_node:"):
+            node_id = int(command.split(":", 1)[1])
+            node = self.workspace_chrome.previous_creative_node()
+            if node is None or node.id != node_id or self._database_maintenance_active:
+                self.statusBar().showMessage("无法存入原节点，请重新打开右键菜单")
+                return
+            self._save_images_to_creative_node(node, selected_images, node.search_query or node.title)
         elif command == "remove_from_creative_node":
             self._remove_selection_from_current_creative_node()
         elif command == "export_selection":
             self._export_selected_images()
         elif command == "delete_source":
             self._delete_selected_source_files()
-        elif command == "save_result_set":
-            self._save_current_visible_results_as_search_result_set()
-        elif command == "group_selection":
-            self._group_selected_images_with_ai()
         elif isinstance(command, str) and command.startswith("temporary_project:"):
             self._add_selection_to_temporary_project(int(command.split(":", 1)[1]))
         elif isinstance(command, str) and command.startswith("quick_project:"):
@@ -9570,6 +9562,44 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self._exclude_selection_from_results()
         elif isinstance(command, str) and command.startswith("exclude_collection:"):
             self._exclude_collection_from_results(int(command.split(":", 1)[1]))
+
+    def _open_web_hd_search(self, image: ImageItem, *, candidate_file: str = '',
+                            open_google: bool = False) -> None:
+        from eidory.ui.web_hd_search import WebHDSearchDialog
+
+        if self._closing or self._database_maintenance_active:
+            self.statusBar().showMessage('数据库维护中，请稍后重试。', 5000)
+            return
+        current = self.store.get_image(image.id)
+        if current is None or current.is_missing or current.file_path != image.file_path:
+            self.statusBar().showMessage('目标图片已移动或不可用，请重新选择。', 5000)
+            return
+        WebHDSearchDialog(self, current, candidate_file=candidate_file, open_google=open_google).open()
+
+    def _open_hd_file_replacement(self, image: ImageItem, candidate_file: str) -> None:
+        self._open_web_hd_search(image, candidate_file=candidate_file)
+
+    def _restore_hd_file(self, image: ImageItem) -> None:
+        if self._closing or self._database_maintenance_active or getattr(self, '_web_hd_restoring', False):
+            return
+        confirmed = QMessageBox.question(
+            self, '撤销高清替换', f'恢复「{image.file_name}」在最近一次高清替换之前的原文件？',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel)
+        if confirmed != QMessageBox.StandardButton.Yes:
+            return
+        self._web_hd_restoring = True
+
+        def worker():
+            try:
+                restored = self.image_upscaler.replacements.restore(image.id, kind='web_hd')
+            except Exception as exc:
+                self.events.put(('web_hd_restored', (None, str(exc))))
+            else:
+                self.events.put(('web_hd_restored', (restored, '')))
+
+        if not self._start_background_task(worker, name='restore-web-hd'):
+            self._web_hd_restoring = False
 
     def _build_grid_context_menu(
         self,
@@ -9598,6 +9628,13 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             add_action(menu, "prefer_more", "更像这张（调整排序）")
             add_action(menu, "prefer_less", "减少这类（调整排序）")
         has_single_context = context_image is not None and len(selected_images) <= 1
+        if (has_single_context and not context_image.is_missing and not self._database_maintenance_active
+                and Path(context_image.file_path).suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}):
+            action = add_action(menu, "search_web_hd", "搜索高清图片（Google）…")
+            action.setToolTip("通过临时链接自动用当前图片在浏览器里搜图")
+            previous = self.image_upscaler.replacements.latest(context_image.id)
+            if previous and previous.get('kind') == 'web_hd':
+                add_action(menu, "restore_web_hd", "撤销高清替换…")
         actions["preview"].setEnabled(has_single_context)
         actions["compare_selection"].setEnabled(len(selected_images) >= 2)
         actions["find_similar"].setEnabled(
@@ -9639,12 +9676,25 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             empty_action = temp_project_menu.addAction("没有可用语义探针项目")
             empty_action.setEnabled(False)
         add_action(semantic_menu, "remove_from_temp", "从当前语义探针项目移除")
-        semantic_menu.addSeparator()
-        add_action(semantic_menu, "group_selection", "AI 分组选中图片")
 
-        creative_menu = menu.addMenu("创作节点项目")
-        add_action(creative_menu, "save_to_creative_node", "存入当前创作节点")
-        add_action(creative_menu, "remove_from_creative_node", "从当前节点移除")
+        creative_menu = None
+        if selected_images and not self._database_maintenance_active:
+            node = self._current_creative_node()
+            if node is not None:
+                creative_menu = menu.addMenu("创作节点项目")
+                add_action(creative_menu, "save_to_creative_node", "存入当前创作节点")
+                if self.current_result_mode == "creative_node":
+                    add_action(creative_menu, "remove_from_creative_node", "从当前节点移除")
+            else:
+                node = self.workspace_chrome.previous_creative_node()
+                project = self.store.get_creative_project(node.project_id) if node is not None else None
+                if project is not None:
+                    creative_menu = menu.addMenu("创作节点项目")
+                    creative_menu.setToolTipsVisible(True)
+                    project_title = project.title if len(project.title) <= 24 else project.title[:23] + "…"
+                    target = f"{project_title} / {node.title}" if node.parent_id is not None else project_title
+                    action = add_action(creative_menu, f"save_to_previous_creative_node:{node.id}", f"存入「{target}」")
+                    action.setToolTip(self._creative_node_path_text_from_nodes(node.id, self.store.list_creative_nodes(project.id)))
 
         quick_menu = menu.addMenu("暂时收藏")
         add_action(quick_menu, "save_quick_project", "新建暂时收藏")
@@ -9665,7 +9715,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         add_action(collection_menu, "remove_from_collection", "从当前文件夹移出")
 
         result_menu = menu.addMenu("当前结果")
-        add_action(result_menu, "save_result_set", "保存当前搜索结果集")
         add_action(result_menu, "exclude_from_results", "从当前结果排除选中")
         exclude_collection_menu = result_menu.addMenu("排除此图所在的文件夹")
         exclude_collection_actions: dict[object, int] = {}
@@ -9693,7 +9742,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             marker_menu,
             semantic_menu,
             temp_project_menu,
-            creative_menu,
+            *([creative_menu] if creative_menu is not None else []),
             quick_menu,
             quick_project_menu,
             collection_menu,
@@ -9715,8 +9764,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             "clear_tags",
             "save_temp",
             "save_quick_project",
-            "save_to_creative_node",
-            "remove_from_creative_node",
             "remove_from_temp",
             "remove_from_quick_project",
             "add_to_collection",
@@ -9725,14 +9772,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             "exclude_from_results",
         ]:
             actions[key].setEnabled(has_selection)
-        actions["save_result_set"].setEnabled(has_visible_results and has_result_context)
-        actions["group_selection"].setEnabled(len(selected_images) >= 4)
-        actions["save_to_creative_node"].setEnabled(has_selection and self.current_creative_node_id is not None)
-        actions["remove_from_creative_node"].setEnabled(
-            has_selection
-            and self.current_result_mode == "creative_node"
-            and self.current_creative_node_id is not None
-        )
+        actions["export_selection"].setEnabled(has_selection and self._export_controls_enabled is not False)
         temp_project_menu.setEnabled(has_selection and bool(temp_project_actions))
         quick_project_menu.setEnabled(has_selection and bool(quick_project_actions))
         current_temp_kind = self._current_temporary_project_kind()
@@ -10030,6 +10070,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         item = self.collection_tree.itemAt(position)
         if item is not None:
             self.collection_tree.setCurrentItem(item)
+            if item.data(0, COLLECTION_VIRTUAL_FILTER_ROLE) == RECYCLE_BIN_KEY:
+                return
         collection_id = item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
         collection_name = item.data(0, Qt.ItemDataRole.UserRole + 1) if item is not None else None
 
@@ -10304,6 +10346,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
 
     def _on_right_tab_changed(self, index: int) -> None:
         self._save_right_tab_index(index)
+        if (self._in_conversation_results() and self.right_tab_widget.currentWidget() is not self.conversation_search):
+            self.library_mcp.return_to_previous_view()
         if index != RIGHT_TAB_DETAIL:
             self._cancel_pending_detail_preview_load()
         if index == RIGHT_TAB_DETAIL:
@@ -10325,6 +10369,10 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._refresh_current_results_for_filters()
 
     def _on_collection_selection_changed(self) -> None:
+        item = self.collection_tree.currentItem()
+        if item is not None and item.data(0, COLLECTION_VIRTUAL_FILTER_ROLE) == RECYCLE_BIN_KEY:
+            self._show_recycle_bin()
+            return
         if hasattr(self, "filter_workflow") and not self._applying_view_payload:
             previous = self.folder_tree.blockSignals(True)
             self.folder_tree.setCurrentItem(self.folder_tree.topLevelItem(0))
@@ -10604,10 +10652,16 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             parts.append("相似图搜索结果")
         elif self.current_result_mode == "search_chain":
             workflow = getattr(self, 'workflow_upgrade', None)
-            reasons = workflow.semantic_reasons(image.id, self.current_chain_result) if workflow else ()
+            result = self.current_chain_result
+            reasons = workflow.semantic_reasons(image.id, result) if workflow else ()
             if reasons:
-                return '\n'.join(f'语义相关：{term}（{score:.4f}）' if score is not None else f'语义相关：{term}'
-                                 for term, score in reasons[:3])
+                prefix = '首轮关键词' if result.reference_matches else '语义相关'
+                lines = [f'{prefix}：{term}（{score:.4f}）' if score is not None else f'{prefix}：{term}'
+                         for term, score in reasons[:3]]
+                if result.reference_matches:
+                    for term, score in workflow.reference_refinement_reasons(image.id, result)[:3]:
+                        lines.append(f'保留细筛：{term}（{score:.4f}）' if score is not None else f'保留细筛：{term}')
+                return '\n'.join(lines)
             parts.append('符合当前筛选条件')
         elif self.current_result_mode == "inspiration":
             matches = self.current_inspiration_matches.get(image.id, [])
@@ -11487,13 +11541,15 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         answer = QMessageBox.question(
             self,
             "删除文件夹",
-            f"删除文件夹“{collection_name}”及其子文件夹。文件夹内只属于这里的图片会从 Eidory 移除索引，但不会删除硬盘源文件。继续？",
+            f"删除文件夹“{collection_name}”及其子文件夹。文件夹内只属于这里的图片索引会移到回收站，保留硬盘源文件。继续？",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        affected_links, deleted_images, thumbnail_paths = self.store.delete_collection(collection_id)
+        batch = uuid.uuid4().hex
+        affected_links, deleted_images, thumbnail_paths = self.store.delete_collection(collection_id, recycle_batch=batch)
+        self._set_recycle_undo(batch, deleted_images)
         self._delete_thumbnail_files(thumbnail_paths)
         self.vector_index.invalidate()
         self.selected_image = None
@@ -11504,7 +11560,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._refresh_ai_vision_stats()
         self.statusBar().showMessage(
             f"已删除文件夹，移除 {affected_links} 个归类关联，"
-            f"从 Eidory 移除 {deleted_images} 张图片索引，源文件未删除"
+            f"{deleted_images} 张图片索引已移入回收站"
         )
 
     def _save_collection_tree_order(self, updates: list[tuple[int, int | None, int]]) -> None:
@@ -12164,15 +12220,18 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         collection_name = self._collection_name(collection_id) or "当前文件夹"
         if not self._confirm_batch_operation(
             "从当前文件夹移出",
-            f"从“{collection_name}”及其子文件夹移出。不会删除源文件；孤立项目会从图库索引移除",
+            f"从“{collection_name}”及其子文件夹移出。不会删除源文件；失去归属的图片索引会移到回收站",
             images,
             destructive=True,
         ):
             return
+        batch = uuid.uuid4().hex
         removed_links, deleted_images, thumbnail_paths = self.store.remove_images_from_collection_subtree(
             [image.id for image in images],
             collection_id,
+            recycle_batch=batch,
         )
+        self._set_recycle_undo(batch, deleted_images)
         if deleted_images:
             self._delete_thumbnail_files(thumbnail_paths)
             self.vector_index.invalidate()
@@ -12184,7 +12243,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             f"从“{collection_name}”移出关联 {removed_links} 个；移除孤立索引 {deleted_images} 个"
         )
         self.statusBar().showMessage(
-            f"已移出关联 {removed_links} 个；从图库移除索引 {deleted_images} 个，源文件未删除"
+            f"已移出关联 {removed_links} 个；{deleted_images} 个索引已移入回收站"
         )
 
     def _choose_import_folder_for_collection(
@@ -12250,10 +12309,12 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         if answer != QMessageBox.StandardButton.Yes:
             return
 
+        batch = uuid.uuid4().hex
         if is_root:
-            thumbnail_paths, removed = self.store.remove_folder_from_library(folder_id)
+            thumbnail_paths, removed = self.store.remove_folder_from_library(folder_id, recycle_batch=batch)
         else:
-            thumbnail_paths, removed = self.store.remove_images_by_folder_path_prefix(filter_path)
+            thumbnail_paths, removed = self.store.remove_images_by_folder_path_prefix(filter_path, recycle_batch=batch)
+        self._set_recycle_undo(batch, removed)
         self._delete_thumbnail_files(thumbnail_paths)
         self.vector_index.invalidate()
         self.selected_image = None
@@ -12263,7 +12324,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._refresh_current_results_for_filters()
         self._refresh_embedding_stats()
         self._refresh_ai_vision_stats()
-        self.statusBar().showMessage(f"已移除 {removed} 张图片索引，源文件未删除")
+        self.statusBar().showMessage(f"已将 {removed} 张图片的索引移入回收站")
 
     def _rename_tag(self, tag_id: int, current_name: str) -> None:
         text, ok = QInputDialog.getText(
@@ -12649,8 +12710,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         message.setWindowTitle("移除图片")
         message.setText(f"将处理 {count} 张图片。请选择影响范围。")
         message.setInformativeText(
-            "「从图库移除」保留硬盘源文件。\n"
-            "「移到废纸篓」会先保存回收备份，再移动硬盘源文件。"
+            "「从图库移除」只把图库记录移到回收站，保留硬盘源文件。\n"
+            "「移到回收站」会同时收起硬盘源文件。"
         )
         remove_button = message.addButton(REMOVE_FROM_LIBRARY, QMessageBox.ButtonRole.ActionRole)
         delete_button = message.addButton(TRASH_SOURCE, QMessageBox.ButtonRole.DestructiveRole)
@@ -12664,60 +12725,34 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             return "source"
         return None
 
-    def _remove_images_from_library_with_undo(
-        self,
-        images: list[ImageItem],
-        *,
-        undo_label: str,
-        snapshot: dict[str, object] | None = None,
-        source_backups: list[dict[str, object]] | None = None,
-        backup_dir: Path | None = None,
+    def _remove_images_from_library_with_undo(self, images: list[ImageItem], *, undo_label: str) -> int:
+        return self._move_images_to_recycle(images, move_source=False, label=undo_label)
+
+    def _move_images_to_recycle(
+        self, images: list[ImageItem], *, move_source: bool, label: str, keep_preview=None,
     ) -> int:
-        clean_images = [image for image in images if image.id > 0]
-        if not clean_images:
+        if not images:
             return 0
-        image_ids = [image.id for image in clean_images]
-        undo_snapshot = snapshot or self.store.snapshot_images_for_restore(image_ids)
+        batch_id = uuid.uuid4().hex
         try:
-            self._register_removal_undo(
-                image_ids=image_ids, snapshot=undo_snapshot,
-                source_backups=source_backups or [], backup_dir=backup_dir, label=undo_label,
-            )
-        except Exception as exc:
-            failures = []
-            for backup in source_backups or []:
-                target = Path(str(backup['original_path']))
-                if not target.exists():
-                    try:
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(str(backup['backup_path']), target)
-                    except OSError as error:
-                        failures.append(f'{target.name}: {error}')
-            detail = '\n'.join(failures[:6])
-            QMessageBox.warning(self, '未删除图片', f'无法保存回收记录，未移除图库信息：{exc}'
-                                + ('\n源文件还原失败，备份仍保留：\n' + detail if detail else ''))
+            result = self.recycle_bin.move(images, move_source=move_source, batch_id=batch_id)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            QMessageBox.warning(self, "无法移入回收站", str(exc))
             return 0
-        try:
-            self.store.remove_images_from_library(image_ids)
-        except Exception as exc:
-            failures = []
-            for backup in source_backups or []:
-                target = Path(str(backup['original_path']))
-                if not target.exists():
-                    try:
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(str(backup['backup_path']), target)
-                    except OSError as error:
-                        failures.append(f'{target.name}: {error}')
-            detail = '\n'.join(failures[:6])
-            QMessageBox.warning(self, '未完成移除', f'图库信息未移除：{exc}\n回收记录与源文件备份仍保留。' + ('\n' + detail if detail else ''))
-            return 0
-        self._remove_images_from_duplicate_result_state(set(image_ids))
-        self._invalidate_near_duplicate_hash_cache()
-        self.vector_index.invalidate()
-        self.selected_image = None
-        self._refresh_after_library_removal()
-        return len(image_ids)
+        if result.image_ids:
+            self._set_recycle_undo(batch_id, len(result.image_ids))
+            self._remove_images_from_duplicate_result_state(set(result.image_ids))
+            for preview in tuple(self._preview_dialogs):
+                if preview is not keep_preview and any(image.id in result.image_ids for image in preview.images):
+                    preview.close()
+            self.vector_index.invalidate()
+            self.selected_image = None
+            self._refresh_after_library_removal()
+            self._record_operation_history(f"{label}：移入回收站 {len(result.image_ids)} 项")
+            self.statusBar().showMessage(f"已移入回收站 {len(result.image_ids)} 项")
+        if result.errors:
+            self._show_recycle_issues("移入回收站", result.errors)
+        return len(result.image_ids)
 
     def _remove_images_from_duplicate_result_state(self, removed_ids: set[int]) -> None:
         if not removed_ids:
@@ -12745,110 +12780,92 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self._duplicate_results_dialog.remove_image_ids(removed_ids)
 
     def _delete_source_files_with_undo(self, images: list[ImageItem]) -> None:
-        image_ids = [image.id for image in images]
-        snapshot = self.store.snapshot_images_for_restore(image_ids)
-        backup_dir = self.paths.data_dir / "undo-removal" / uuid.uuid4().hex
-        deleted_ids: list[int] = []
-        source_backups: list[dict[str, object]] = []
-        failures: list[str] = []
+        self._move_images_to_recycle(images, move_source=True, label="删除源文件")
 
-        for image in images:
-            path = Path(image.file_path)
-            if image.is_missing or not path.exists():
-                deleted_ids.append(image.id)
-                continue
-            if not path.is_file():
-                failures.append(f"{image.file_name}: 不是普通文件")
-                continue
-            backup_path = backup_dir / f"{image.id}-{self._safe_import_filename(path.name)}"
-            try:
-                backup_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(path, backup_path)
-            except Exception as exc:
-                failures.append(f"{image.file_name}: 无法建立撤销备份：{exc}")
-                continue
-            ok, error = self._move_source_file_to_trash(path)
-            if ok:
-                deleted_ids.append(image.id)
-                source_backups.append(
-                    {
-                        "image_id": image.id,
-                        "original_path": str(path),
-                        "backup_path": str(backup_path),
-                    }
-                )
-            else:
-                backup_path.unlink(missing_ok=True)
-                failures.append(f"{image.file_name}: {error or '删除失败'}")
+    def _in_recycle_bin(self) -> bool:
+        return hasattr(self, "recycle_page") and self.center_result_stack.currentWidget() is self.recycle_page
 
-        if deleted_ids:
-            deleted_images = [image for image in images if image.id in set(deleted_ids)]
-            removed = self._remove_images_from_library_with_undo(
-                deleted_images,
-                undo_label=f"删除源文件 {len(deleted_ids)} 个",
-                snapshot=snapshot,
-                source_backups=source_backups,
-                backup_dir=backup_dir,
-            )
-            if not removed:
-                return
-        elif backup_dir.exists():
-            shutil.rmtree(backup_dir, ignore_errors=True)
+    def _show_recycle_bin(self) -> None:
+        if not self._in_recycle_bin():
+            self.semantic_search_revision += 1
+            self.search_button.setEnabled(True)
+            self._show_gallery_view()
+            self.selected_image = None
+            self.center_result_stack.setCurrentWidget(self.recycle_page)
+        self._refresh_recycle_wall()
+        if self.recycle_page.grid.isVisible():
+            self.recycle_page.grid.setFocus()
 
-        if failures:
-            preview = "\n".join(failures[:6])
-            if len(failures) > 6:
-                preview += f"\n……另有 {len(failures) - 6} 个失败"
-            QMessageBox.warning(
-                self,
-                "部分图片删除失败",
-                f"已删除并移除索引 {len(deleted_ids)} 个；失败 {len(failures)} 个。\n\n{preview}",
-            )
-        if deleted_ids:
-            self.statusBar().showMessage(
-                f"已删除源文件并移除索引 {len(deleted_ids)} 个；失败 {len(failures)} 个。按 Cmd+Z 可撤销"
-            )
-            self._record_operation_history(
-                f"删除源文件并移除索引 {len(deleted_ids)} 个，失败 {len(failures)} 个，可 Cmd+Z 撤销"
-            )
+    def _sync_recycle_view(self, _index: int) -> None:
+        in_recycle_bin = self._in_recycle_bin()
+        in_mcp_results = self._in_mcp_results()
+        self.library_footer.setVisible(not (in_recycle_bin or in_mcp_results))
+        if in_recycle_bin or in_mcp_results:
+            self.filter_panel.hide()
+            if in_recycle_bin:
+                self.load_more_button.hide()
         else:
-            self.statusBar().showMessage(f"没有删除源文件；失败 {len(failures)} 个")
+            item = self.collection_tree.currentItem()
+            if item is not None and item.data(0, COLLECTION_VIRTUAL_FILTER_ROLE) == RECYCLE_BIN_KEY:
+                blocked = self.collection_tree.blockSignals(True)
+                self.collection_tree.setCurrentItem(self.collection_tree.topLevelItem(0))
+                self.collection_tree.blockSignals(blocked)
+        self._enforce_fixed_sidebar_widths()
 
-    @staticmethod
-    def _move_source_file_to_trash(path: Path) -> tuple[bool, str]:
-        try:
-            result = QFile.moveToTrash(str(path))
-            if isinstance(result, tuple):
-                moved = bool(result[0])
-            else:
-                moved = bool(result)
-            if moved:
-                return True, ""
-        except Exception as exc:
-            return False, str(exc)
-        return False, "无法移到废纸篓"
+    def _in_mcp_results(self) -> bool:
+        return (hasattr(self, "library_mcp")
+                and self.center_result_stack.currentWidget() is self.library_mcp.results_page)
 
-    def _register_removal_undo(
-        self,
-        *,
-        image_ids: list[int],
-        snapshot: dict[str, object],
-        source_backups: list[dict[str, object]],
-        backup_dir: Path | None,
-        label: str,
-    ) -> None:
-        payload = {
-            "image_ids": list(image_ids),
-            "snapshot": snapshot,
-            "source_backups": list(source_backups),
-            "backup_dir": str(backup_dir) if backup_dir is not None else "",
-            "label": label,
-            "context": (self.current_creative_project_id, self.current_temp_project_id),
-        }
-        self.removal_recovery.archive.save(payload)
-        self._last_removal_undo = payload
-        if hasattr(self, "undo_removal_action"):
-            self.undo_removal_action.setEnabled(True)
+    def _in_conversation_results(self) -> bool:
+        return self._in_mcp_results() and self.library_mcp.results_page.from_conversation
+
+    def _refresh_recycle_wall(self) -> None:
+        self.recycle_page.set_language(self.current_language)
+        self.recycle_page.set_images(self.store.trash_images_for_display())
+
+    def _set_recycle_undo(self, batch: str, count: int) -> None:
+        if count:
+            self._trash_undo_context = (batch, self.current_creative_project_id, self.current_temp_project_id)
+            self._refresh_removal_undo_action()
+
+    def _refresh_removal_undo_action(self) -> None:
+        self.undo_removal_action.setEnabled(self._last_removal_undo is not None or self.store.count_trash() > 0)
+
+    def _show_recycle_issues(self, action: str, errors: list[str]) -> None:
+        detail = "\n".join(errors[:6])
+        if len(errors) > 6:
+            detail += f"\n另有 {len(errors) - 6} 项"
+        QMessageBox.warning(self, action, f"{len(errors)} 项需要处理。\n\n{detail}")
+
+    def _restore_recycle_images(self, image_ids: list[int]) -> None:
+        result = self.recycle_bin.restore(image_ids)
+        if result.image_ids:
+            self.vector_index.invalidate()
+            self._restore_duplicate_results_after_undo(set(result.image_ids))
+            self._refresh_after_library_removal()
+        self._refresh_removal_undo_action()
+        self.statusBar().showMessage(f"已放回原处 {len(result.image_ids)} 项")
+        if result.errors:
+            self._show_recycle_issues("放回原处", result.errors)
+
+    def _purge_recycle_images(self, image_ids: list[int]) -> None:
+        if not image_ids or not self._in_recycle_bin():
+            return
+        answer = QMessageBox.question(
+            self, "永久删除",
+            f"永久删除回收站中的 {len(image_ids)} 项？回收副本和图库记录将被删除，无法撤销。"
+            "只移除过索引的项目会保留原路径上的源文件。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        result = self.recycle_bin.purge(image_ids)
+        self._refresh_collections()
+        self._refresh_recycle_wall()
+        self._refresh_removal_undo_action()
+        self.statusBar().showMessage(f"已永久删除 {len(result.image_ids)} 项")
+        if result.errors:
+            self._show_recycle_issues("永久删除", result.errors)
 
     def _clear_last_removal_undo(self, *, cleanup_backups: bool) -> None:
         undo = self._last_removal_undo
@@ -12861,6 +12878,16 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self.undo_removal_action.setEnabled(False)
 
     def _undo_last_library_removal(self, *, from_archive=False) -> None:
+        if not from_archive:
+            latest = self.store.latest_trash_batch()
+            if latest is not None:
+                context = self._trash_undo_context
+                if context is not None and context[0] == latest[0] and not self._in_recycle_bin():
+                    if context[1:] != (self.current_creative_project_id, self.current_temp_project_id):
+                        self.statusBar().showMessage("请返回执行删除的项目，或在回收站选择放回原处")
+                        return
+                self._restore_recycle_images(latest[1])
+                return
         undo = self._last_removal_undo
         if undo is None:
             self.statusBar().showMessage("没有可撤销的删除/移除操作")
@@ -12934,6 +12961,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                 "撤销不完整",
                 f"已恢复索引 {restored} 个；失败 {len(failures)} 个。\n\n" + "\n".join(failures[:6]),
             )
+        self._refresh_removal_undo_action()
         self._record_operation_history(f"撤销删除/移除：恢复 {restored} 个项目")
         self.statusBar().showMessage(f"已撤销：恢复 {restored} 个项目")
 
@@ -12956,6 +12984,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self.current_duplicate_images, self.current_duplicate_badges = self._duplicate_groups_grid_payload(groups)
 
     def _refresh_after_library_removal(self) -> None:
+        self.semantic_search_revision += 1
+        self.search_button.setEnabled(True)
         self._invalidate_near_duplicate_hash_cache()
         self._invalidate_creative_node_direct_image_cache()
         self._refresh_folders()
@@ -12965,8 +12995,17 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         if self.current_creative_project_id is not None:
             self._refresh_creative_node_tree(select_node_id=self.current_creative_node_id, save_current_editor=False)
             self.creative_workspace.refresh()
-        self._refresh_current_results_for_filters()
+            if self._current_board_node_id is not None:
+                self._show_creative_board_for_node(self._current_board_node_id)
+        if self.current_result_mode == "temp_project" and self.current_temp_project_id is not None and not self._in_recycle_bin():
+            if self._current_board_temp_project_id is not None:
+                self._show_temporary_project_board(self.current_temp_project_id)
+            else:
+                self._load_temporary_project(self.current_temp_project_id)
+        else:
+            self._refresh_current_results_for_filters()
         self._refresh_embedding_stats()
+        self._refresh_ai_vision_stats()
         self._refresh_temp_project_save_button()
 
     def _batch_rebuild_thumbnails(self) -> None:
@@ -13581,10 +13620,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         badges = {image.id: ["重复组"] for image in images}
         self._show_duplicate_images(images, badges_by_image_id=badges)
 
-    def _compare_selected_images(self) -> None:
-        images = (self.store.images_by_ids(self.project_board_view.selected_image_ids())
-                  if self.center_result_stack.currentWidget() is self.project_board_view
-                  else self._selected_grid_images())
+    def _compare_selected_images(self, images: list[ImageItem] | None = None) -> None:
+        if images is None:
+            images = self._selected_grid_images()
         if len(images) < 2:
             self.statusBar().showMessage("至少选择 2 张图片才能对比")
             return
@@ -13800,8 +13838,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         if progress.status == "idle":
             return
         self._queue_ai_vision_stats_refresh()
-        if progress.status in {"ready", "failed", "stale", "pending"}:
-            self._refresh_virtual_collection_counts()
         if progress.image_id is None:
             self.statusBar().showMessage(progress.message)
         else:
@@ -13925,10 +13961,10 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                 self._set_color_result_status(images)
                 self._update_color_search_diagnostics(images)
             elif kind == "search_chain_done":
-                revision, filters, result = payload
+                revision, filters, result, search_return = payload
                 if revision == self.semantic_search_revision:
                     self.search_button.setEnabled(True)
-                    self._handle_search_chain_done(filters=filters, result=result)
+                    self._handle_search_chain_done(filters=filters, result=result, search_return=search_return)
                 self._run_pending_score_threshold_recompute()
             elif kind == "search_chain_error":
                 revision, message = payload
@@ -13996,16 +14032,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                 node_id, exc = payload
                 self._handle_creative_node_note_error(node_id, exc)
             elif kind == "creative_project_seed_done":
-                if isinstance(payload, tuple) and len(payload) == 3:
-                    seed, model_name, target_project_id = payload
-                else:
-                    seed, model_name = payload
-                    target_project_id = None
-                self._handle_creative_project_seed_done(
-                    seed,
-                    str(model_name),
-                    int(target_project_id) if target_project_id is not None else None,
-                )
+                self._handle_creative_project_seed_done(*payload)
             elif kind == "creative_project_seed_error":
                 self._handle_creative_project_seed_error(payload)
             elif kind == "initial_creative_drafts_done":
@@ -14060,6 +14087,14 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                 self._create_reference_group_projects(payload, confirm=True)
             elif kind == "self_check_done":
                 self._handle_self_check_done(payload)
+            elif kind == 'web_hd_restored':
+                self._web_hd_restoring = False
+                image, error = payload
+                if error:
+                    self.statusBar().showMessage('恢复原图失败：' + error, 8000)
+                else:
+                    self.image_upscaler.media_changed(image)
+                    self.statusBar().showMessage('已恢复高清替换之前的原图。', 6000)
             elif kind == "path_remap_done":
                 self._handle_path_remap_done(payload)
             elif kind == "performance_done":
@@ -14509,17 +14544,17 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._expand_folder_tree_parents(self.folder_tree.currentItem())
         self.folder_tree.blockSignals(False)
 
-    def _refresh_collections(self, select_collection_id: int | None = None) -> None:
+    def _refresh_collections(self, select_collection_id: int | None = None, *, preserve_selection: bool = True) -> None:
         self._collection_image_counts_status_cache = None
         self._result_status_counts_cache = None
         self._image_collection_paths_cache.clear()
         current = select_collection_id
         current_virtual_filter = self.current_virtual_filter
-        if current is None:
-            current = self._selected_collection_id()
-        else:
+        if current is not None:
             current_virtual_filter = None
             self.current_virtual_filter = None
+        elif preserve_selection:
+            current = self._selected_collection_id()
         expanded_ids = self._expanded_collection_ids(self.collection_tree)
         self.collection_tree.blockSignals(True)
         self.collection_tree.clear()
@@ -14580,6 +14615,10 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.collection_tree.addTopLevelItem(uncategorized_item)
         if current_virtual_filter == "uncategorized":
             selected_item = uncategorized_item
+        trash_item = self._make_virtual_collection_tree_item(RECYCLE_BIN_KEY, self.store.count_trash())
+        self.collection_tree.addTopLevelItem(trash_item)
+        if self._in_recycle_bin() and select_collection_id is None:
+            selected_item = trash_item
 
         if selected_item is not None or current_virtual_filter is None:
             self.collection_tree.setCurrentItem(selected_item or all_item)
@@ -14612,6 +14651,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
 
     def _refresh_virtual_collection_counts(self) -> None:
         counts = self.store.virtual_image_filter_counts()
+        self._index_virtual_counts = counts
         self._refresh_collection_virtual_filter_entry(counts)
         self._refresh_tag_virtual_filter_entry(counts)
         self._refresh_ai_vision_virtual_filter_entry(counts)
@@ -14620,13 +14660,15 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
 
     def _make_virtual_collection_tree_item(self, virtual_filter: str, count: int) -> QTreeWidgetItem:
         label = self._virtual_filter_label(virtual_filter)
+        if virtual_filter == RECYCLE_BIN_KEY:
+            label = "Recycle Bin" if self.current_language == "en" else "回收站"
         item = QTreeWidgetItem([label, str(count)])
         item.setData(0, Qt.ItemDataRole.UserRole, None)
         item.setData(0, Qt.ItemDataRole.UserRole + 1, None)
         item.setData(0, COLLECTION_VIRTUAL_FILTER_ROLE, virtual_filter)
         item.setData(0, COLLECTION_SEARCH_EXCLUDED_DIRECT_ROLE, False)
         item.setData(0, COLLECTION_SEARCH_EXCLUDED_MATCH_ROLE, None)
-        item.setToolTip(0, self._virtual_filter_help(virtual_filter))
+        item.setToolTip(0, label if virtual_filter == RECYCLE_BIN_KEY else self._virtual_filter_help(virtual_filter))
         item.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         for column in range(item.columnCount()):
             set_item_theme(item, background="raised", column=column)
@@ -14641,7 +14683,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             for index in range(self.collection_tree.topLevelItemCount()):
                 item = self.collection_tree.topLevelItem(index)
                 virtual_filter = item.data(0, COLLECTION_VIRTUAL_FILTER_ROLE)
-                if virtual_filter:
+                if virtual_filter and virtual_filter != RECYCLE_BIN_KEY:
                     item.setText(1, str(counts.get(str(virtual_filter), 0)))
                     if self.current_virtual_filter == str(virtual_filter):
                         self.collection_tree.setCurrentItem(item)
@@ -14876,8 +14918,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                     self._apply_tags_from_payload([])
                     self.filter_workflow.set_plan(FilterPlan())
                     self.grid_view.select_image_ids([])
-                self.filter_workflow.history.clear()
-                self.filter_panel.undo_button.setEnabled(False)
+                self.filter_workflow.clear_history()
                 self._clear_search(restore_duplicate_dialog=not reset_library)
             self._refresh_creative_template_preview_tree()
             self._sync_creative_node_panel()
@@ -15217,7 +15258,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         if hasattr(self, "creative_content_tabs"):
             self.creative_content_tabs.setEnabled(has_node)
         self._sync_creative_completion_actions(node, busy=creative_generation_busy)
-        self.generate_all_creative_nodes_button.setEnabled(has_node and not creative_generation_busy)
+        self.generate_all_creative_nodes_button.setEnabled(project is not None and not creative_generation_busy)
         self.creative_new_project_button.setEnabled(
             not creative_generation_busy
         )
@@ -15286,9 +15327,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.statusBar().showMessage(f"已新建创作项目：{title} / {template.label}")
 
     def _generate_ai_creative_project(self) -> None:
-        if self._creative_all_nodes_in_progress:
-            return
-        self._generate_creative_project_seed_then_all_nodes()
+        self._generate_creative_project_seed()
 
     def _create_creative_project_from_seed(
         self,
@@ -15391,6 +15430,11 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             f"删除节点“{node.title}”及其子节点？\n这只删除项目链接，不会删除图库图片。",
         )
         if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self._flush_board_layout_writes()
+        except (OSError, TimeoutError) as exc:
+            QMessageBox.warning(self, "看板尚未保存", str(exc))
             return
         snapshot = self._creative_node_subtree_snapshot(node.id)
         parent_id = node.parent_id
@@ -15975,11 +16019,10 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         creative_generation_busy = self._creative_all_nodes_in_progress or self._creative_node_note_in_progress
         has_node = self._current_creative_node() is not None and self.current_creative_project_id is not None
         node = self._current_creative_node()
-        locked = bool(node and hasattr(self, "creative_workspace") and self.creative_workspace.store.node(node.id)["locked"])
         if hasattr(self, "creative_content_tabs"):
             self.creative_content_tabs.setEnabled(has_node)
         self._sync_creative_completion_actions(node, busy=creative_generation_busy)
-        self.generate_all_creative_nodes_button.setEnabled(has_node and not creative_generation_busy)
+        self.generate_all_creative_nodes_button.setEnabled(self.current_creative_project_id is not None and not creative_generation_busy)
         self.creative_new_project_button.setEnabled(not creative_generation_busy)
         self.creative_template_combo.setEnabled(not creative_generation_busy)
         self.creative_ai_project_button.setEnabled(not creative_generation_busy)
@@ -16139,7 +16182,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                 self._generate_creative_children_for_selected_node(completion_mode=mode)
 
     def _generate_all_creative_node_notes(self) -> None:
-        if self._creative_all_nodes_in_progress:
+        if self._creative_all_nodes_in_progress or self._creative_node_note_in_progress:
             return
         if self.current_creative_project_id is not None and self.current_creative_node_id is not None:
             if self._pending_creative_node_detail_id is not None:
@@ -16155,7 +16198,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             brief = self.creative_brief_input.toPlainText().strip()
             extra = self.creative_extra_input.toPlainText().strip()
             if not brief and not extra:
-                self._generate_creative_project_seed_then_all_nodes()
+                self._generate_creative_project_seed()
                 return
             title = brief[:32].strip() or "新创作项目"
             project_id = self._create_creative_project_from_seed(
@@ -16168,7 +16211,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             extra = self.creative_extra_input.toPlainText().strip()
             project_brief = (project.brief or "").strip()
             if not brief and not extra and not project_brief:
-                self._generate_creative_project_seed_then_all_nodes(project.id)
+                self._generate_creative_project_seed(project.id)
                 return
             project_id = project.id
         self._generate_all_creative_node_notes_for_project(project_id)
@@ -16177,27 +16220,43 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._creative_all_nodes_in_progress = busy
         self._set_creative_node_completion_busy(busy, status or ("AI 正在补全节点..." if busy else ""))
 
-    def _generate_creative_project_seed_then_all_nodes(self, target_project_id: int | None = None) -> None:
-        template_id = str(self.creative_template_combo.currentData() or "story")
+    def _generate_creative_project_seed(
+        self,
+        target_project_id: int | None = None,
+        *,
+        theme_inputs: tuple[str, str, str] | None = None,
+    ) -> None:
+        if self._creative_all_nodes_in_progress or self._creative_node_note_in_progress or self.task_control.current:
+            return
+        template_id, brief_hint, extra_hint = theme_inputs or (str(self.creative_template_combo.currentData() or "story"), "", "")
         template = creative_template_by_id(template_id)
+        outline = self._template_outline_text(template.root)
+        language = self.current_language
         provider = self._make_llm_provider()
-        self._set_creative_all_nodes_busy(True, "正在生成创作项目测试题...")
+        task = self.task_control.begin(
+            "AI · 生成创作主题",
+            lambda: self._generate_creative_project_seed(target_project_id, theme_inputs=theme_inputs),
+        )
+        self.task_control.bind(task, provider)
+        self._set_creative_all_nodes_busy(True, "正在生成创作主题…")
 
         def run() -> None:
             try:
                 seed, model_name = provider.generate_creative_project_seed(
                     template_label=template.label,
-                    template_outline=self._template_outline_text(template.root),
-                    language=self.current_language,
+                    template_outline=outline,
+                    language=language,
+                    brief_hint=brief_hint,
+                    extra_hint=extra_hint,
                 )
-                self.events.put(("creative_project_seed_done", (seed, model_name, target_project_id)))
+                task.emit("creative_project_seed_done", (seed, model_name, target_project_id, theme_inputs))
             except Exception as exc:
-                self.events.put(("creative_project_seed_error", exc))
+                task.emit("creative_project_seed_error", exc)
 
         self._start_background_task(
             run,
             name="creative-project-seed",
-            on_rejected=lambda: self._set_creative_all_nodes_busy(False),
+            on_rejected=self.task_control.cancel,
         )
 
     def _handle_creative_project_seed_done(
@@ -16205,6 +16264,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         seed: object,
         model_name: str,
         target_project_id: int | None = None,
+        theme_inputs: tuple[str, str, str] | None = None,
     ) -> None:
         title = str(getattr(seed, "title", "")).strip()
         brief = str(getattr(seed, "brief", "")).strip()
@@ -16213,7 +16273,27 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self._set_creative_all_nodes_busy(False)
             self.statusBar().showMessage("AI没有返回可用创作主题")
             return
-        if target_project_id is not None and self.store.get_creative_project(target_project_id) is not None:
+        if theme_inputs is not None:
+            flow = self.creative_flow
+            if (self.current_creative_project_id is not None or self.center_result_stack.currentWidget() is not flow.home
+                    or flow.theme_inputs() != theme_inputs):
+                self._set_creative_all_nodes_busy(False, "新建项目页面已改变，未应用这次主题。")
+                return
+            template_id, brief_hint, extra_hint = theme_inputs
+            if brief_hint and brief_hint not in brief:
+                brief = f"{brief_hint}\n\n{brief}"
+            self.creative_template_combo.setCurrentIndex(self.creative_template_combo.findData(template_id))
+            self._create_creative_project_from_seed(
+                title=title, brief=brief, extra=extra_hint or extra, model_name=model_name,
+            )
+            self._set_creative_all_nodes_busy(False)
+            flow.show_overview()
+            self.statusBar().showMessage("已生成主题，可手动编辑或批量补全项目节点。")
+            return
+        if target_project_id is not None:
+            if self.store.get_creative_project(target_project_id) is None:
+                self._set_creative_all_nodes_busy(False, "原项目已不存在，未应用这次主题。")
+                return
             project_id = target_project_id
             self.store.update_creative_project_details(
                 project_id,
@@ -16260,7 +16340,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
 
     def _handle_creative_project_seed_error(self, exc: Exception) -> None:
         self._set_creative_all_nodes_busy(False)
-        QMessageBox.warning(self, "Eidory", f"生成创作项目测试题失败：{exc}")
+        QMessageBox.warning(self, "Eidory", f"生成创作主题失败：{exc}")
 
     def _generate_all_creative_node_notes_for_project(self, project_id: int) -> None:
         project = self.store.get_creative_project(project_id)
@@ -16632,12 +16712,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             total=max(1, total),
         )
 
-    def _handle_creative_all_node_notes_error(self, project_id: int, exc: Exception) -> None:
-        if self.current_creative_project_id == project_id:
-            self._set_creative_all_nodes_busy(False)
-        else:
-            self._creative_all_nodes_in_progress = False
-            self._sync_creative_node_panel()
+    def _handle_creative_all_node_notes_error(self, _project_id: int, exc: Exception) -> None:
+        self._set_creative_all_nodes_busy(False)
         QMessageBox.warning(self, "Eidory", f"补全所有节点信息失败：{exc}")
 
     @staticmethod
@@ -16916,7 +16992,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             ])
         self.search_diagnostics_label.setText("搜索诊断：" + "，".join(parts))
 
-    @undoable("收集参考")
     def _save_selection_to_current_creative_node(self) -> None:
         node = self._current_creative_node()
         if node is None:
@@ -16933,33 +17008,44 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         query = query_text.strip() or node.search_query or node.title
         if hasattr(self, 'creative_flow') and self.creative_flow.is_document_search():
             query = '；'.join(self.creative_workspace.active_search_names)
+        self._save_images_to_creative_node(node, selected_images, query)
+
+    def _save_images_to_creative_node(
+        self, node: CreativeNodeItem, images: Sequence[ImageItem], query: str,
+    ) -> None:
+        in_project = self.current_creative_project_id == node.project_id
         previous_ids = set(self.store.creative_node_image_ids(node.id, include_descendants=False))
-        changed = self.store.add_images_to_creative_node(
-            node.id,
-            [image.id for image in selected_images],
-            intent_label=node.title,
-            intent_query=query,
-        )
-        self._expand_project_sidebar_section("creative")
-        self._refresh_creative_projects(select_project_id=node.project_id)
-        if self.current_result_mode == "creative_node":
-            self.current_creative_node_badges = self._creative_node_search_badges(
-                self.current_creative_node_images,
-                node=node,
-                project_badges=self.store.creative_node_image_badges(
-                    node.project_id,
-                    image_ids=[image.id for image in self.current_creative_node_images],
-                ),
+        new_ids = [image.id for image in images if image.id not in previous_ids]
+        image_ids = [image.id for image in images] if in_project else new_ids
+        if not image_ids:
+            self.statusBar().showMessage(f"所选图片已在节点“{node.title}”中")
+            return
+        with self.edit_history.record("收集参考", project_id=node.project_id):
+            changed = self.store.add_images_to_creative_node(
+                node.id, image_ids, intent_label=node.title, intent_query=query,
             )
-            self.grid_view.set_images(
-                self.current_creative_node_filtered_images,
-                badges_by_image_id=self.current_creative_node_badges,
-            )
-        if changed:
-            self._refresh_after_creative_node_images_changed(node)
-        self._refresh_creative_selection_panel(selected_images)
-        if changed:
-            self.workspace_chrome.record_collection(node, [image.id for image in selected_images if image.id not in previous_ids])
+            if in_project:
+                self._expand_project_sidebar_section("creative")
+                self._refresh_creative_projects(select_project_id=node.project_id)
+                if self.current_result_mode == "creative_node":
+                    self.current_creative_node_badges = self._creative_node_search_badges(
+                        self.current_creative_node_images,
+                        node=node,
+                        project_badges=self.store.creative_node_image_badges(
+                            node.project_id,
+                            image_ids=[image.id for image in self.current_creative_node_images],
+                        ),
+                    )
+                    self.grid_view.set_images(
+                        self.current_creative_node_filtered_images,
+                        badges_by_image_id=self.current_creative_node_badges,
+                    )
+            if changed:
+                self._refresh_after_creative_node_images_changed(node)
+            if in_project:
+                self._refresh_creative_selection_panel(images)
+                if changed:
+                    self.workspace_chrome.record_collection(node, new_ids)
         self.statusBar().showMessage(f"已存入 {changed} 张到节点“{node.title}”")
 
     def _refresh_after_creative_node_images_changed(self, node: CreativeNodeItem) -> None:
@@ -17185,8 +17271,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self.workspace_chrome.board_tools.refresh()
         self.board_pin_button.setChecked(self._board_window_pinned)
         self._refresh_board_local_display_button_state()
-        if hasattr(self, "board_focus_shortcut"):
-            self.board_focus_shortcut.setEnabled(True)
         self.shuffle_results_button.setVisible(not visible)
         self.thumbnail_size_label.setVisible(not visible)
         self.thumbnail_size_slider.setVisible(not visible)
@@ -17200,9 +17284,34 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
 
     def _save_current_creative_board_layout(self) -> None:
         if self._save_current_board_layout_if_needed(force=True):
-            self.statusBar().showMessage("看板布局已保存")
+            self._board_save_explicit = True
+            self.statusBar().showMessage("正在保存看板布局…")
         else:
             self.statusBar().showMessage("当前没有可保存的看板布局")
+
+    def _check_board_layout_save(self) -> None:
+        busy, error = self._board_writer.status()
+        if busy:
+            return
+        self._board_save_watch.stop()
+        explicit, self._board_save_explicit = self._board_save_explicit, False
+        closing, self._board_close_waiting = self._board_close_waiting, False
+        if error:
+            self._record_error(f"看板布局保存失败：{error}")
+            self.statusBar().showMessage("看板布局尚未保存，请重试。")
+        elif explicit:
+            self.statusBar().showMessage("看板布局已保存")
+        if closing:
+            self.setEnabled(True)
+            if not error:
+                self.close()
+            else:
+                self._board_close_confirmed = False
+                QMessageBox.warning(self, "看板尚未保存", f"{error}\n请稍后再次退出，软件会重试保存。")
+
+    def _flush_board_layout_writes(self) -> None:
+        self._save_current_board_layout_if_needed()
+        self._board_writer.flush()
 
     def _mark_current_board_layout_dirty(self) -> None:
         if not hasattr(self, "center_result_stack"):
@@ -17327,8 +17436,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                     for widget in self._board_focus_chrome_widgets()
                 }
             self._board_focus_mode = True
-            if hasattr(self, "board_focus_shortcut"):
-                self.board_focus_shortcut.setEnabled(True)
             if is_board_view:
                 self._hide_board_focus_chrome_widgets()
             self.root_splitter.widget(0).hide()
@@ -17347,8 +17454,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             widget.setVisible(was_visible)
         self._board_focus_widget_visibility.clear()
         self._enforce_fixed_sidebar_widths()
-        if hasattr(self, "board_focus_shortcut"):
-            self.board_focus_shortcut.setEnabled(True)
         if self.center_result_stack.currentWidget() is self.project_board_view:
             self.project_board_view.setFocus(Qt.FocusReason.ShortcutFocusReason)
             QTimer.singleShot(0, self.project_board_view.fit_all_images)
@@ -17873,7 +17978,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         return payload if isinstance(payload, dict) else None
 
     def _creative_node_board_layout_payload(self, node_id: int) -> dict[str, object] | None:
-        payload_json = self.store.get_creative_node_board_layout(node_id)
+        payload_json = self._board_writer.latest(("node", node_id)) or self.store.get_creative_node_board_layout(node_id)
         if not payload_json:
             return None
         try:
@@ -17883,7 +17988,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         return payload if isinstance(payload, dict) else None
 
     def _temporary_project_board_layout_payload(self, project_id: int) -> dict[str, object] | None:
-        payload_json = self.store.get_temporary_project_board_layout(project_id)
+        payload_json = self._board_writer.latest(("temporary", project_id)) or self.store.get_temporary_project_board_layout(project_id)
         if not payload_json:
             return None
         try:
@@ -17902,40 +18007,24 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         if not force and not self._board_layout_dirty:
             return False
         if self._current_board_temp_project_id is not None:
-            payload = self._merged_board_layout_payload(
-                self.project_board_view.layout_payload(),
-                self._temporary_project_board_layout_payload(self._current_board_temp_project_id),
-            )
-            self.store.save_temporary_project_board_layout(
-                self._current_board_temp_project_id,
-                json.dumps(payload, ensure_ascii=False, sort_keys=True),
-            )
-            self._mark_current_board_layout_clean()
-            return True
-        if self._current_board_node_id is not None:
-            payload = self._merged_board_layout_payload(
-                self.project_board_view.layout_payload(),
-                self._creative_node_board_layout_payload(self._current_board_node_id),
-            )
-            self.store.save_creative_node_board_layout(
-                self._current_board_node_id,
-                json.dumps(payload, ensure_ascii=False, sort_keys=True),
-            )
-            self._mark_current_board_layout_clean()
-            return True
-        return False
+            key = ("temporary", self._current_board_temp_project_id)
+        elif self._current_board_node_id is not None:
+            key = ("node", self._current_board_node_id)
+        else:
+            return False
+        payload = self.project_board_view.layout_payload()
+        self._board_writer.submit(key, json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        self._mark_current_board_layout_clean()
+        if not self._board_save_watch.isActive():
+            self._board_save_watch.start()
+        return True
 
     @staticmethod
-    def _merged_board_layout_payload(
-        current_payload: dict[str, object],
-        _existing_payload: dict[str, object] | None,
-    ) -> dict[str, object]:
+    def _merged_board_layout_payload(current_payload, _existing_payload):
         current_items = current_payload.get("items")
         if not isinstance(current_items, dict):
             return current_payload
-        compact = dict(current_payload)
-        compact["items"] = dict(current_items)
-        return compact
+        return {**current_payload, "items": dict(current_items)}
 
     def _refresh_temporary_projects(
         self,
@@ -18170,6 +18259,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self._refresh_temporary_projects()
             self.statusBar().showMessage("该项目已不存在")
             return
+        if self.current_creative_project_id is not None:
+            self._load_creative_project(None)
         label = self._temporary_project_label(project)
         image_ids = self.store.temporary_project_image_ids(project_id)
         images = self.store.images_by_ids(image_ids)
@@ -18183,6 +18274,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.active_filter_index = None
         self.current_keyword_query = None
         self.current_semantic_query = None
+        self.filter_workflow.follow_sidebar()
+        self.filter_workflow.set_plan(FilterPlan())
         self.current_result_mode = "temp_project"
         self.current_temp_project_id = project_id
         self.current_search_result_set_project_id = project_id if project.kind == "search" else None
@@ -18293,6 +18386,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._set_board_toolbar_visible(True)
         suffix = f" ｜ {project.summary}" if project.summary else ""
         self._set_result_status(f"{label}看板：{project.name} ｜ {len(images)} 张{suffix}")
+        self.workspace_chrome.refresh()
         self.search_diagnostics_label.setText("搜索诊断：-")
 
     def _show_temporary_project_context_menu(self, position) -> None:
@@ -18628,8 +18722,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         search_excluded_direct: bool = False,
         search_excluded_match_id: int | None = None,
     ) -> QTreeWidgetItem:
-        display_name = f"{name} ⊘" if search_excluded_match_id is not None else name
-        item = QTreeWidgetItem([display_name, str(count)])
+        item = QTreeWidgetItem([name, str(count)])
         item.setData(0, Qt.ItemDataRole.UserRole, collection_id)
         item.setData(0, Qt.ItemDataRole.UserRole + 1, name)
         item.setData(0, COLLECTION_VIRTUAL_FILTER_ROLE, None)
@@ -18639,14 +18732,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         item.setToolTip(1, "已收录的可用文件数量（含子文件夹、同一记录只计一次）。右键可刷新文件夹数量。")
         self._apply_collection_tree_level_style(item, depth)
         if search_excluded_match_id is not None:
-            set_item_theme(item, foreground="marker", column=0)
-            item.setIcon(0, _folder_search_excluded_marker_icon())
-            item.setToolTip(
-                0,
-                f"{name}\n已排除出搜索结果"
-                if search_excluded_direct
-                else f"{name}\n已被上级文件夹排除出搜索结果",
-            )
+            status = "已排除出搜索结果" if search_excluded_direct else "已被上级文件夹排除出搜索结果"
+            item.setData(0, Qt.ItemDataRole.AccessibleDescriptionRole, status)
+            item.setToolTip(0, f"{name}\n{status}")
         item.setFlags(
             item.flags()
             | Qt.ItemFlag.ItemIsDragEnabled
@@ -18953,8 +19041,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         excluded_prefixes: Sequence[str] | None = None,
     ) -> QTreeWidgetItem:
         direct, matched_prefix = self._folder_search_exclusion_state(filter_path, excluded_prefixes or [])
-        display_label = f"{label} ⊘" if matched_prefix is not None else label
-        item = QTreeWidgetItem([display_label, str(count)])
+        item = QTreeWidgetItem([label, str(count)])
         item.setData(0, Qt.ItemDataRole.UserRole, scan_path)
         item.setData(0, Qt.ItemDataRole.UserRole + 1, folder_id)
         item.setData(0, Qt.ItemDataRole.UserRole + 2, filter_path)
@@ -18964,14 +19051,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         item.setData(1, FOLDER_SEARCH_EXCLUDED_MATCH_ROLE, matched_prefix)
         item.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         if matched_prefix is not None:
-            set_item_theme(item, foreground="marker", column=0)
-            item.setIcon(0, _folder_search_excluded_marker_icon())
-            item.setToolTip(
-                0,
-                f"{filter_path}\n已排除出搜索结果"
-                if direct
-                else f"{filter_path}\n已被上级文件夹排除出搜索结果：{matched_prefix}",
-            )
+            status = "已排除出搜索结果" if direct else f"已被上级文件夹排除出搜索结果：{matched_prefix}"
+            item.setData(0, Qt.ItemDataRole.AccessibleDescriptionRole, status)
+            item.setToolTip(0, f"{filter_path}\n{status}")
         else:
             item.setToolTip(0, filter_path)
         return item
@@ -19303,76 +19385,45 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             return "color"
         return "semantic" if self.semantic_mode_button.isChecked() else "keyword"
 
+    def _build_save_search_menu(self) -> None:
+        menu = self.save_search_menu
+        menu.clear()
+        self.saved_presets_menu.clear()
+        can_save = self.search_button.isEnabled() and not self.filter_panel.error
+        menu.addAction("保存筛选条件（下次重跑）…", self._save_current_view).setEnabled(can_save)
+        count = len(self.grid_view.images())
+        menu.addAction(
+            f"保存当前这批图片（{count} 张）…",
+            self._save_current_visible_results_as_search_result_set,
+        ).setEnabled(self._can_save_search_results())
+
+        presets = self.store.list_saved_views()
+        if presets:
+            menu.addSeparator()
+            load = self.saved_presets_menu
+            menu.addMenu(load)
+            for preset in presets:
+                action = load.addAction(preset.name, lambda _=False, pid=preset.id: self._load_saved_view(pid))
+                action.setCheckable(True)
+                action.setChecked(preset.id == self.current_saved_view_id)
+            if self.current_saved_view_id in {preset.id for preset in presets}:
+                menu.addAction("重命名当前预设…", self._rename_selected_saved_view)
+                menu.addAction("删除当前预设…", self._delete_selected_saved_view)
+
+    def _load_saved_view(self, preset_id: int) -> None:
+        self._refresh_saved_views(select_saved_view_id=preset_id)
+        self._apply_selected_saved_view()
+
     def _refresh_saved_views(self, select_saved_view_id: int | None = None) -> None:
-        current_id = select_saved_view_id
-        if current_id is None:
-            current_id = self._selected_saved_view_id()
-        saved_views = self.store.list_saved_views()
-        if current_id is not None and current_id not in {saved_view.id for saved_view in saved_views}:
-            current_id = None
-        self.saved_view_combo.blockSignals(True)
-        self.saved_view_combo.clear()
-        self.saved_view_combo.addItem("未选择预设", None)
-        self.saved_view_combo.addItem("保存当前筛选为预设", SAVED_VIEW_SAVE_ACTION)
-        if current_id is not None:
-            self.saved_view_combo.addItem("重命名当前预设", SAVED_VIEW_RENAME_ACTION)
-            self.saved_view_combo.addItem("删除当前预设", SAVED_VIEW_DELETE_ACTION)
-        selected_index = 0
-        for saved_view in saved_views:
-            self.saved_view_combo.addItem(saved_view.name, saved_view.id)
-            if current_id == saved_view.id:
-                selected_index = self.saved_view_combo.count() - 1
-        self.saved_view_combo.setCurrentIndex(selected_index)
-        selected_id = self.saved_view_combo.itemData(selected_index)
-        self.current_saved_view_id = selected_id if isinstance(selected_id, int) else None
-        self.saved_view_combo.blockSignals(False)
-        self._refresh_saved_view_buttons()
-
-    def _refresh_saved_view_buttons(self) -> None:
-        selected_id = self._selected_saved_view_id()
-        if selected_id is not None:
-            self.current_saved_view_id = selected_id
-        has_view = selected_id is not None
-        self.apply_view_button.setEnabled(has_view)
-        self.rename_view_button.setEnabled(has_view)
-        self.delete_view_button.setEnabled(has_view)
-
-    def _handle_saved_view_combo_activated(self, index: int = -1) -> None:
-        data = self.saved_view_combo.itemData(index)
-        if data == SAVED_VIEW_SAVE_ACTION:
-            previous_id = self.current_saved_view_id
-            saved_view_id = self._save_current_view()
-            if saved_view_id is None:
-                self._refresh_saved_views(select_saved_view_id=previous_id)
-            return
-        if data == SAVED_VIEW_RENAME_ACTION:
-            previous_id = self.current_saved_view_id
-            self._refresh_saved_views(select_saved_view_id=previous_id)
-            if previous_id is None:
-                self.statusBar().showMessage("请先选择一个筛选预设")
-                return
-            self._rename_selected_saved_view()
-            return
-        if data == SAVED_VIEW_DELETE_ACTION:
-            previous_id = self.current_saved_view_id
-            self._refresh_saved_views(select_saved_view_id=previous_id)
-            if previous_id is None:
-                self.statusBar().showMessage("请先选择一个筛选预设")
-                return
-            self._delete_selected_saved_view()
-            return
-        if self._selected_saved_view_id() is not None:
-            self._apply_selected_saved_view()
+        current_id = self.current_saved_view_id if select_saved_view_id is None else select_saved_view_id
+        saved = self.store.get_saved_view(current_id) if current_id is not None else None
+        self.current_saved_view_id = saved.id if saved is not None else None
+        self.save_search_button.setToolTip(
+            f"当前预设：{saved.name}" if saved is not None else "保存筛选条件或当前图片，也可载入已有预设"
+        )
 
     def _selected_saved_view_id(self) -> int | None:
-        if not hasattr(self, "saved_view_combo"):
-            return None
-        value = self.saved_view_combo.currentData()
-        if isinstance(value, int):
-            return value
-        if isinstance(value, str) and value.isdigit():
-            return int(value)
-        return None
+        return self.current_saved_view_id
 
     def _selected_saved_view(self):
         saved_view_id = self._selected_saved_view_id()
@@ -19384,6 +19435,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         return {
             "version": 2,
             "filter_plan": self.filter_workflow.plan().to_payload(),
+            "reference_scope": self.filter_workflow.reference_scope_payload(),
             "filter_scope": self.filter_workflow.serialized_scope(),
             "base_image_ids": sorted(self.current_chain_base_image_ids) if self.current_chain_base_image_ids is not None else None,
             "base_label": self.current_chain_base_label,
@@ -19412,7 +19464,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
     def _search_filter_from_payload(payload: object) -> SearchFilter | None:
         return search_filter_from_payload(payload)
 
-    def _apply_view_payload(self, payload: object) -> None:
+    def _apply_view_payload(self, payload: object, *, search_return: SearchReturnState | None = None) -> None:
         if not isinstance(payload, dict):
             QMessageBox.warning(self, "Eidory", "该筛选预设格式无效。")
             return
@@ -19482,6 +19534,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             ]
             self.active_filter_index = self._last_score_filter_index()
             self.filter_workflow.set_plan(restored_plan)
+            self.filter_workflow.restore_reference_scope(restored_plan, payload.get("reference_scope"))
             self.result_excluded_image_ids = {int(v) for v in payload.get("excluded_image_ids", []) if type(v) is int and v > 0}
             self.result_excluded_collection_ids = {int(v) for v in payload.get("excluded_collection_ids", []) if type(v) is int and v > 0}
             self._rebuild_result_excluded_collection_image_ids()
@@ -19507,7 +19560,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._sync_legacy_search_state_from_filters()
         self._refresh_filter_chain_ui()
         if self.search_filters or self.result_exclusion_filters or self.result_excluded_image_ids or self.result_excluded_collection_ids or self.filter_workflow.base_context() is not None or self.current_chain_base_image_ids is not None:
-            self._execute_search_chain(operation_mode="recompute")
+            self._execute_search_chain(operation_mode="recompute", search_return=search_return)
         else:
             self._reload_images()
 
@@ -19544,7 +19597,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         virtual_filter = str(raw_virtual_filter) if raw_virtual_filter else None
         if virtual_filter in {key for key, _label, _help in VIRTUAL_COLLECTION_FILTERS}:
             self.current_virtual_filter = virtual_filter
-            self._refresh_collections()
+            self._refresh_collections(preserve_selection=False)
             self._refresh_tags()
             self._refresh_virtual_collection_filters(select_virtual_filter=virtual_filter)
             return
@@ -19554,7 +19607,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         except (TypeError, ValueError):
             collection_id = None
         self.current_virtual_filter = None
-        self._refresh_collections(select_collection_id=collection_id)
+        self._refresh_collections(select_collection_id=collection_id, preserve_selection=False)
 
     def _apply_status_from_payload(self, raw_status: object) -> None:
         status = raw_status if raw_status in {"all", "favorite", "unindexed", "missing"} else "all"
@@ -20114,166 +20167,91 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         return max(scores) * (value / 100.0)
 
     def _refresh_embedding_stats(self) -> None:
-        stats = self.store.embedding_stats(
-            model_name=self.embedding_provider.model_name,
-            model_revision=self.embedding_provider.model_revision,
-            embedding_dim=self.embedding_provider.dim,
-        )
-        total = stats["total"]
-        ready = stats["ready"]
-        failed = stats["failed"]
-        processing = stats["processing"]
-        pending = stats["pending"] + stats["stale"]
-        percent = int((ready / total) * 100) if total else 0
-        self.embedding_progress_bar.setValue(percent)
-        self.embedding_stats_label.setText(
-            f"已完成：{ready} / {total}\n"
-            f"剩余：{pending}    处理中：{processing}\n"
-            f"失败：{failed}    进度：{percent}%"
-        )
+        if hasattr(self, "index_statistics"):
+            self.index_statistics.request(self.index_statistics.EMBEDDING)
 
     def _refresh_ai_vision_stats(self) -> None:
-        if not hasattr(self, "ai_vision_progress_bar"):
-            return
-        provider_name = self._ai_vision_provider_name()
-        model_name = self._ai_vision_model_name_for_stats()
-        stats = self.store.ai_vision_stats(
-            provider_name=provider_name,
-            model_name=model_name,
-            prompt_version=AI_VISION_PROMPT_VERSION,
-            analysis_type=AI_VISION_ANALYSIS_SCENE,
-        )
-        total = stats["total"]
-        ready = stats["ready"]
-        failed = stats["failed"]
-        processing = stats["processing"]
-        pending = stats["pending"] + stats["stale"]
-        percent = int((ready / total) * 100) if total else 0
-        self.ai_vision_progress_bar.setValue(percent)
-        self.ai_vision_stats_label.setText(
-            f"已完成：{ready} / {total}\n"
-            f"剩余：{pending}    处理中：{processing}\n"
-            f"失败：{failed}    进度：{percent}%"
-        )
-        self.ai_vision_rule_tree.blockSignals(True)
-        self.ai_vision_rule_tree.clear()
-        for rule in self.store.list_ai_vision_collection_rules_with_stats(
-            provider_name=provider_name,
-            model_name=model_name,
-            prompt_version=AI_VISION_PROMPT_VERSION,
-            analysis_type=AI_VISION_ANALYSIS_SCENE,
-        ):
-            rule_stats = rule["stats"]
-            assert isinstance(rule_stats, dict)
-            pending_count = int(rule_stats["pending"]) + int(rule_stats["stale"])
-            item = QTreeWidgetItem(
-                [
-                    str(rule["path"]),
-                    str(rule_stats["ready"]),
-                    str(rule_stats["failed"]),
-                    str(pending_count),
-                    str(rule_stats["total"]),
-                ]
-            )
-            item.setData(0, Qt.ItemDataRole.UserRole, int(rule["collection_id"]))
-            self.ai_vision_rule_tree.addTopLevelItem(item)
-        self.ai_vision_rule_tree.blockSignals(False)
-        self._refresh_ai_vision_virtual_filter_entry(self.store.virtual_image_filter_counts())
-        self._refresh_ai_character_vision_stats(refresh_virtual_filters=False)
+        if hasattr(self, "index_statistics"):
+            self.index_statistics.request(self.index_statistics.VISION | self.index_statistics.VIRTUAL)
 
-    def _refresh_ai_character_vision_stats(self, *, refresh_virtual_filters: bool = True) -> None:
-        if not hasattr(self, "ai_character_vision_progress_bar"):
-            return
-        provider_name = self._ai_vision_provider_name()
-        model_name = self._ai_vision_model_name_for_stats()
-        prompt_version = ai_vision_prompt_version(AI_VISION_ANALYSIS_CHARACTER)
-        stats = self.store.ai_vision_stats(
-            provider_name=provider_name,
-            model_name=model_name,
-            prompt_version=prompt_version,
-            analysis_type=AI_VISION_ANALYSIS_CHARACTER,
-        )
-        total = stats["total"]
-        ready = stats["ready"]
-        failed = stats["failed"]
-        processing = stats["processing"]
-        pending = stats["pending"] + stats["stale"]
-        percent = int((ready / total) * 100) if total else 0
-        self.ai_character_vision_progress_bar.setValue(percent)
-        self.ai_character_vision_stats_label.setText(
-            f"已完成：{ready} / {total}\n"
-            f"剩余：{pending}    处理中：{processing}\n"
-            f"失败：{failed}    进度：{percent}%"
-        )
-        self.ai_character_vision_rule_tree.blockSignals(True)
-        self.ai_character_vision_rule_tree.clear()
-        for rule in self.store.list_ai_vision_collection_rules_with_stats(
-            provider_name=provider_name,
-            model_name=model_name,
-            prompt_version=prompt_version,
-            analysis_type=AI_VISION_ANALYSIS_CHARACTER,
-        ):
-            rule_stats = rule["stats"]
-            assert isinstance(rule_stats, dict)
-            pending_count = int(rule_stats["pending"]) + int(rule_stats["stale"])
-            item = QTreeWidgetItem(
-                [
-                    str(rule["path"]),
-                    str(rule_stats["ready"]),
-                    str(rule_stats["failed"]),
-                    str(pending_count),
-                    str(rule_stats["total"]),
-                ]
-            )
-            item.setData(0, Qt.ItemDataRole.UserRole, int(rule["collection_id"]))
-            self.ai_character_vision_rule_tree.addTopLevelItem(item)
-        self.ai_character_vision_rule_tree.blockSignals(False)
-        if refresh_virtual_filters:
-            self._refresh_ai_vision_virtual_filter_entry(self.store.virtual_image_filter_counts())
+    def _refresh_ai_character_vision_stats(self) -> None:
+        self._refresh_ai_vision_stats()
 
     def _refresh_index_health(self) -> None:
-        if not hasattr(self, "index_health_label"):
-            return
-        try:
-            embedding_stats = self.store.embedding_stats(
-                model_name=self.embedding_provider.model_name,
-                model_revision=self.embedding_provider.model_revision,
-                embedding_dim=self.embedding_provider.dim,
-            )
-            thumbnail_stats = self.store.thumbnail_stats()
-            color_stats = self.store.color_feature_stats()
-            provider_name = self._ai_vision_provider_name()
-            model_name = self._ai_vision_model_name_for_stats()
-            scene_stats = self.store.ai_vision_stats(
-                provider_name=provider_name,
-                model_name=model_name,
-                prompt_version=AI_VISION_PROMPT_VERSION,
-                analysis_type=AI_VISION_ANALYSIS_SCENE,
-            )
-            character_stats = self.store.ai_vision_stats(
-                provider_name=provider_name,
-                model_name=model_name,
-                prompt_version=ai_vision_prompt_version(AI_VISION_ANALYSIS_CHARACTER),
-                analysis_type=AI_VISION_ANALYSIS_CHARACTER,
-            )
-        except Exception as exc:
-            self.index_health_label.setText(f"索引健康读取失败：{exc}")
-            return
-        self.index_health_label.setText(
-            "\n".join(
-                [
-                    self._format_index_health_line("缩略图", thumbnail_stats),
-                    self._format_index_health_line("语义", embedding_stats),
-                    self._format_index_health_line("颜色", color_stats),
-                    self._format_index_health_line("AI 场景", scene_stats),
-                    self._format_index_health_line("AI 角色", character_stats),
-                ]
-            )
-        )
-        if hasattr(self, "task_center"):
-            failed = sum(int(stats.get("failed", 0)) for stats in
-                         (embedding_stats, thumbnail_stats, color_stats, scene_stats, character_stats))
-            self.task_center.update_index_count(failed)
+        if hasattr(self, "index_statistics"):
+            self.index_statistics.request(self.index_statistics.HEALTH)
+
+    @staticmethod
+    def _set_index_progress(bar, label, stats) -> None:
+        total, ready = stats["total"], stats["ready"]
+        percent = int(ready * 100 / total) if total else 0
+        if bar.value() != percent:
+            bar.setValue(percent)
+        pending = stats["pending"] + stats["stale"]
+        text = (f"已完成：{ready} / {total}\n"
+                f"剩余：{pending}    处理中：{stats['processing']}\n"
+                f"失败：{stats['failed']}    进度：{percent}%")
+        if label.text() != text:
+            label.setText(text)
+
+    def _apply_index_statistics(self, flags, data) -> None:
+        job = self.index_statistics
+        if flags & job.EMBEDDING:
+            self._set_index_progress(self.embedding_progress_bar, self.embedding_stats_label, data["embedding"])
+        if flags & job.VISION:
+            for kind, bar, label, tree in (
+                (AI_VISION_ANALYSIS_SCENE, self.ai_vision_progress_bar,
+                 self.ai_vision_stats_label, self.ai_vision_rule_tree),
+                (AI_VISION_ANALYSIS_CHARACTER, self.ai_character_vision_progress_bar,
+                 self.ai_character_vision_stats_label, self.ai_character_vision_rule_tree),
+            ):
+                stats, rules = data[kind]
+                self._set_index_progress(bar, label, stats)
+                self._update_vision_rule_stats(tree, rules)
+        if flags & job.VIRTUAL:
+            counts = data["virtual"]
+            if getattr(self, "_index_virtual_counts", None) != counts:
+                self._index_virtual_counts = counts
+                self._refresh_collection_virtual_filter_entry(counts)
+                self._refresh_tag_virtual_filter_entry(counts)
+                self._refresh_ai_vision_virtual_filter_entry(counts)
+                if self.selected_image is None and self._selected_virtual_filter() is not None:
+                    self._show_collection_details(None)
+        if flags & job.HEALTH:
+            rows = (("缩略图", data["thumbnail"]), ("语义", data["embedding"]), ("颜色", data["color"]),
+                    ("AI 场景", data[AI_VISION_ANALYSIS_SCENE][0]),
+                    ("AI 角色", data[AI_VISION_ANALYSIS_CHARACTER][0]))
+            text = "\n".join(self._format_index_health_line(label, stats) for label, stats in rows)
+            if self.index_health_label.text() != text:
+                self.index_health_label.setText(text)
+            self.task_center.update_index_count(sum(stats.get("failed", 0) for _, stats in rows))
+
+    @staticmethod
+    def _update_vision_rule_stats(tree, rules) -> None:
+        role = Qt.ItemDataRole.UserRole
+        selected = tree.currentItem()
+        selected_id = selected.data(0, role) if selected else None
+        rows = [(int(rule["collection_id"]), [
+            str(rule["path"]), str(rule["stats"]["ready"]), str(rule["stats"]["failed"]),
+            str(rule["stats"]["pending"] + rule["stats"]["stale"]), str(rule["stats"]["total"]),
+        ]) for rule in rules]
+        with QSignalBlocker(tree):
+            if (tree.topLevelItemCount() != len(rows) or any(
+                    tree.topLevelItem(i).data(0, role) != identifier
+                    for i, (identifier, _) in enumerate(rows))):
+                tree.clear()
+                for identifier, cells in rows:
+                    item = QTreeWidgetItem(cells)
+                    item.setData(0, role, identifier)
+                    tree.addTopLevelItem(item)
+                    if identifier == selected_id:
+                        tree.setCurrentItem(item)
+            else:
+                for i, (_, cells) in enumerate(rows):
+                    item = tree.topLevelItem(i)
+                    for column, text in enumerate(cells):
+                        if item.text(column) != text:
+                            item.setText(column, text)
 
     @staticmethod
     def _format_index_health_line(label: str, stats: Mapping[str, int]) -> str:

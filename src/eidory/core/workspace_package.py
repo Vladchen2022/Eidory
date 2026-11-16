@@ -29,7 +29,7 @@ SKIP_DATA = {'logs', 'backups', 'app-backups', 'models', 'workspace-location.jso
              'workspace.json', 'migration-report.json'}
 PATH_KEYS = {'path', 'paths', 'source', 'backup', 'stage', 'root', 'roots',
              'folder', 'folders', 'queued_source', 'thumbnail', 'original', 'destination', 'backup_dir', 'backup_files'}
-ACTIVE_JOBS = {'submitting', 'unknown', 'queued', 'running', 'downloading', 'offline', 'paused'}
+ACTIVE_JOBS = {'submitting', 'unknown', 'queued', 'running', 'downloading', 'offline', 'paused', 'waiting'}
 
 
 class MigrationCancelled(Exception):
@@ -131,7 +131,8 @@ def database_counts(path):
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         counts = {t: conn.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0] for t in
                   ('images', 'embeddings', 'collections', 'creative_projects', 'creative_nodes',
-                   'ai_vision_tags', 'ai_vision_profile_results', 'image_upscale_jobs', 'image_replacements') if t in tables}
+                   'ai_vision_tags', 'ai_vision_profile_results', 'image_upscale_jobs', 'image_replacements',
+                   'library_trash') if t in tables}
         counts['ready_vectors'] = conn.execute("SELECT COUNT(*) FROM embeddings WHERE status='ready' AND vector_blob IS NOT NULL").fetchone()[0]
         return counts
 
@@ -188,6 +189,8 @@ def _new_manifest(paths, package, include_media, include_model, include_secrets)
     with _db(db, True) as conn:
         existing_relation_issues = [list(r) for r in conn.execute('PRAGMA foreign_key_check')]
         images = [dict(r) for r in conn.execute('SELECT id,file_path,file_size,modified_time_ns,is_missing FROM images ORDER BY id')]
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='library_trash'").fetchone():
+            archived_images.extend(dict(row) for row in conn.execute("SELECT file_path FROM library_trash"))
         roots = _media_roots([r[0] for r in conn.execute('SELECT folder_path FROM folders')], images + archived_images, paths.data_dir)
         active = sum(conn.execute(f"SELECT COUNT(*) FROM {table} WHERE json_extract(payload,'$.state') IN ('submitting','unknown','queued','running','downloading','offline')").fetchone()[0]
                      for table in ('image_upscale_jobs', 'generated_reference_jobs'))

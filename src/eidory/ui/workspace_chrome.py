@@ -11,7 +11,8 @@ from PySide6.QtWidgets import (
 )
 
 from eidory.ui.theme import apply_theme
-from eidory.ui.theme_colors import THEMES, get_theme, theme_color
+from eidory.ui.theme_colors import DEFAULT_THEME, THEMES, get_theme, theme_color
+from eidory.ui.window_commands import allow_macos_minimize
 
 
 def _sidebar_arrow_icon(point_left):
@@ -315,6 +316,19 @@ class WorkspaceChrome(QObject):
         self.project_picker.hide()
         self.refresh()
 
+    def previous_creative_node(self):
+        if self._has_project_context or self._previous_project is None:
+            return None
+        kind, project_id = self._previous_project
+        if kind != "creative":
+            return None
+        state = self.w.creative_workspace.resume_state(project_id)
+        node_id = state.get("board_node" if state.get("stage") == "board" else "node")
+        if not isinstance(node_id, int):
+            return None
+        node = self.w.store.get_creative_node(node_id)
+        return node if node is not None and node.project_id == project_id else None
+
     def open_library(self):
         self.project_picker.hide()
         w = self.w
@@ -371,7 +385,7 @@ class WorkspaceChrome(QObject):
         self.selection_label.setProperty("role", "muted")
         row.addWidget(self.selection_label, 1)
         row.addWidget(cw.group_button)
-        cw.group_button.show()
+        cw.group_button.hide()
         self.undo_collect_button = self._button("撤销加入", self.undo_collection, row)
         row.addWidget(cw.collect_button)
         cw.collect_button.setProperty("variant", "primary")
@@ -420,6 +434,7 @@ class WorkspaceChrome(QObject):
             tabs.insertTab(index, QWidget(), title)
             tabs.setTabVisible(index, False)
             dialog = QDialog(w)
+            allow_macos_minimize(dialog)
             dialog.setWindowTitle(title)
             dialog.resize(760, 780)
             layout = QVBoxLayout(dialog)
@@ -430,7 +445,9 @@ class WorkspaceChrome(QObject):
                 self.theme_combo.setAccessibleName("主题配色")
                 for theme in THEMES:
                     self.theme_combo.addItem(theme.name, theme.id)
-                self.theme_combo.setCurrentIndex(self.theme_combo.findData(get_theme(w.store.get_setting("ui.theme")).id))
+                self.theme_combo.setCurrentIndex(self.theme_combo.findData(
+                    get_theme(w.store.get_setting("ui.theme", DEFAULT_THEME)).id
+                ))
                 self.theme_combo.currentIndexChanged.connect(self.change_theme)
                 appearance.addWidget(self.theme_combo)
                 hint = QLabel("立即生效，自动保存")
@@ -521,7 +538,7 @@ class WorkspaceChrome(QObject):
             button.setIcon(QIcon())
             button.setText(translated if english else chinese)
             button.setAccessibleName(button.text())
-        shortcut = self.w.board_focus_shortcut.key().toString(QKeySequence.SequenceFormat.NativeText)
+        shortcut = self.w.window_commands.focus_board.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
         self.w.board_hide_selected_button.setToolTip(
             ("Focus board" if english else "专注看板") + f"（{shortcut}）")
         self.board_tools.more.setText("More ▾" if english else "更多 ▾")
@@ -653,12 +670,19 @@ class WorkspaceChrome(QObject):
 
     def refresh_selection(self, *_args):
         w = self.w
+        cw = w.creative_workspace
+        self.selection_bar.setVisible(
+            w.center_result_stack.currentWidget() is w.grid_view
+            and (not cw.is_exploring_inspiration() or cw.group_button.isEnabled())
+        )
         images = w._current_selection_images()
         node = w._current_creative_node()
         count = len(images)
         memberships = w.grid_view._project_references
         used = sum(image.id in memberships for image in images)
-        text = f"已选 {count} 张" if count else "选择图片后加入当前节点"
+        text = "选择图片后加入当前节点" if node else ""
+        if count:
+            text = f"已选 {count} 张"
         if used:
             text += f" · {used} 张已用于本项目"
         self.selection_label.setText(text)
@@ -729,9 +753,10 @@ class WorkspaceChrome(QObject):
             ))
         )
         self.stage_buttons[3].setEnabled(can_show_board)
-        self.stage_buttons[3].setToolTip("" if can_show_board else "先选择创作项目或参考集，再使用看板")
+        show_reference_set_navigation = can_show_board and not project_id and not linked_board
         for index, button in enumerate(self.stage_buttons):
-            button.setVisible(not project_id and not linked_board and index in (1, 3))
+            button.setVisible(show_reference_set_navigation and index in (1, 3))
+        self.stage_buttons[1].setText("已收集图片" if show_reference_set_navigation else "找参考")
         on_planning = bool(flow and (w.center_result_stack.currentWidget() is flow.home or (
             w.center_result_stack.currentWidget() is cw.planning_scroll and w.creative_content_tabs.currentIndex() == 0)))
         show_node_board = bool(project_id and w.current_creative_node_id and on_planning)
@@ -744,12 +769,12 @@ class WorkspaceChrome(QObject):
             self.semantic_board_button.setText("← 返回探索灵感" if linked_board else f"已收集 · {semantic.image_count} 张")
         if project_id:
             cw.context_label.setText("看板" if is_board else "找参考" if is_gallery else "构思")
-        cw.navigation.setVisible(not exploring and not linked_board)
-        self.selection_bar.setVisible(is_gallery and not exploring)
+        cw.context_label.setVisible(not show_reference_set_navigation)
+        cw.navigation.setVisible(bool(project_id or show_reference_set_navigation) and not exploring and not linked_board)
         self.board_tools.setVisible(is_board and not w._board_focus_mode)
         w.show_gallery_button.hide()
         w.show_project_board_button.hide()
-        for widget in (w.shuffle_results_button, w.save_result_set_button, w.thumbnail_size_label, w.thumbnail_size_slider):
+        for widget in (w.shuffle_results_button, w.thumbnail_size_label, w.thumbnail_size_slider):
             widget.setVisible(is_gallery)
 
         self.refresh_selection()

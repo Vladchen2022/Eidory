@@ -330,8 +330,9 @@ class ReferenceGeneration(QObject):
 
     def refresh(self, *_):
         w = self.w
-        self.entry.setVisible(w.center_result_stack.currentWidget() in (w.grid_view, w.creative_flow.search_empty))
-        self.entry.setEnabled(bool(w._current_creative_node()) and not w._database_maintenance_active)
+        has_node = w._current_creative_node() is not None
+        self.entry.setVisible(has_node and w.center_result_stack.currentWidget() in (w.grid_view, w.creative_flow.search_empty))
+        self.entry.setEnabled(has_node and not w._database_maintenance_active)
         job = self.active()
         self.entry.setText('生成参考 · 进行中' if job else '生成参考')
         if self.panel:

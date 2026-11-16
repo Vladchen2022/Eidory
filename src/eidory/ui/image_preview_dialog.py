@@ -1472,7 +1472,10 @@ class ImagePreviewDialog(QDialog):
         parent=None,
     ):
         super().__init__(parent)
+        from eidory.ui.window_commands import allow_macos_minimize
+        allow_macos_minimize(self)
         self.collect_title = collect_title
+        self.recycle_image = None
         self.images = list(images)
         self.index = max(0, min(start_index, len(self.images) - 1))
         self.store = store
@@ -2086,29 +2089,16 @@ class ImagePreviewDialog(QDialog):
         self.close()
 
     def _event_belongs_to_preview(self, watched) -> bool:
-        if watched is self:
-            return True
-        if isinstance(watched, QWidget) and self.isAncestorOf(watched):
-            return True
+        if isinstance(watched, QWidget):
+            return watched.window() is self
         return QApplication.activeWindow() is self
 
     @staticmethod
     def _is_close_shortcut(event: QKeyEvent) -> bool:
-        modifiers = event.modifiers()
         return (
             event.key() == Qt.Key.Key_Escape
-            or
-            event.matches(QKeySequence.StandardKey.Close)
-            or (
-                event.key() == Qt.Key.Key_W
-                and bool(
-                    modifiers
-                    & (
-                        Qt.KeyboardModifier.MetaModifier
-                        | Qt.KeyboardModifier.ControlModifier
-                    )
-                )
-            )
+            or event.matches(QKeySequence.StandardKey.Close)
+            or event.keyCombination() == QKeySequence('Ctrl+W')[0]
         )
 
     def _update_info(self, image: ImageItem) -> None:
@@ -4106,9 +4096,6 @@ class ImagePreviewDialog(QDialog):
     def _install_shortcuts(self) -> None:
         shortcuts = [
             (QKeySequence(Qt.Key.Key_Space), self._handle_space_pressed),
-            (QKeySequence(QKeySequence.StandardKey.Close), self.close),
-            (QKeySequence("Meta+W"), self.close),
-            (QKeySequence("Ctrl+W"), self.close),
             (QKeySequence(Qt.Key.Key_Right), lambda: self._move(1)),
             (QKeySequence(Qt.Key.Key_Down), lambda: self._move(1)),
             (QKeySequence(Qt.Key.Key_Left), lambda: self._move(-1)),
@@ -4237,7 +4224,7 @@ class ImagePreviewDialog(QDialog):
         answer = QMessageBox.question(
             self,
             "移除索引",
-            f"只从 Eidory 移除“{image.file_name}”的索引记录，不删除源文件。继续？",
+            f"将“{image.file_name}”的图库记录移到回收站，保留源文件。继续？",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -4245,8 +4232,13 @@ class ImagePreviewDialog(QDialog):
             return
         if not self.annotation_controls.flush(interactive=True):
             return
-        thumbnail_paths = self.store.remove_images_from_library([image.id])
-        self._delete_thumbnail_files(thumbnail_paths)
+        if self.recycle_image is None:
+            from uuid import uuid4
+            removed = self.store.trash_images([image.id], uuid4().hex)
+        else:
+            removed = self.recycle_image(image)
+        if not removed:
+            return
         removed_image = image
         del self.images[self.index]
         if self.images:
@@ -4256,18 +4248,6 @@ class ImagePreviewDialog(QDialog):
             self._refresh()
             self.close()
         self.indexRemoved.emit(removed_image)
-
-    def _delete_thumbnail_files(self, thumbnail_paths: list[str]) -> None:
-        if self.thumbnail_dir is None:
-            return
-        thumbnail_root = self.thumbnail_dir.resolve()
-        for thumbnail_path in thumbnail_paths:
-            try:
-                resolved = Path(thumbnail_path).resolve()
-                if resolved.is_relative_to(thumbnail_root):
-                    resolved.unlink(missing_ok=True)
-            except Exception:
-                continue
 
     @staticmethod
     def _load_preview_pixmap(image_path: str, max_width: int, max_height: int) -> QPixmap:

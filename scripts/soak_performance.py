@@ -81,7 +81,8 @@ def main():
             except Exception as exc:
                 errors.append(repr(exc));record();timer.stop();w.close()
         timer=QTimer(w);timer.setInterval(5000);timer.timeout.connect(step);timer.start()
-        app.exec()
+        with patch.object(w.preview_ai, 'confirm_board_archive_on_exit', return_value=True):
+            app.exec()
         with store.connect() as conn:
             check=conn.execute('PRAGMA quick_check').fetchone()[0]
         record()

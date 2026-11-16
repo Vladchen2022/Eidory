@@ -1,11 +1,12 @@
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QMessageBox, QPushButton
+from PySide6.QtWidgets import QMenu, QMessageBox, QPushButton
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from test_filter_workflow import app, library, window
+from test_filter_workflow import app, apply, library, window
 from test_creative_flow import make_project
+from eidory.core.search_filters import FilterPlan, SearchFilter
 from eidory.ui.main_window import PROJECT_LIST_ID_ROLE, PROJECT_LIST_KIND_ROLE
 from eidory.core.llm_provider import InspirationTerm
 
@@ -122,12 +123,13 @@ def test_document_search_and_project_board_have_one_visible_entry(window, app):
     flow.document_search.click()
     w._poll_events()
     assert w.center_result_stack.currentWidget() is w.grid_view
+    assert w.reference_generation.entry.isVisible() and w.reference_generation.entry.isEnabled()
     overview = flow.search_phrases.state(node).primary
     assert [condition.value for condition in w.filter_workflow.plan().positive_filters
             if condition.kind == 'semantic'] == [overview]
     assert not flow.target_area.isVisible()
     assert w.filter_panel.isVisible()
-    assert all(field.isVisible() for field, _ in w.filter_panel.quick_fields.values())
+    assert all(field.isVisible() for field in w.filter_panel.quick_fields.values())
     assert not w.filter_panel.scope_bar.isVisible()
     assert all(box.isVisible() for box in w.filter_panel.section_boxes.values())
     assert not flow.search_options.isVisible()
@@ -306,6 +308,85 @@ def test_current_project_shortcut_resumes_search_and_board(window):
     chrome.current_project_button.click()
     assert w.center_result_stack.currentWidget() is w.project_board_view
     assert w.current_creative_node_id == w._current_board_node_id == node.id
+
+
+def test_legacy_probe_board_leaves_creative_context_and_opens_its_own_images(window):
+    w = window
+    pid, node, _ = make_project(w)
+    w.creative_flow.show_planning()
+    images = w.grid_view.images()
+    chosen = images[-1]
+    legacy = w.store.create_temporary_project('旧语义探针', [chosen.id], kind='semantic')
+
+    w._open_project_sidebar_entry('temporary', legacy)
+    assert w.current_creative_project_id is None
+    assert w.center_result_stack.currentWidget() is w.project_board_view
+    assert w.workspace_chrome.project_context_label.text() == '语义探针项目：旧语义探针'
+    assert not w.creative_node_tree.isVisible()
+    assert not w.workflow_upgrade.project_commands.isVisible()
+
+    w.workspace_chrome.stage_buttons[1].click()
+    assert w.center_result_stack.currentWidget() is w.grid_view
+    assert [im.id for im in w.grid_view.images()] == [chosen.id]
+
+    w._open_project_sidebar_entry('creative', pid)
+    assert w.current_creative_node_id == node.id
+    assert w.center_result_stack.currentWidget() is w.creative_workspace.planning_scroll
+
+
+def test_library_context_menu_collects_into_previous_board_node(window, app):
+    w = window
+    pid, other, nodes = make_project(w)
+    location = next(node for node in nodes if node.title == '地点')
+    chrome = w.workspace_chrome
+    w.creative_node_tree.setCurrentItem(w._find_creative_node_tree_item(location.id))
+    chrome.node_board_button.click()
+    assert w._current_board_node_id == location.id
+    chrome.library_navigation.click()
+    chrome.library_navigation.click()
+    plan = FilterPlan(quick_exclude=SearchFilter('filename', 'boat'))
+    apply(w, plan)
+    images = w.grid_view.images()
+    assert len(images) == 3
+    app.processEvents()
+
+    class CollectMenu(QMenu):
+        def exec(self, *_):
+            submenu = next(menu for menu in self._eidory_submenus if menu.title() == '创作节点项目')
+            action, = submenu.actions()
+            assert action.text() == '存入「交互验收 / 地点」'
+            assert action.isEnabled()
+            return action
+
+    with patch('eidory.ui.main_window.QMenu', CollectMenu):
+        grid = w.grid_view
+        QTest.mouseClick(grid.viewport(), Qt.MouseButton.RightButton, pos=grid._rects[0].center())
+        app.processEvents()
+        assert w.store.creative_node_image_ids(location.id) == [images[0].id]
+        grid.select_image_ids([image.id for image in images])
+        QTest.mouseClick(grid.viewport(), Qt.MouseButton.RightButton, pos=grid._rects[1].center())
+        app.processEvents()
+
+    assert w.current_creative_project_id is None and w.current_creative_node_id is None
+    assert w.center_result_stack.currentWidget() is w.grid_view
+    assert w.filter_workflow.plan() == plan
+    assert w.store.creative_node_image_ids(other.id) == []
+    assert w.store.creative_node_image_ids(location.id) == [image.id for image in images]
+    w.grid_view.setFocus()
+    w.edit_history.undo()
+    assert w.store.creative_node_image_ids(location.id) == [images[0].id]
+    w.edit_history.redo()
+
+    chrome.project_navigation.click()
+    chrome.current_project_button.click()
+    assert w.current_creative_project_id == pid
+    assert w._current_board_node_id == location.id
+    assert set(w.project_board_view._image_items) == {image.id for image in images}
+
+    chrome.library_navigation.click()
+    w.store.delete_creative_node(location.id)
+    menu = w._build_grid_context_menu(selected_images=images, context_image=images[0])
+    assert all(action.text() != '创作节点项目' for action in menu.actions())
 
 
 def test_task_center_uses_one_window_and_settings_are_split(window):

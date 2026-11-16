@@ -279,6 +279,23 @@ class LMStudioProvider:
         self.temperature = temperature
         self.timeout_seconds = timeout_seconds
 
+    def conversation_search_command(self, request: str, context: dict):
+        from eidory.core.conversation_search import COMMAND_PROMPT, COMMAND_SCHEMA, parse_command
+        from eidory.core.library_filters import VISION_FIELDS
+
+        model_name = self.model_name or self._first_available_model()
+        content = self._chat_completion(
+            model_name=model_name,
+            messages=[{'role': 'system', 'content': COMMAND_PROMPT + '\nAI 标签目录 ' + json.dumps(VISION_FIELDS)},
+                      {'role': 'user', 'content': json.dumps({'request': request, 'context': context}, ensure_ascii=False)}],
+            prefer_json=True, response_format=COMMAND_SCHEMA, reasoning_effort='none',
+            temperature=0.1, max_tokens=1400,
+        )
+        try:
+            return parse_command(_load_json_object(content))
+        except (LLMProviderError, ValueError) as exc:
+            raise LLMProviderError('模型没有返回可执行的找图条件。') from exc
+
     def generate_inspiration_terms(
         self,
         *,
@@ -1145,6 +1162,8 @@ search_query 不超过 120 字。{'所有字段使用英文。' if language == '
         template_label: str,
         template_outline: str,
         language: str = "zh",
+        brief_hint: str = "",
+        extra_hint: str = "",
     ) -> tuple[CreativeProjectSeedSuggestion, str]:
         model_name = self.model_name or self._first_available_model()
         messages = [
@@ -1166,6 +1185,15 @@ search_query 不超过 120 字。{'所有字段使用英文。' if language == '
                 ),
             },
         ]
+        if brief_hint or extra_hint:
+            guidance = (
+                "Develop the user's existing idea and respect all confirmed details."
+                if language == "en" else "沿着用户已经写下的想法发展主题，遵守所有已确定的内容。"
+            )
+            messages[-1]["content"] += (
+                f"\n\n{guidance}\n已有想法 / Existing idea: {brief_hint}"
+                f"\n已确定内容 / Confirmed details: {extra_hint}"
+            )
         content = self._chat_completion(
             model_name=model_name,
             messages=messages,

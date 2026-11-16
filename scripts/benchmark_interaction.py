@@ -85,7 +85,8 @@ def main():
             for _ in range(10):
                 t=time.perf_counter();w.creative_flow.board_inspector.refresh();samples.append((time.perf_counter()-t)*1000)
         report['inspector']={'images':len(board._image_items),'p95_ms':float(np.percentile(samples,95)), 'connections_per_refresh':query_count/10}
-        w.close()
+        with patch.object(w.preview_ai, 'confirm_board_archive_on_exit', return_value=True):
+            w.close()
         for pool in w.findChildren(QThreadPool): pool.waitForDone(60000)
         QTest.qWait(300)
     rng=np.random.default_rng(1718)

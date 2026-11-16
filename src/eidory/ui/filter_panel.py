@@ -3,11 +3,11 @@ from __future__ import annotations
 from dataclasses import replace
 from collections.abc import Callable
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QActionGroup, QColor
 from eidory.ui.theme_colors import set_theme_style
 from PySide6.QtWidgets import (
-    QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
+    QBoxLayout, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
     QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton,
     QScrollArea, QSizePolicy, QSlider, QVBoxLayout, QWidget,
 )
@@ -22,6 +22,8 @@ from eidory.core.search_filters import (
     file_type_filter_label, orientation_filter_label, size_filter_label,
 )
 from eidory.ui.wrapping_layout import WrappingLayout
+
+QUICK_SEARCH_PLACEHOLDER = "输入搜索词，搜索语义，按回车就行了。"
 
 
 class ConditionNameButton(QPushButton):
@@ -216,6 +218,7 @@ class FilterPanel(QWidget):
     undoRequested = Signal()
     inspectExcludedRequested = Signal()
     strengthChanged = Signal(object)
+    quickStrengthChanged = Signal(object)
     strengthFinished = Signal()
 
     def __init__(self, *, label_for: Callable, pick_values: Callable, parent=None):
@@ -227,17 +230,16 @@ class FilterPanel(QWidget):
         self._busy = False
         self._live_available = False
         self.reference_mode = False
-        self._quick_modes = {False: {}, True: {"include": "semantic", "exclude": "semantic"}}
         self.clear_context_on_apply = False
         self.error = ""
         self.strength_sliders: dict[tuple[str, int, int], QSlider] = {}
         self.section_boxes: dict[str, QWidget] = {}
-        self.section_headers: dict[str, WrappingLayout] = {}
+        self.section_buttons: dict[str, QPushButton] = {}
+        self.section_windows: dict[str, QDialog] = {}
         self.section_scrolls: dict[str, QScrollArea] = {}
         self.section_layouts: dict[str, QVBoxLayout] = {}
         self.section_footers: dict[str, QWidget] = {}
         self.condition_rows: dict[tuple[str, int, int], QWidget] = {}
-        self._context_actions = []
         set_theme_style(self, """
             FilterPanel QPushButton { padding: 3px 7px; min-height: 20px; }
             FilterPanel QComboBox { padding: 3px 20px 3px 6px; min-height: 20px; }
@@ -251,6 +253,7 @@ class FilterPanel(QWidget):
             QWidget#filterSectionHeader, QWidget#filterSectionContent { background: transparent; }
             QWidget#filterGroupFooter { background: transparent; border-top: 1px solid @border@; }
             QWidget#includeFilterBox QLabel, QWidget#excludeFilterBox QLabel { background: transparent; }
+            QDialog#filterConditionWindow QLabel { background: transparent; }
             QWidget#filterCondition { background: transparent; border: none; border-radius: 4px; }
             QWidget#filterCondition QPushButton { border: none; background: transparent; padding: 2px 3px; }
             QWidget#filterCondition QPushButton:hover { background: @hover@; }
@@ -263,20 +266,19 @@ class FilterPanel(QWidget):
         self.scope_row = QHBoxLayout(self.scope_bar)
         self.scope_row.setContentsMargins(0, 0, 0, 0)
         self.scope_row.setSpacing(6)
-        self.scope_row.addWidget(QLabel("范围"))
-        self.scope_button = QPushButton("全部图库 ▾")
+        self.scope_button = QPushButton("搜索范围：全部图库 ▾")
+        self.scope_button.setAccessibleName("搜索范围")
         self.scope_button.setMinimumWidth(100)
         self.scope_button.setMaximumWidth(280)
         self.scope_button.clicked.connect(self.scopeRequested)
         self.scope_row.addWidget(self.scope_button)
-        self.scope_limits = QLabel()
-        self.scope_limits.setProperty("role", "muted")
-        self.scope_limits.hide()
-        self.scope_row.addWidget(self.scope_limits)
         self.scope_row.addStretch(1)
         outer.addWidget(self.scope_bar)
 
-        self.quick_fields = {}
+        self.quick_fields: dict[str, QLineEdit] = {}
+        self.quick_strength_sliders: dict[str, QSlider] = {}
+        self.quick_strength_values: dict[str, QLabel] = {}
+        self._quick_strength_rows: dict[str, tuple[QHBoxLayout, QHBoxLayout, QWidget]] = {}
         columns = QHBoxLayout()
         columns.setSpacing(10)
         columns.setAlignment(Qt.AlignmentFlag.AlignTop)
@@ -296,28 +298,61 @@ class FilterPanel(QWidget):
             title_label.setProperty("role", "filterExclude" if section == "exclude" else "filterInclude")
             title_label.setToolTip("从结果中移除符合条件的图片" if section == "exclude" else "留下符合条件的图片")
             line.addWidget(title_label)
-            mode = QComboBox()
-            mode.setAccessibleName(title + "搜索方式")
-            mode.addItem("文件名", "filename")
-            mode.addItem("语义", "semantic")
-            mode.setToolTip("文件名仅匹配名称；语义按已索引的画面内容匹配。")
             field = QLineEdit()
             field.setAccessibleName(title + "搜索")
-            field.setPlaceholderText("输入搜索词，按回车")
+            field.setPlaceholderText(QUICK_SEARCH_PLACEHOLDER)
             field.setMinimumWidth(48)
             field.setClearButtonEnabled(True)
             field.textChanged.connect(lambda _text, side=section: self._quick_edited(side))
-            mode.currentIndexChanged.connect(lambda _index, side=section: self._quick_edited(side))
             field.returnPressed.connect(self._apply_draft)
             line.addWidget(field, 1)
-            line.addWidget(mode)
-            layout.addLayout(line)
-            self.quick_fields[section] = (field, mode)
 
-            header = QWidget()
-            header.setObjectName("filterSectionHeader")
-            header_layout = WrappingLayout(header, spacing=5)
-            layout.addWidget(header)
+            strength = QWidget()
+            strength_row = QHBoxLayout(strength)
+            strength_row.setContentsMargins(0, 0, 0, 0)
+            strength_row.setSpacing(4)
+            strength_row.addWidget(QLabel("宽松"))
+            slider = QSlider(Qt.Orientation.Horizontal)
+            slider.setRange(0, 100)
+            slider.setValue(50)
+            slider.setMinimumWidth(55)
+            slider.setMaximumWidth(120)
+            slider.setAccessibleName(title + "语义匹配强度")
+            effect = "宽松排除更多，严格排除更少。" if section == "exclude" else "宽松保留更多，严格保留更少。"
+            slider.setToolTip(effect + "\n输入搜索词后按回车。搜索完成后，拖动可实时调整匹配强度。")
+            strength_row.addWidget(slider, 1)
+            strength_row.addWidget(QLabel("严格"))
+            number = QLabel(str(slider.value()))
+            number.setMinimumWidth(number.fontMetrics().horizontalAdvance("100"))
+            number.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            strength_row.addWidget(number)
+            slider.valueChanged.connect(lambda value, label=number: label.setText(str(value)))
+            slider.valueChanged.connect(lambda value, side=section: self._change_quick_strength(side, value))
+            slider.sliderReleased.connect(self.strengthFinished)
+            self.quick_strength_sliders[section] = slider
+            self.quick_strength_values[section] = number
+            line.addWidget(strength)
+            layout.addLayout(line)
+            self.quick_fields[section] = field
+
+            details = QPushButton()
+            details.setToolTip(f"查看或编辑{title}的筛选条件")
+            details.clicked.connect(lambda _checked=False, side=section: self.toggle_conditions(side))
+            details_row = QHBoxLayout()
+            details_row.setSpacing(6)
+            details_row.setAlignment(Qt.AlignmentFlag.AlignLeft)
+            details_row.addWidget(details, alignment=Qt.AlignmentFlag.AlignLeft)
+            layout.addLayout(details_row)
+            self._quick_strength_rows[section] = (line, details_row, strength)
+            columns.addWidget(box, 1, Qt.AlignmentFlag.AlignTop)
+
+            dialog = QDialog(self, Qt.WindowType.Tool)
+            dialog.setObjectName("filterConditionWindow")
+            dialog.setWindowTitle(f"{title}条件")
+            dialog.setMinimumWidth(335)
+            dialog_layout = QVBoxLayout(dialog)
+            dialog_layout.setContentsMargins(10, 10, 10, 10)
+            dialog_layout.setSpacing(6)
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QScrollArea.Shape.NoFrame)
@@ -331,7 +366,7 @@ class FilterPanel(QWidget):
             rows.setSpacing(4)
             rows.setAlignment(Qt.AlignmentFlag.AlignTop)
             scroll.setWidget(content)
-            layout.addWidget(scroll)
+            dialog_layout.addWidget(scroll, 1)
 
             footer = QWidget()
             footer.setObjectName("filterGroupFooter")
@@ -342,28 +377,20 @@ class FilterPanel(QWidget):
             add_group.setToolTip("添加一组独立的排除条件" if section == "exclude" else "添加一组独立的保留条件")
             add_group.clicked.connect(lambda checked=False, side=section: self.add_group(side))
             footer_row.addWidget(add_group)
-            layout.addWidget(footer)
-            columns.addWidget(box, 1, Qt.AlignmentFlag.AlignTop)
+            dialog_layout.addWidget(footer)
             self.section_boxes[section] = box
-            self.section_headers[section] = header_layout
+            self.section_buttons[section] = details
+            self.section_windows[section] = dialog
             self.section_scrolls[section] = scroll
             self.section_layouts[section] = rows
             self.section_footers[section] = footer
         outer.addLayout(columns)
-        self._layout_timer = QTimer(self)
-        self._layout_timer.setSingleShot(True)
-        self._layout_timer.timeout.connect(self._reflow_conditions)
-
         self.result_row = QHBoxLayout()
         self.result_row.setSpacing(6)
         self.result_label = QLabel()
         self.result_label.setMinimumWidth(110)
         self.result_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.result_row.addWidget(self.result_label, 1)
-        self.context_button = QPushButton("范围限制")
-        self.context_button.clicked.connect(self._show_context_actions)
-        self.context_button.hide()
-        self.result_row.addWidget(self.context_button)
         self.inspect_button = QPushButton("查看排除项")
         self.inspect_button.clicked.connect(self.inspectExcludedRequested)
         self.inspect_button.hide()
@@ -395,47 +422,115 @@ class FilterPanel(QWidget):
         self.applyRequested.emit(self.draft)
 
     def _quick_edited(self, section):
-        field, mode = self.quick_fields[section]
+        field = self.quick_fields[section]
         text = field.text().strip()
-        kind = mode.currentData()
-        self._quick_modes[self.reference_mode][section] = kind
         old = getattr(self.draft, "quick_" + section)
-        condition = (old if old and old.kind == kind and old.value == text
-                     else SearchFilter(kind, text, 50 if kind == "semantic" else None) if text else None)
+        controls = self._quick_strength_rows[section][2]
+        if controls.isHidden():
+            controls.show()
+            self._fit_quick_strength()
+        field.setToolTip(self._quick_scope_hint())
+        condition = (old if old and old.kind == "semantic" and old.value == text else
+                     SearchFilter("semantic", text, self.quick_strength_sliders[section].value()) if text else None)
         self.draft = replace(self.draft, **{"quick_" + section: condition})
         self._update_status()
         self.quickChanged.emit()
+
+    def _change_quick_strength(self, section, value):
+        key = "quick_" + section
+        condition = getattr(self.draft, key)
+        if condition is None or condition.kind != "semantic":
+            return
+        self.draft = replace(self.draft, **{key: replace(condition, score_threshold=value)})
+        self._update_status()
+        if self._live_available and same_filter_criteria(self.applied, self.draft):
+            self.quickStrengthChanged.emit(self.draft)
+        self.quickChanged.emit()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_quick_strength()
+
+    def _fit_quick_strength(self):
+        for section, (line, lower, controls) in self._quick_strength_rows.items():
+            if controls.isHidden():
+                continue
+            margins = self.section_boxes[section].layout().contentsMargins()
+            available = (self.width() - 10) // 2 - margins.left() - margins.right()
+            title = line.itemAt(0).widget()
+            field = self.quick_fields[section]
+            text_width = field.fontMetrics().horizontalAdvance(field.placeholderText()) + 20
+            needed = title.sizeHint().width() + text_width + controls.sizeHint().width() + 2 * line.spacing()
+            inline = available >= needed
+            if inline:
+                if line.indexOf(controls) < 0:
+                    lower.removeWidget(controls)
+                    line.insertWidget(2, controls)
+            elif line.indexOf(controls) >= 0:
+                line.removeWidget(controls)
+                lower.addWidget(controls, alignment=Qt.AlignmentFlag.AlignLeft)
+            details = self.section_buttons[section]
+            fits_below = details.sizeHint().width() + lower.spacing() + controls.sizeHint().width() <= available
+            direction = QBoxLayout.Direction.LeftToRight if inline or fits_below else QBoxLayout.Direction.TopToBottom
+            if lower.direction() != direction:
+                lower.setDirection(direction)
 
     def set_reference_mode(self, active):
         if active == self.reference_mode:
             return
         self.reference_mode = active
         self.scope_bar.setVisible(not active)
-        self.context_button.setVisible(not active and bool(self._context_actions))
         self.clear_button.setText('清除细筛' if active else '清除')
-        self.clear_button.setToolTip('清除所有保留和排除条件，恢复节点候选图' if active else '清除后自动更新图片墙')
-        for field, _ in self.quick_fields.values():
-            field.setPlaceholderText('在结果中搜索，按回车' if active else '输入搜索词，按回车')
-            field.setToolTip('只筛选本次节点关键词搜到的候选图。' if active else '')
+        self.clear_button.setToolTip('清除所有保留和排除条件，恢复首轮关键词结果' if active else '清除后自动更新图片墙')
+        for field in self.quick_fields.values():
+            field.setPlaceholderText('在结果中搜索，按回车' if active else QUICK_SEARCH_PLACEHOLDER)
         self._render()
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._layout_timer.start(0)
+    def _quick_scope_hint(self):
+        return '只筛选本次节点关键词搜到的候选图。' if self.reference_mode else ''
 
-    def _reflow_conditions(self):
-        # Each box fits its own rows. Only unusually long rule lists scroll,
-        # keeping at least five conditions visible even in a short window.
-        maximum = max(166, min(360, int(self.window().height() * .35) - 48))
-        for section, layout in self.section_layouts.items():
-            layout.invalidate()
-            box = self.section_boxes[section]
-            margins = box.layout().contentsMargins()
-            width = max(1, box.width() - margins.left() - margins.right())
-            height = layout.heightForWidth(width) if layout.hasHeightForWidth() else layout.sizeHint().height()
-            scroll = self.section_scrolls[section]
-            scroll.setFixedHeight(min(maximum, max(0, height)))
-            scroll.setVisible(height > 0)
+    def hideEvent(self, event):
+        for dialog in self.section_windows.values():
+            dialog.hide()
+        super().hideEvent(event)
+
+    def toggle_conditions(self, section):
+        dialog = self.section_windows[section]
+        if dialog.isVisible():
+            dialog.hide()
+            return
+        for other in self.section_windows.values():
+            other.hide()
+        if not any(group.filters for group in self._groups(section)):
+            self.edit_condition(section, 0)
+            return
+        button = self.section_buttons[section]
+        origin = button.mapToGlobal(QPoint(0, button.height() + 5))
+        available = button.screen().availableGeometry()
+        width = min(available.width(), max(460, min(590, self.section_boxes[section].width())))
+        dialog.resize(width, 160)
+        self._size_conditions(section)
+        x = max(available.left(), min(origin.x(), available.right() - dialog.width()))
+        y = max(available.top(), min(origin.y(), available.bottom() - dialog.height() - 30))
+        dialog.move(x, y)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _size_conditions(self, section):
+        dialog = self.section_windows[section]
+        scroll = self.section_scrolls[section]
+        rows = self.section_layouts[section]
+        rows.invalidate()
+        width = max(1, dialog.width() - 36)
+        height = rows.heightForWidth(width) if rows.hasHeightForWidth() else rows.sizeHint().height()
+        footer = self.section_footers[section]
+        footer_height = footer.sizeHint().height() + 6 if not footer.isHidden() else 0
+        available = dialog.screen().availableGeometry()
+        maximum = min(440, available.height() - 100)
+        dialog.resize(dialog.width(), min(maximum, max(60, height + footer_height + 22)))
+        if dialog.isVisible() and dialog.frameGeometry().bottom() > available.bottom():
+            dialog.move(dialog.x(), max(available.top(), available.bottom() - dialog.frameGeometry().height()))
 
     @staticmethod
     def _clear_layout(layout):
@@ -466,7 +561,7 @@ class FilterPanel(QWidget):
         self._busy = busy
         self.apply_button.setEnabled(not busy)
         self.scope_button.setEnabled(not busy)
-        for slider in self.strength_sliders.values():
+        for slider in (*self.strength_sliders.values(), *self.quick_strength_sliders.values()):
             slider.setEnabled(not busy)
         self._update_status()
 
@@ -491,61 +586,56 @@ class FilterPanel(QWidget):
         self._render()
         self.draftChanged.emit()
 
-    def set_context_actions(self, actions):
-        self._context_actions = actions
-        self.context_button.setText(f"范围限制 · {len(actions)}")
-        self.context_button.setToolTip("\n".join(label for label, _ in actions))
-        self.context_button.setVisible(not self.reference_mode and bool(actions))
-
     def set_inspect_count(self, count):
         self.inspect_button.setText(f'查看排除 · {count}')
         self.inspect_button.setVisible(bool(count))
 
-    def _show_context_actions(self):
-        menu = QMenu(self.context_button)
-        for label, callback in self._context_actions:
-            menu.addAction(label, callback)
-        menu.exec(self.context_button.mapToGlobal(self.context_button.rect().bottomLeft()))
-
     def _render_quick_fields(self):
-        for section, (field, mode) in self.quick_fields.items():
+        for section, field in self.quick_fields.items():
             condition = getattr(self.draft, "quick_" + section)
             value = str(condition.value) if condition else ""
             if field.text().strip() != value:
                 blocked = field.blockSignals(True)
                 field.setText(value)
                 field.blockSignals(blocked)
-            kind = condition.kind if condition else self._quick_modes[self.reference_mode].get(section, 'filename')
-            if mode.currentData() != kind:
-                blocked = mode.blockSignals(True)
-                mode.setCurrentIndex(mode.findData(kind))
-                mode.blockSignals(blocked)
+            legacy_filename = condition is not None and condition.kind == "filename"
+            field.setToolTip("这是旧版保存的文件名搜索。修改文字后将按语义搜索。"
+                             if legacy_filename else self._quick_scope_hint())
+            self._quick_strength_rows[section][2].setVisible(not legacy_filename)
+            if condition is not None and not legacy_filename:
+                value = condition.score_threshold or 0
+                slider = self.quick_strength_sliders[section]
+                with QSignalBlocker(slider):
+                    slider.setValue(value)
+                self.quick_strength_values[section].setText(str(slider.value()))
 
     def _render(self):
         self._render_quick_fields()
         self.strength_sliders.clear()
         self.condition_rows.clear()
         for section in ("include", "exclude"):
-            self._clear_layout(self.section_headers[section])
             self._clear_layout(self.section_layouts[section])
             groups = self._groups(section)
-            show_groups = any(group.filters for group in groups)
+            count = sum(len(group.filters) for group in groups)
+            show_groups = count > 0
+            title = "保留" if section == "include" else "排除"
+            details = self.section_buttons[section]
+            details.setText(f"筛选条件 · {count} ▾" if count else "添加筛选项…")
+            details.setAccessibleName(f"{title}条件 · {count} 项" if count else f"{title}：添加筛选项")
             self.section_footers[section].setVisible(show_groups)
             for index, group in enumerate(groups):
                 self._render_group(section, index, group, show_groups=show_groups)
-        self._reflow_conditions()
-        self._layout_timer.start(0)
+            if self.section_windows[section].isVisible():
+                self._size_conditions(section)
+        self._fit_quick_strength()
         self._update_status()
 
     def _render_group(self, section, index, group, *, show_groups):
         rows = self.section_layouts[section]
-        if index == 0:
-            header = self.section_headers[section]
-        else:
-            header_widget = QWidget()
-            header_widget.setObjectName("filterSectionHeader")
-            header = WrappingLayout(header_widget, spacing=5)
-            rows.addWidget(header_widget)
+        header_widget = QWidget()
+        header_widget.setObjectName("filterSectionHeader")
+        header = WrappingLayout(header_widget, spacing=5)
+        rows.addWidget(header_widget)
         title = "保留" if section == "include" else "排除"
         if show_groups:
             caption = QLabel(f"第 {index + 1} 组")
@@ -685,7 +775,9 @@ class FilterPanel(QWidget):
         self.strengthFinished.emit()
         groups = self._groups(section)
         condition = groups[index].filters[condition_index] if condition_index is not None else None
-        dialog = FilterEditorDialog(condition=condition, label_for=self.label_for, pick_values=self.pick_values, parent=self)
+        parent = self.section_windows[section]
+        dialog = FilterEditorDialog(condition=condition, label_for=self.label_for, pick_values=self.pick_values,
+                                    parent=parent if parent.isVisible() else self)
         if dialog.exec() != QDialog.DialogCode.Accepted or dialog.result_filter is None:
             return
         self.put_condition(section, index, dialog.result_filter, condition_index)

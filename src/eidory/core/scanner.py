@@ -236,6 +236,8 @@ class ImageScanner:
         changed_files = 0
         unchanged_files = 0
         for item, (image_id, state) in zip(pending_media, results):
+            if state == "trashed":
+                continue
             image_ids.append(image_id)
             scanned_media.append(
                 _ScannedMedia(

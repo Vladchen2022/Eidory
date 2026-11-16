@@ -10,7 +10,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, QSizeF, Qt, QTimer, Signal, QSignalBlocker
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, QSizeF, Qt, QTimer, Signal, QSignalBlocker
 from PySide6.QtGui import (
     QColor,
     QFontMetrics,
@@ -1356,7 +1356,6 @@ class ProjectBoardView(QGraphicsView):
             | QPainter.RenderHint.TextAntialiasing
         )
         self.setOptimizationFlag(QGraphicsView.OptimizationFlag.DontSavePainterState, True)
-        self.setOptimizationFlag(QGraphicsView.OptimizationFlag.DontAdjustForAntialiasing, True)
         self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.BoundingRectViewportUpdate)
         self.setCacheMode(QGraphicsView.CacheModeFlag.CacheBackground)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -1406,9 +1405,8 @@ class ProjectBoardView(QGraphicsView):
         self._manual_item_drag_active = False
         self._manual_item_drag_start_viewport = QPoint()
         self._manual_item_drag_start_scene = QPointF()
-        self._manual_item_drag_delta = QPointF()
         self._manual_item_drag_anchor_item: BoardImageItem | None = None
-        self._manual_item_drag_items: list[tuple[BoardImageItem, QPointF, QRectF, float]] = []
+        self._manual_item_drag_items: list[tuple[BoardImageItem, QPointF, float]] = []
         self._suppress_layout_changed = False
         self._layout_change_pending = False
         self._layout_change_timer = QTimer(self)
@@ -1440,6 +1438,7 @@ class ProjectBoardView(QGraphicsView):
         layout_payload: dict[str, Any] | None = None,
         badges_by_image_id: dict[int, list[str]] | None = None,
     ) -> None:
+        self._finish_manual_item_drag(commit=False)
         normalized_badges = {
             int(image_id): [str(badge) for badge in badges]
             for image_id, badges in (badges_by_image_id or {}).items()
@@ -1735,9 +1734,11 @@ class ProjectBoardView(QGraphicsView):
         # Count source, displayed and transformed pixels, including shared Qt
         # buffers only once per item. Pixel downgrades never change the layout.
         self._image_memory_budget = max(1, budget)
-        visible = self.mapToScene(self.viewport().rect()).boundingRect()
         items = [item for item in self._image_items.values() if isinstance(item, BoardImageItem)]
         total = sum(self._item_pixel_cost(item) for item in items)
+        if total <= budget:
+            return total
+        visible = self.mapToScene(self.viewport().rect()).boundingRect()
         quality_limit = self._quality_side_limit()
         offscreen_limit = min(128, max(1, int(math.sqrt(max(1, budget) / max(1, len(items) * 8)))))
         candidates = sorted(items, key=lambda item: (self.isVisible() and visible.intersects(item.sceneBoundingRect()), -self._item_pixel_cost(item)))
@@ -1782,6 +1783,7 @@ class ProjectBoardView(QGraphicsView):
             self._ensure_focus_quality_for_items(upgrade, force=True)
 
     def hideEvent(self, event):
+        self._finish_manual_item_drag(commit=False)
         super().hideEvent(event)
         self._refresh_visible_quality()
 
@@ -1884,6 +1886,7 @@ class ProjectBoardView(QGraphicsView):
 
     def _capture_layout_payload(self) -> dict[str, Any]:
         items: dict[str, dict[str, Any]] = {}
+        drag_start_positions = {item: start for item, start, _z in self._manual_item_drag_items}
         for image_id, item in self._image_items.items():
             if isinstance(item, BoardImageItem):
                 width = item.display_width
@@ -1892,9 +1895,10 @@ class ProjectBoardView(QGraphicsView):
                 rect = item.mapToScene(item.boundingRect()).boundingRect()
                 width = rect.width()
                 height = rect.height()
+            position = drag_start_positions.get(item, item.pos())
             items[str(image_id)] = {
-                "x": float(item.pos().x()),
-                "y": float(item.pos().y()),
+                "x": float(position.x()),
+                "y": float(position.y()),
                 "width": float(width),
                 "height": float(height),
                 "visible": bool(item.isVisible()),
@@ -2116,6 +2120,10 @@ class ProjectBoardView(QGraphicsView):
         event.accept()
 
     def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape and self._manual_item_drag_active:
+            self._finish_manual_item_drag(commit=False)
+            event.accept()
+            return
         undo_modifier = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier
         if event.matches(QKeySequence.StandardKey.Redo):
             history = getattr(self.window(), "edit_history", None)
@@ -2217,7 +2225,6 @@ class ProjectBoardView(QGraphicsView):
                 self._manual_item_drag_anchor_item = item
                 self._manual_item_drag_start_viewport = event.position().toPoint()
                 self._manual_item_drag_start_scene = scene_press_pos
-                self._manual_item_drag_delta = QPointF()
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
@@ -2315,101 +2322,46 @@ class ProjectBoardView(QGraphicsView):
         if not items:
             self._reset_manual_item_drag()
             return
-        self._manual_item_drag_items = [
-            (item, QPointF(item.pos()), QRectF(item.sceneBoundingRect()), float(item.opacity()))
-            for item in items
-        ]
+        self.flush_pending_layout_change()
+        self._manual_item_drag_items = [(item, QPointF(item.pos()), item.zValue()) for item in items]
         self._manual_item_drag_active = True
         self._manual_item_drag_pending = False
-        self._manual_item_drag_delta = QPointF()
         self._begin_item_drag_layout_batch()
-        for item, _pos, rect, _opacity in self._manual_item_drag_items:
+        # Move the actual items so Qt invalidates both their old and new bounds.
+        # Temporarily lift them above the rest of the board while they follow the pointer.
+        front = len(self._image_items) + 10
+        for item, _pos, z in self._manual_item_drag_items:
             item._begin_layout_interaction()
-            item.setOpacity(0.0)
-            self._update_scene_rect(rect.adjusted(-8, -8, 8, 8))
+            item.setZValue(front + z)
 
     def _update_manual_item_drag(self, delta: QPointF) -> None:
-        if not self._manual_item_drag_active:
-            return
-        previous_delta = QPointF(self._manual_item_drag_delta)
-        self._manual_item_drag_delta = QPointF(delta)
-        dirty_rects: list[QRectF] = []
-        for _item, _start_pos, rect, _opacity in self._manual_item_drag_items:
-            dirty_rects.append(rect.translated(previous_delta).adjusted(-8, -8, 8, 8))
-            dirty_rects.append(rect.translated(self._manual_item_drag_delta).adjusted(-8, -8, 8, 8))
-        self._update_scene_rects(dirty_rects)
+        for item, start_pos, _z in self._manual_item_drag_items:
+            item.setPos(start_pos + delta)
 
     def _finish_manual_item_drag(self, *, commit: bool) -> None:
         if not self._manual_item_drag_active and not self._manual_item_drag_pending:
             return
-        final_delta = QPointF(self._manual_item_drag_delta)
-        items = list(self._manual_item_drag_items)
-        dirty_rects: list[QRectF] = []
-        for item, start_pos, rect, opacity in items:
-            if commit:
-                item.setPos(start_pos + final_delta)
-            item.setOpacity(opacity)
+        for item, start_pos, z in self._manual_item_drag_items:
+            if not commit:
+                item.setPos(start_pos)
+            item.setZValue(z)
             item._finish_layout_interaction()
-            dirty_rects.append(rect.translated(final_delta).adjusted(-8, -8, 8, 8))
-            dirty_rects.append(item.sceneBoundingRect().adjusted(-8, -8, 8, 8))
+        if not commit:
+            self._item_drag_layout_pending = False
         self._reset_manual_item_drag()
         self._finish_item_drag_layout_batch()
-        self._update_scene_rects(dirty_rects)
+        self._schedule_visible_quality()
 
     def _reset_manual_item_drag(self) -> None:
         self._manual_item_drag_pending = False
         self._manual_item_drag_active = False
         self._manual_item_drag_start_viewport = QPoint()
         self._manual_item_drag_start_scene = QPointF()
-        self._manual_item_drag_delta = QPointF()
         self._manual_item_drag_anchor_item = None
         self._manual_item_drag_items = []
 
-    def _update_scene_rect(self, rect: QRectF) -> None:
-        self._update_scene_rects([rect])
-
-    def _update_scene_rects(self, rects: list[QRectF]) -> None:
-        dirty_rect = QRect()
-        has_dirty_rect = False
-        viewport_bounds = self.viewport().rect()
-        for rect in rects:
-            if rect.isNull() or not rect.isValid():
-                continue
-            polygon = self.mapFromScene(rect)
-            viewport_rect = polygon.boundingRect().adjusted(-4, -4, 4, 4)
-            viewport_rect = viewport_rect.intersected(viewport_bounds)
-            if viewport_rect.isNull() or not viewport_rect.isValid():
-                continue
-            dirty_rect = viewport_rect if not has_dirty_rect else dirty_rect.united(viewport_rect)
-            has_dirty_rect = True
-        if has_dirty_rect:
-            self.viewport().update(dirty_rect)
-
-    def drawForeground(self, painter: QPainter, rect: QRectF) -> None:
-        super().drawForeground(painter, rect)
-        if not self._manual_item_drag_active or not self._manual_item_drag_items:
-            return
-        painter.save()
-        painter.setOpacity(0.92)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
-        for item, _start_pos, source_rect, _opacity in self._manual_item_drag_items:
-            target_rect = source_rect.translated(self._manual_item_drag_delta)
-            if not target_rect.intersects(rect):
-                continue
-            pixmap = item.pixmap()
-            if pixmap.isNull():
-                continue
-            painter.drawPixmap(
-                target_rect,
-                pixmap,
-                QRectF(0, 0, pixmap.width(), pixmap.height()),
-            )
-        painter.restore()
-
     def drawBackground(self, painter: QPainter, rect: QRectF) -> None:
         painter.fillRect(rect, theme_color("canvas"))
-        if self._manual_item_drag_active:
-            return
         minor_pen = QPen(theme_color("grid"))
         minor_pen.setWidth(0)
         major_pen = QPen(theme_color("grid_major"))
@@ -2601,6 +2553,8 @@ class ProjectBoardView(QGraphicsView):
         self._layout_change_timer.start()
 
     def flush_pending_layout_change(self) -> bool:
+        if self._manual_item_drag_active:
+            return False
         if self._item_drag_layout_pending:
             self._item_drag_layout_pending = False
             self._layout_change_pending = True

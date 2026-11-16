@@ -15,7 +15,7 @@ class RemovalRecovery:
             window._last_removal_undo = latest[0]
             window.undo_removal_action.setEnabled(True)
         layout = window.settings_sections["backup"]
-        button = QPushButton('回收区…')
+        button = QPushButton('旧版回收记录…')
         button.setToolTip('恢复本次或之前删除的图片、标签与项目关联；退出应用后仍保留')
         button.clicked.connect(self.open)
         layout.addWidget(button)

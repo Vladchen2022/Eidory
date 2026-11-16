@@ -67,7 +67,7 @@ class TaskCenter:
         self.references = []
         window.image_upscaler.result_button.hide()
         window.preview_ai.entry.hide()
-        self.update_counts("upscale", window.image_upscaler.repo.all())
+        self.set_counts("upscale", *window.image_upscaler.repo.task_counts())
         self.refresh_references()
 
     def tab_changed(self, index):
@@ -101,6 +101,13 @@ class TaskCenter:
     def update_counts(self, source, jobs):
         ready = sum(j["state"] == "ready" for j in jobs)
         failed = sum(j["state"] in {"failed", "offline", "missing"} for j in jobs)
+        self.set_counts(source, ready, failed)
+        if source == "ai" and self.dialog.isVisible() and self.tabs.currentIndex() == 2:
+            self.refresh_ai(jobs=jobs)
+
+    def set_counts(self, source, ready, failed):
+        if source == "upscale" and self.counts.get(source) == (ready, failed):
+            return
         self.counts[source] = (ready, failed)
         tab = 1 if source == "upscale" else 2
         title = "AI 放大" if tab == 1 else "AI 生图与编辑"
@@ -111,8 +118,6 @@ class TaskCenter:
         parts = [title] + ([f"待审 {ready}"] if ready else []) + ([f"异常 {failed}"] if failed else [])
         self.tabs.setTabText(tab, " · ".join(parts))
         self.update_header()
-        if source == "ai" and self.dialog.isVisible() and self.tabs.currentIndex() == 2:
-            self.refresh_ai(jobs=jobs)
 
     def refresh_references(self):
         self.references = self.w.reference_generation.repo.references_for_review()
@@ -124,6 +129,8 @@ class TaskCenter:
             self.refresh_ai(jobs=jobs)
 
     def update_index_count(self, failed):
+        if self.counts.get("index") == (0, failed):
+            return
         self.counts["index"] = (0, failed)
         self.tabs.setTabText(0, "索引与识别" + (f" · 异常 {failed}" if failed else ""))
         self.update_header()
@@ -156,7 +163,8 @@ class TaskCenter:
             self.ai_table.setCurrentCell(-1, -1)
             for row, job in enumerate(jobs):
                 reference = job.get("origin") != "preview"
-                label = "项目参考" if reference else "局部编辑" if job.get("mode") == "edit" else "生图"
+                label = ("项目参考" if reference else
+                         {"edit": "局部编辑", "reference": "多图参考"}.get(job.get("mode"), "生图"))
                 name = (f"{job['project_title']} / {job['node_title']}" if reference else
                         Path(job.get("source_path") or "").name or (job.get("prompt") or "图片任务")[:100])
                 states = STATE_LABELS if reference else LABELS

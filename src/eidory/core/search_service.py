@@ -108,6 +108,8 @@ class SearchService:
         status_filter: str | None = None,
         virtual_filter: str | None = None,
         allowed_image_ids: set[int] | None = None,
+        orientation: str | None = None,
+        limit: int | None = None,
         excluded_folder_path_prefixes: Sequence[str] | None = None,
         excluded_collection_ids: Sequence[int] | None = None,
     ) -> SemanticSearchResult:
@@ -123,10 +125,12 @@ class SearchService:
                 virtual_filter=virtual_filter,
                 excluded_folder_path_prefixes=excluded_folder_path_prefixes,
                 excluded_collection_ids=excluded_collection_ids,
-                limit=None,
+                limit=limit if allowed_image_ids is None else None,
             )
             if allowed_image_ids is not None:
                 images = [image for image in images if image.id in allowed_image_ids]
+                if limit is not None:
+                    images = images[:limit]
             return SemanticSearchResult(
                 images=images,
                 searchable_count=len(images),
@@ -145,12 +149,15 @@ class SearchService:
             tag_match_mode=tag_match_mode,
             status_filter=status_filter,
             virtual_filter=virtual_filter,
+            orientation=orientation,
             excluded_folder_path_prefixes=excluded_folder_path_prefixes,
             excluded_collection_ids=excluded_collection_ids,
         )
         if allowed_image_ids is not None:
             candidate_ids = [image_id for image_id in candidate_ids if image_id in allowed_image_ids]
         candidate_limit = adaptive_candidate_limit(len(candidate_ids))
+        if limit is not None:
+            candidate_limit = min(candidate_limit, limit)
         if candidate_limit == 0:
             return SemanticSearchResult(
                 images=[],
@@ -187,13 +194,10 @@ class SearchService:
         allowed_image_ids: set[int] | None = None,
         excluded_folder_path_prefixes: Sequence[str] | None = None,
         excluded_collection_ids: Sequence[int] | None = None,
+        limit: int | None = None,
+        orientation: str | None = None,
     ) -> SemanticSearchResult:
-        query_vector = self.store.embedding_vector_for_image(
-            image_id,
-            model_name=self.embedding_provider.model_name,
-            model_revision=self.embedding_provider.model_revision,
-            embedding_dim=self.embedding_provider.dim,
-        )
+        query_vector = self.image_embedding(image_id)
         if query_vector is None:
             return SemanticSearchResult(images=[], searchable_count=0, candidate_limit=0)
 
@@ -209,6 +213,7 @@ class SearchService:
             tag_match_mode=tag_match_mode,
             status_filter=status_filter,
             virtual_filter=virtual_filter,
+            orientation=orientation,
             excluded_folder_path_prefixes=excluded_folder_path_prefixes,
             excluded_collection_ids=excluded_collection_ids,
         )
@@ -217,6 +222,8 @@ class SearchService:
             candidate_ids = [candidate_id for candidate_id in candidate_ids if candidate_id in allowed_image_ids]
 
         candidate_limit = adaptive_candidate_limit(len(candidate_ids))
+        if limit is not None:
+            candidate_limit = min(candidate_limit, limit)
         if candidate_limit == 0:
             return SemanticSearchResult(
                 images=[],
@@ -235,6 +242,14 @@ class SearchService:
             images=self.store.images_by_ids(image_ids, scores),
             searchable_count=len(candidate_ids),
             candidate_limit=candidate_limit,
+        )
+
+    def image_embedding(self, image_id: int) -> np.ndarray | None:
+        return self.store.embedding_vector_for_image(
+            image_id,
+            model_name=self.embedding_provider.model_name,
+            model_revision=self.embedding_provider.model_revision,
+            embedding_dim=self.embedding_provider.dim,
         )
 
     def color_search(

@@ -568,6 +568,35 @@ class ProjectBoardViewTest(unittest.TestCase):
         self.assertEqual(emitted, [True])
         self.assertTrue(event.isAccepted())
 
+    def test_under_budget_memory_trim_skips_eviction_work(self) -> None:
+        board = self._board()
+        pixmap = QPixmap(32, 32)
+        pixmap.fill(QColor("#445566"))
+        for image_id in range(5):
+            item = BoardImageItem(image_id=image_id, pixmap=pixmap, file_path=f"/tmp/{image_id}.jpg")
+            board.scene().addItem(item)
+            board._image_items[image_id] = item
+        expected = sum(board._item_pixel_cost(item) for item in board._image_items.values())
+        budget = expected * 2
+        with patch.object(board, "_quality_side_limit", side_effect=AssertionError("No eviction needed")), patch.object(board, "_item_pixel_cost", wraps=board._item_pixel_cost) as cost:
+            self.assertEqual(board.trim_image_memory(budget), expected)
+            self.assertEqual(cost.call_count, len(board._image_items))
+        self.assertEqual(board._image_memory_budget, budget)
+
+    def test_over_budget_memory_trim_preserves_display_geometry(self) -> None:
+        board = self._board()
+        pixmap = QPixmap(512, 512)
+        pixmap.fill(QColor("#445566"))
+        item = BoardImageItem(image_id=1, pixmap=pixmap, file_path="/tmp/1.jpg")
+        board.scene().addItem(item)
+        board._image_items[1] = item
+        item.setPos(123, 456)
+        geometry = (item.pos(), item.display_width, item.display_height)
+        budget = 128 * 1024
+        self.assertLessEqual(board.trim_image_memory(budget), budget)
+        self.assertLessEqual(max(item.source_pixmap().width(), item.source_pixmap().height()), 128)
+        self.assertEqual((item.pos(), item.display_width, item.display_height), geometry)
+
     def test_cached_pixmap_respects_max_side(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             image_path = Path(tmp) / "large.jpg"
@@ -653,7 +682,7 @@ class ProjectBoardViewTest(unittest.TestCase):
 
         self.assertEqual(notifications, ["changed"])
 
-    def test_board_mouse_drag_commits_position_once_on_release(self) -> None:
+    def test_board_mouse_drag_moves_single_item_and_commits_once_on_release(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             image_path = Path(tmp) / "source.jpg"
             pixmap = QPixmap(640, 360)
@@ -672,10 +701,17 @@ class ProjectBoardViewTest(unittest.TestCase):
             board.layoutChanged.connect(lambda: notifications.append("changed"))
 
             start = board.mapFromScene(item.sceneBoundingRect().center())
+            old_edge = board.mapFromScene(item.sceneBoundingRect().topLeft()) + QPoint(10, 10)
             QTest.mousePress(board.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start)
             QTest.mouseMove(board.viewport(), start + QPoint(90, 45), delay=0)
 
-            self.assertEqual(QPoint(int(item.pos().x()), int(item.pos().y())), original_pos)
+            self.assertGreater(item.pos().x(), original_pos.x())
+            self.assertGreater(item.pos().y(), original_pos.y())
+            self.assertEqual(item.opacity(), 1.0)
+            self.assertIsNot(board.itemAt(old_edge), item)
+            during_drag = board.layout_payload()["items"]["1"]
+            self.assertEqual(QPoint(int(during_drag["x"]), int(during_drag["y"])), original_pos)
+            self.assertEqual(notifications, [])
 
             QTest.mouseRelease(
                 board.viewport(),

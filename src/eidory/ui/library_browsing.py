@@ -27,12 +27,16 @@ class GalleryReader(QObject):
         selected = w.grid_view.selected_image_ids()
         current = w.grid_view.current_image()
         current_id = current.id if current else None
+        # Clearing a scrolled wall resets its scrollbar synchronously. A
+        # load-more request from that signal would supersede this first page.
+        w._loading_more_images = True
         if not append:
             w.grid_view.set_images([])
         token = (serial, w.semantic_search_revision, w.grid_view.content_revision)
-        w._loading_more_images = True
         w.statusBar().showMessage('正在载入图片…')
         def work():
+            if w._closing or serial != self.serial or token[1] != w.semantic_search_revision:
+                return
             start = time.perf_counter()
             try:
                 if reveal_image_id is not None:
@@ -60,21 +64,25 @@ class GalleryReader(QObject):
         w = self._window()
         if w._closing or token[0] != self.serial:
             return
-        w._loading_more_images = False
         if token[1] != w.semantic_search_revision or token[2] != w.grid_view.content_revision or w.current_result_mode != 'library':
+            w._loading_more_images = False
             return
         if isinstance(result, Exception):
+            w._loading_more_images = False
             w.statusBar().showMessage('图片载入失败，可切换文件夹后重试：' + str(result))
             return
-        if append:
-            w.grid_view.append_images(result)
-        else:
-            w.grid_view.set_images(result, selected_image_ids=selected, current_image_id=current_id)
-        w.current_offset = w.grid_view.rowCount()
-        w.load_more_button.setEnabled(len(result) >= limit)
+        try:
+            if append:
+                w.grid_view.append_images(result)
+            else:
+                w.grid_view.set_images(result, selected_image_ids=selected, current_image_id=current_id)
+            w.current_offset = w.grid_view.rowCount()
+            w.load_more_button.setEnabled(len(result) >= limit)
+        finally:
+            w._loading_more_images = False
+        w._set_result_status(f'已加载 {w.current_offset} 张')
         if reveal is not None:
             w.grid_view.select_image_id(reveal)
-        w._set_result_status(f'已加载 {w.current_offset} 张')
 
 
 class LibraryBrowsingMixin:
@@ -153,6 +161,7 @@ class LibraryBrowsingMixin:
             not self._loading_more_images
             and self.current_result_mode == "library"
             and not self.search_filters
+            and self.grid_view.rowCount() > 0
             and self.load_more_button.isEnabled()
         )
 

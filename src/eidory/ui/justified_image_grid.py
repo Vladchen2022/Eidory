@@ -25,7 +25,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QColor, QDrag, QImage, QImageReader, QKeySequence, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QAbstractScrollArea, QApplication
 
-from eidory.core.media_types import is_supported_video
+from eidory.core.media_types import is_supported_image, is_supported_video
 from eidory.models import ImageItem
 from eidory.ui.collection_tree import IMAGE_IDS_MIME, CollectionTreeWidget
 from eidory.ui.drop_import_box import payload_from_mime_data, payload_supports_mime_data
@@ -44,9 +44,11 @@ class JustifiedImageGridView(QAbstractScrollArea):
     imageContextMenuRequested = Signal(object, object)
     filesDropped = Signal(object)
     dropPayloadDropped = Signal(object)
+    replacementFileDropped = Signal(object, str)
 
-    def __init__(self, thumbnail_size: int = 180, spacing: int = 4):
+    def __init__(self, thumbnail_size: int = 180, spacing: int = 4, *, allow_file_operations: bool = True):
         super().__init__()
+        self._allow_file_operations = allow_file_operations
         self._images: list[ImageItem] = []
         self._indexes_by_image_id: dict[int, int] = {}
         self._rects: list[QRect] = []
@@ -61,6 +63,7 @@ class JustifiedImageGridView(QAbstractScrollArea):
         self._selection_anchor = -1
         self._drag_start_position: QPoint | None = None
         self._drag_start_index = -1
+        self._replacement_hover_id: int | None = None
         self._pending_single_selection_index: int | None = None
         self._right_context_press = False
         self._debug_input = os.environ.get('EIDORY_DEBUG_INPUT') == '1'
@@ -78,6 +81,11 @@ class JustifiedImageGridView(QAbstractScrollArea):
         self._resize_layout_timer.setSingleShot(True)
         self._resize_layout_timer.setInterval(RESIZE_LAYOUT_DELAY_MS)
         self._resize_layout_timer.timeout.connect(self._run_scheduled_layout_rebuild)
+        self._pending_scroll_restore: tuple[int, int] | None = None
+        self._scroll_restore_timer = QTimer(self)
+        self._scroll_restore_timer.setSingleShot(True)
+        self._scroll_restore_timer.setInterval(RESIZE_LAYOUT_DELAY_MS)
+        self._scroll_restore_timer.timeout.connect(self._finish_scroll_restore)
         self._load_generation = 0
         self._image_loader = BoardImageLoader(self)
         self._image_loader.loaded.connect(self._handle_current_pixmap_loaded)
@@ -88,8 +96,8 @@ class JustifiedImageGridView(QAbstractScrollArea):
         self._loaded_pixmap_flush_batch_size = 8
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setAcceptDrops(True)
-        self.viewport().setAcceptDrops(True)
+        self.setAcceptDrops(allow_file_operations)
+        self.viewport().setAcceptDrops(allow_file_operations)
         self.viewport().setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.viewport().installEventFilter(self)
         self.verticalScrollBar().valueChanged.connect(self._handle_scroll_value_changed)
@@ -113,14 +121,11 @@ class JustifiedImageGridView(QAbstractScrollArea):
                 return True
             if event.type() in {QEvent.Type.DragEnter, QEvent.Type.DragMove}:
                 if self._supports_external_import_drop(event.mimeData()):
-                    event.setDropAction(Qt.DropAction.CopyAction)
-                    event.accept()
+                    self._accept_external_drag(event)
                     return True
             if event.type() == QEvent.Type.Drop:
                 if self._supports_external_import_drop(event.mimeData()):
-                    self.dropPayloadDropped.emit(payload_from_mime_data(event.mimeData()))
-                    event.setDropAction(Qt.DropAction.CopyAction)
-                    event.accept()
+                    self._handle_external_drop(event)
                     return True
             if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
                 self._right_context_press = False
@@ -291,6 +296,21 @@ class JustifiedImageGridView(QAbstractScrollArea):
             self._resize_layout_timer.start()
         else:
             self._update_scroll_range()
+        if self._scroll_restore_timer.isActive():
+            self._scroll_restore_timer.start()
+
+    def restore_scroll_position(self, value: int) -> None:
+        """Restore after the result controls and viewport finish resizing."""
+        self._pending_scroll_restore = (self.content_revision, value)
+        self._scroll_restore_timer.start()
+
+    def _finish_scroll_restore(self) -> None:
+        pending, self._pending_scroll_restore = self._pending_scroll_restore, None
+        if pending is None or pending[0] != self.content_revision:
+            return
+        if self.viewport().width() != self._layout_viewport_width:
+            self._rebuild_layout()
+        self.verticalScrollBar().setValue(pending[1])
 
     def _handle_scroll_value_changed(self, _value: int) -> None:
         if abs(_value - getattr(self, '_load_viewport_y', 0)) >= max(1, self.viewport().height() // 2):
@@ -299,12 +319,13 @@ class JustifiedImageGridView(QAbstractScrollArea):
         self._schedule_viewport_update()
 
     def hideEvent(self, event) -> None:
+        self._set_replacement_hover(None)
         self._reset_image_requests()
         super().hideEvent(event)
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self.viewport())
-        painter.fillRect(event.rect(), self.palette().base())
+        painter.fillRect(event.rect(), theme_color("gallery"))
         offset_y = self.verticalScrollBar().value()
         visible = self.viewport().rect()
         visible_content_top = offset_y + visible.top()
@@ -354,6 +375,23 @@ class JustifiedImageGridView(QAbstractScrollArea):
                     painter.drawRect(draw_rect.adjusted(0, 0, -1, -1))
                     painter.setPen(pen)
                 self._draw_project_reference_badge(painter, draw_rect, image)
+                if image.id == self._replacement_hover_id:
+                    self._draw_replacement_target(painter, draw_rect)
+
+    def _draw_replacement_target(self, painter: QPainter, rect: QRect) -> None:
+        painter.save()
+        painter.setPen(QPen(theme_color("accent"), 3))
+        painter.drawRect(rect.adjusted(2, 2, -3, -3))
+        label = '松开以对比替换'
+        metrics = painter.fontMetrics()
+        box = QRect(0, 0, min(rect.width() - 8, metrics.horizontalAdvance(label) + 16), metrics.height() + 8)
+        if box.width() > 0 and box.height() <= rect.height() - 8:
+            box.moveCenter(rect.center())
+            painter.fillRect(box, QColor(0, 0, 0, 215))
+            painter.setPen(QColor("white"))
+            painter.drawText(box.adjusted(5, 0, -5, 0), Qt.AlignmentFlag.AlignCenter,
+                             metrics.elidedText(label, Qt.TextElideMode.ElideRight, box.width() - 10))
+        painter.restore()
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -414,27 +452,67 @@ class JustifiedImageGridView(QAbstractScrollArea):
 
     def dragEnterEvent(self, event) -> None:
         if self._supports_external_import_drop(event.mimeData()):
-            event.setDropAction(Qt.DropAction.CopyAction)
-            event.accept()
+            self._accept_external_drag(event)
             return
         super().dragEnterEvent(event)
 
     def dragMoveEvent(self, event) -> None:
         if self._supports_external_import_drop(event.mimeData()):
-            event.setDropAction(Qt.DropAction.CopyAction)
-            event.accept()
+            self._accept_external_drag(event)
             return
         super().dragMoveEvent(event)
 
+    def dragLeaveEvent(self, event) -> None:
+        self._set_replacement_hover(None)
+        super().dragLeaveEvent(event)
+
     def dropEvent(self, event) -> None:
         if self._supports_external_import_drop(event.mimeData()):
-            self.dropPayloadDropped.emit(payload_from_mime_data(event.mimeData()))
-            event.setDropAction(Qt.DropAction.CopyAction)
-            event.accept()
+            self._handle_external_drop(event)
             return
         super().dropEvent(event)
 
+    def _accept_external_drag(self, event) -> None:
+        target = self._replacement_target(event)
+        self._set_replacement_hover(target[0].id if target else None)
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
+
+    def _handle_external_drop(self, event) -> None:
+        self._set_replacement_hover(None)
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
+        target = self._replacement_target(event)
+        if target and Path(target[1]).is_file():
+            self.replacementFileDropped.emit(*target)
+        else:
+            self.dropPayloadDropped.emit(payload_from_mime_data(event.mimeData()))
+
+    def _replacement_target(self, event) -> tuple[ImageItem, str] | None:
+        mime = event.mimeData()
+        if mime.hasFormat(IMAGE_IDS_MIME):
+            return None
+        urls = mime.urls()
+        if len(urls) != 1 or not urls[0].isLocalFile():
+            return None
+        path = urls[0].toLocalFile()
+        if not (is_supported_image(path) or Path(path).suffix.lower() == '.avif'):
+            return None
+        target = self.image_at(self._index_at(event.position().toPoint()))
+        if target is None or target.is_missing or not is_supported_image(target.file_path):
+            return None
+        return target, path
+
+    def _set_replacement_hover(self, image_id: int | None) -> None:
+        if self._replacement_hover_id == image_id:
+            return
+        ids = self._replacement_hover_id, image_id
+        self._replacement_hover_id = image_id
+        self._update_selection_indexes({self._indexes_by_image_id.get(item, -1) for item in ids})
+
     def wheelEvent(self, event) -> None:
+        self._scroll_restore_timer.stop()
+        self._pending_scroll_restore = None
         delta = event.angleDelta().y()
         bar = self.verticalScrollBar()
         bar.setValue(bar.value() - delta)
@@ -503,7 +581,8 @@ class JustifiedImageGridView(QAbstractScrollArea):
 
     def _handle_mouse_move(self, point: QPoint, buttons: Qt.MouseButton) -> bool:
         if (
-            buttons & Qt.MouseButton.LeftButton
+            self._allow_file_operations
+            and buttons & Qt.MouseButton.LeftButton
             and self._drag_start_position is not None
             and (point - self._drag_start_position).manhattanLength()
             >= QApplication.startDragDistance()
@@ -857,7 +936,7 @@ class JustifiedImageGridView(QAbstractScrollArea):
             return cached
 
         if schedule_load:
-            self._schedule_pixmap_load(key)
+            self._schedule_pixmap_load(key, image.file_path)
             return QPixmap()
 
         pixmap = QPixmap()
@@ -906,15 +985,14 @@ class JustifiedImageGridView(QAbstractScrollArea):
                 keys.add(key)
         return keys
 
-    def _schedule_pixmap_load(self, key: PixmapCacheKey) -> None:
-        if key in self._pending_pixmap_loads:
+    def _schedule_pixmap_load(self, key: PixmapCacheKey, original_path: str) -> None:
+        if key in self._pending_pixmap_loads or key in self._loaded_pixmap_results:
             return
         if len(self._pending_pixmap_loads) >= self._pending_load_limit:
             return
         self._pending_pixmap_loads.add(key)
         source, _mtime, _size, max_side = key
-        original = next((i.file_path for i in self._images if i.thumbnail_path == source), source)
-        self._image_loader.request((self._load_generation, key), list(dict.fromkeys([source, original])), max_side, urgent=True)
+        self._image_loader.request((self._load_generation, key), list(dict.fromkeys([source, original_path])), max_side, urgent=True)
 
     def _reset_image_requests(self):
         self._load_generation += 1

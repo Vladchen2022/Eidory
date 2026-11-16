@@ -12,6 +12,7 @@ import pytest
 
 from eidory.config import AppPaths
 from eidory.core.metadata_store import MetadataStore
+from eidory.core.recycle_bin import RecycleBin
 from eidory.core.scanner import ImageScanner
 from eidory.core.thumbnailer import Thumbnailer
 from eidory.core.upscale_workflow import UpscaleWorkflow
@@ -305,6 +306,27 @@ def test_removed_image_with_no_live_folder_migrates_recovery(workspace,tmp_path)
     data,_=restore_workspace(package,tmp_path/'restored')
     record=json.loads(gzip.decompress((data/'recovery-records/removed.json.gz').read_bytes()))
     assert Path(record['snapshot']['images'][0]['file_path']).read_bytes()==b'recoverable original'
+
+
+def test_recycle_bin_sources_and_vectors_are_restored_after_migration(workspace, tmp_path):
+    paths, store, images, _ = workspace
+    image = store.get_image(images[0]["id"])
+    original = Path(image.file_path).read_bytes()
+    service = RecycleBin(store, paths.data_dir, paths.thumbnail_dir)
+    assert service.move([image], move_source=True, batch_id="test-migration").image_ids == [image.id]
+    package, manifest = exported(workspace, tmp_path)
+    data, _ = restore_workspace(package, tmp_path / "restored")
+    restored_store = MetadataStore(data / "eidory.sqlite3")
+    restored_store.initialize()
+    assert manifest["counts"]["library_trash"] == 1
+    assert restored_store.get_image(image.id) is None
+    result = RecycleBin(restored_store, data, data / "thumbnails").restore([image.id])
+    assert result.errors == []
+    restored = restored_store.get_image(image.id)
+    assert Path(restored.file_path).is_relative_to(tmp_path / "restored")
+    assert Path(restored.file_path).read_bytes() == original
+    assert restored.embedding_status == "ready"
+    assert restored_store.snapshot_images_for_restore([image.id])["ai_vision_tags"][0]["notes"] == "保留标签与细节"
 
 
 def test_switching_back_clears_only_managed_model_environment(tmp_path,monkeypatch):

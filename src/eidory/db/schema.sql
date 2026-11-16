@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS images (
     embedding_status TEXT NOT NULL DEFAULT 'pending',
     is_missing INTEGER NOT NULL DEFAULT 0,
     is_favorite INTEGER NOT NULL DEFAULT 0,
+    board_only INTEGER NOT NULL DEFAULT 0,
     note TEXT,
     FOREIGN KEY(folder_id) REFERENCES folders(id) ON DELETE CASCADE,
     CHECK(thumbnail_status IN ('pending', 'ready', 'failed')),
@@ -68,6 +69,22 @@ CREATE INDEX IF NOT EXISTS idx_images_missing_duration
 ON images(is_missing, duration_ms, id);
 CREATE INDEX IF NOT EXISTS idx_images_missing_pixels
 ON images(is_missing, (width * height), id);
+CREATE INDEX IF NOT EXISTS idx_images_thumbnail_path ON images(thumbnail_path)
+WHERE thumbnail_path IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS library_trash (
+    image_id INTEGER PRIMARY KEY,
+    file_path TEXT NOT NULL UNIQUE,
+    stored_path TEXT,
+    source_pending INTEGER NOT NULL DEFAULT 0,
+    thumbnail_path TEXT,
+    deleted_at TEXT NOT NULL,
+    batch_id TEXT NOT NULL,
+    snapshot_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_library_trash_batch ON library_trash(batch_id, image_id);
+CREATE INDEX IF NOT EXISTS idx_library_trash_thumbnail ON library_trash(thumbnail_path)
+WHERE thumbnail_path IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS image_hashes (
     image_id INTEGER PRIMARY KEY,
@@ -472,6 +489,9 @@ CREATE TABLE IF NOT EXISTS image_upscale_jobs (
     payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_upscale_image ON image_upscale_jobs(image_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_upscale_state ON image_upscale_jobs(json_extract(payload, '$.state'), created_at);
+CREATE INDEX IF NOT EXISTS idx_upscale_batch ON image_upscale_jobs(json_extract(payload, '$.batch_id'), created_at)
+WHERE json_extract(payload, '$.batch_id') IS NOT NULL;
 CREATE TABLE IF NOT EXISTS duplicate_reviews (
     fingerprint TEXT PRIMARY KEY,
     decision TEXT NOT NULL,

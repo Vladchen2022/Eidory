@@ -184,7 +184,7 @@ def find_duplicate_groups(
             left, right = signatures[member.image.id], signatures[match_id]
             if left is None or right is None:
                 continue
-            structural, color_error = _comparison_scores(left, right)
+            structural, color_error = comparison_scores(left, right)
             if structural < 0.90 or color_error > 0.12:
                 continue
             distance = hamming_distance(member.dhash, other.dhash)
@@ -228,7 +228,7 @@ def _comparison_signature(image: ImageItem) -> np.ndarray | None:
     return None
 
 
-def _comparison_scores(left: np.ndarray, right: np.ndarray) -> tuple[float, float]:
+def comparison_scores(left: np.ndarray, right: np.ndarray) -> tuple[float, float]:
     """Mean local structural similarity plus normalized RGB absolute error.
 
     Scores are comparison heuristics, not probabilities of being duplicates.

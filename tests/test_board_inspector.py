@@ -1,6 +1,7 @@
 from copy import deepcopy
 
-from PySide6.QtCore import QPointF, Qt
+import pytest
+from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtTest import QTest
 
@@ -53,6 +54,71 @@ def test_board_has_inline_inspector_and_grade_changes_preserve_selection_geometr
     assert board._image_items[iid].pos() == QPointF(721,419)
 
 
+def test_semantic_board_hides_node_reference_controls_when_switching_projects(window, library):
+    w = window
+    image = library[2][0]
+    semantic_id = w.store.create_temporary_project('语义探针验收', [image.id], kind='semantic')
+    board = w.project_board_view
+    inspector = w.creative_flow.board_inspector
+    tab = w.creative_flow.reference_index
+    node_controls = (inspector.scope, *inspector.quick_grades.values(), inspector.scope_label,
+                     inspector.purpose_label, inspector.purpose, inspector.note_label, inspector.note)
+
+    w._open_project_sidebar_entry('temporary', semantic_id)
+    board.select_image_id(image.id)
+    assert w.right_tab_widget.isTabVisible(tab)
+    w.right_tab_widget.setCurrentIndex(tab)
+    assert all(widget.isHidden() for widget in node_controls)
+    assert inspector.selection_label.text() == '已选 1 张'
+    assert inspector.remove_button.isVisible() and inspector.remove_button.isEnabled()
+    assert inspector.open_button.isVisible() and inspector.open_button.isEnabled()
+
+    pid, node, _, _ = board_project(w, library[2])
+    board.select_image_id(image.id)
+    assert inspector.scope.currentData() == node.id
+    assert all(not widget.isHidden() for widget in node_controls)
+    assert inspector.quick_grades['primary'].isEnabled()
+
+    w._open_project_sidebar_entry('temporary', semantic_id)
+    board.select_image_id(image.id)
+    assert all(widget.isHidden() for widget in node_controls)
+    assert inspector.selection_label.text() == '已选 1 张'
+
+    w._show_creative_board_for_node(w.store.creative_root_node_id(pid))
+    board.select_image_id(image.id)
+    assert inspector.quick_grades['primary'].isVisible() and inspector.quick_grades['primary'].isEnabled()
+
+
+@pytest.mark.parametrize('kind', ['creative', 'semantic'])
+def test_both_project_boards_show_the_moving_item_before_mouse_release(window, library, app, kind):
+    images = library[2]
+    if kind == 'creative':
+        board_project(window, images)
+    else:
+        project_id = window.store.create_temporary_project('语义探针验收', [images[0].id], kind='semantic')
+        window._open_project_sidebar_entry('temporary', project_id)
+    board = window.project_board_view
+    QTest.qWait(80)
+    item = board._image_items[images[0].id]
+    assert isinstance(item, BoardImageItem)
+    original = QPointF(item.pos())
+    start = board.mapFromScene(item.sceneBoundingRect().center())
+    end = start + QPoint(70, 55)
+    QTest.mousePress(board.viewport(), Qt.MouseButton.LeftButton, pos=start)
+    try:
+        QTest.mouseMove(board.viewport(), end)
+        assert item.pos() != original
+        assert item.opacity() == 1.0
+    finally:
+        QTest.mouseRelease(board.viewport(), Qt.MouseButton.LeftButton, pos=end)
+    app.processEvents()
+    assert window._save_current_board_layout_if_needed()
+    window._board_writer.flush()
+    saved = (window.store.get_creative_node_board_layout(window._current_board_node_id) if kind == 'creative'
+             else window.store.get_temporary_project_board_layout(project_id))
+    assert saved
+
+
 def test_shared_image_requires_explicit_node_and_keeps_other_purposes(window, library):
     w = window
     pid, a, b, inspector = board_project(w, library[2])
@@ -85,6 +151,32 @@ def test_batch_grades_apply_only_selected_references(window, library):
     assert w.workflow_upgrade.state.decision(b.id, ids[2])['status']=='primary'
     assert w.workflow_upgrade.state.decision(a.id, ids[1])['status']=='candidate'
     assert not inspector.note.isEnabled()
+
+
+def test_board_opens_reference_creation_with_selected_images_and_notes(window, library, app):
+    w = window
+    images = library[2]
+    _, node, _, inspector = board_project(w, images)
+    board = w.project_board_view
+    board.select_image_ids([])
+    assert inspector.generate_button.isHidden()
+    board.select_image_id(images[0].id)
+    inspector.note.setPlainText('借用轮廓')
+    board.select_image_ids([images[0].id, images[2].id])
+    assert inspector.generate_button.isVisible() and inspector.generate_button.isEnabled()
+    inspector.generate_button.click()
+    app.processEvents()
+    panel = w.preview_ai.panel
+    assert panel.mode == 'reference'
+    assert panel.board == dict(kind='creative', project_id=node.project_id, node_id=w._current_board_node_id)
+    references = {r['image_id']: r['instruction'] for r in panel.references.values()}
+    assert references == {images[0].id: '借用轮廓', images[2].id: ''}
+    assert not panel.start.isEnabled()
+    panel.prompt.setPlainText('把两个元素画进同一个场景')
+    assert panel.start.isEnabled()
+    panel.close()
+    assert set(board.selected_image_ids()) == set(references)
+    assert w.center_result_stack.currentWidget() is board
 
 
 def test_board_remove_button_and_undo_keep_reference_grade_and_original_file(window, library):

@@ -249,7 +249,7 @@ def test_preview_single_entry_opens_source_and_closes_safely(window, app, librar
     assert panel.image_id == image.id
     assert panel.info['width'] == 120
     assert panel.start.isEnabled()
-    assert '240 × 160' in panel.dimensions.text()
+    assert '480 × 320' in panel.dimensions.text()
     panel.close()
     app.processEvents()
     assert window.image_upscaler.panel is None
@@ -473,7 +473,7 @@ def test_result_can_be_reopened_and_discard_undone_without_new_job(window, app, 
     assert panel.job['id'] == job['id']
     panel.discard.click()
     app.processEvents()
-    assert panel.discard.text() == '撤销丢弃'
+    assert panel.discard.text() == '撤销放弃'
     assert panel.start.isEnabled() and not panel.replace.isEnabled()
     panel.discard.click()
     app.processEvents()
@@ -546,7 +546,29 @@ def test_adopting_custom_size_offers_valid_next_scale(window, app, upscale):
     c.panel.edge.setValue(job['target_width'])
     updated=replacement.replace(job)
     c.media_changed(updated);app.processEvents()
-    assert c.panel.mode.currentIndex()==0
+    assert c.panel.factor()==4
     assert c.panel.start.isEnabled()
-    assert '480 × 320' in c.panel.dimensions.text()
+    assert '960 × 640' in c.panel.dimensions.text()
     c.panel.close()
+
+
+@pytest.mark.parametrize('long_edge,mode,target', [(1024, '4 倍', 4096),
+                                                 (1025, '2 倍', 2050),
+                                                 (2049, '指定长边', 4096),
+                                                 (4096, '指定长边', None)])
+def test_new_upscale_uses_largest_supported_fixed_scale(window, library, app, long_edge, mode, target):
+    image = library[2][0]
+    Image.new('RGB', (long_edge, 400)).save(image.file_path)
+    controller = window.image_upscaler
+    controller.open(image)
+    app.processEvents()
+    panel = controller.panel
+    assert panel.mode.currentText() == mode
+    assert panel.start.isEnabled() == (target is not None)
+    if target is not None:
+        assert f'→ {target} ×' in panel.dimensions.text()
+    if mode == '4 倍':
+        panel.mode.setCurrentIndex(0)
+        panel.refresh()
+        assert panel.factor() == 2
+    panel.close()

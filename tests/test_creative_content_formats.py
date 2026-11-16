@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QPushButton
+from PySide6.QtWidgets import QMessageBox, QPushButton
 
 from test_filter_workflow import app, library, window
 from eidory.core.creative_templates import CREATIVE_TEMPLATES, creative_node_default_format
@@ -148,6 +148,27 @@ def test_only_one_batch_entry_and_skips_locked_and_pending(window):
     assert 'AI 正在' not in w.creative_node_status_label.text()
 
 
+def test_failed_batch_releases_button_after_switching_to_another_project(window):
+    w = window
+    second_id, _ = create(w, 'character')
+    first_id, _ = create(w, 'story')
+    assert first_id == w.current_creative_project_id
+
+    def fail(**_):
+        raise RuntimeError('模型不可用')
+
+    with patch.object(w, '_make_llm_provider', return_value=SimpleNamespace(generate_creative_node_note=fail)):
+        w.generate_all_creative_nodes_button.click()
+        assert not w.generate_all_creative_nodes_button.isEnabled()
+        w._load_creative_project(second_id)
+        with patch.object(QMessageBox, 'warning') as warning:
+            w._poll_events()
+    warning.assert_called_once()
+    assert w.task_control.current is None
+    assert w.generate_all_creative_nodes_button.isEnabled()
+    assert w.current_creative_project_id == second_id
+
+
 def test_organize_keeps_original_visible_and_saves_separate_ideas(window):
     w = window
     pid, nodes = create(w, 'story')
@@ -176,7 +197,14 @@ def test_organize_keeps_original_visible_and_saves_separate_ideas(window):
 
 def test_batch_adopts_only_new_prose_after_user_edits(window):
     w = window
-    pid, nodes = create(w, 'story')
+    flow = w.creative_flow
+    flow.show_planning()
+    flow.start_template.setCurrentIndex(flow.start_template.findData('story'))
+    flow.start_brief.setPlainText('偏远村庄里的修理工作')
+    flow.start_extra.setPlainText('低技术机械时代，不出现魔法')
+    flow.create_button.click()
+    pid = w.current_creative_project_id
+    nodes = w.store.list_creative_nodes(pid)
     text_node = next(n for n in nodes if n.title == '氛围')
     entry_node = next(n for n in nodes if n.title == '地点')
     original_entry = '河谷边，干涸的河床'
@@ -197,7 +225,8 @@ def test_batch_adopts_only_new_prose_after_user_edits(window):
         return CreativeNodeNoteSuggestion(note='龟裂的浅滩', search_query='龟裂浅滩',
             additions=({'name': '龟裂的浅滩', 'visual': '泥土开裂'},)), 'fixture'
     with patch.object(w, '_make_llm_provider', return_value=SimpleNamespace(generate_creative_node_prose=prose, generate_creative_reference_entries=rows)):
-        w._generate_all_creative_node_notes()
+        assert w.generate_all_creative_nodes_button.isEnabled()
+        w.generate_all_creative_nodes_button.click()
         w._poll_events()
     assert w.store.get_creative_node(text_node.id).note == '清晨，冷色天空。'
     assert ws.store.entries(entry_node.id)['rows'] == old_rows

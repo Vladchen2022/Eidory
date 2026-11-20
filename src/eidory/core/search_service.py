@@ -243,11 +243,13 @@ class SearchService:
         )
         query_vector = self.image_embedding(image_id)
         candidate_limit = len(scores)
+        vector_candidates = []
         if query_vector is not None and not self._stop_event.is_set():
             remaining = candidates.keys() - scores.keys()
             shortlist_size = min(len(remaining), self._SIMILAR_SHORTLIST_SIZE)
             candidate_limit += shortlist_size
             matches = self.vector_index.search(query_vector, shortlist_size, allowed_image_ids=remaining)
+            vector_candidates = [matched_id for matched_id, _ in matches]
             signature = visual_signature(reference, source_pixel_limit=MAX_DECODED_IMAGE_PIXELS) if matches else None
             for matched_id, cosine in matches:
                 if cosine < self._MIN_IMAGE_COSINE or self._stop_event.is_set():
@@ -263,8 +265,9 @@ class SearchService:
             pending = {iid: item for iid, item in candidates.items() if scores.get(iid,0)<.94}
             if pending:
                 try:
-                    verified = source_matches(self.store, reference, pending, self._stop_event.is_set,
-                                              sorted(pending, key=lambda i: -scores.get(i,0))[:50])
+                    verified = source_matches(
+                        self.store, reference, pending, self._stop_event.is_set, vector_candidates
+                    )
                     scores.update(verified)
                     candidate_limit = max(candidate_limit, len(scores))
                 except (OSError, ValueError):

@@ -307,9 +307,10 @@ def merge_exact(store, keeper, copies, *, recycle=None):
         return store._trash_images(conn, copies, batch)
 
 
-def record_export(store, image_id, path):
+def record_exports(store, exports):
+    now = utc_now_iso()
     with store.connect() as conn:
-        conn.execute(
+        conn.executemany(
             "INSERT INTO media_exports(image_id,destination,created_at) VALUES(?,?,?)",
-            (image_id, str(path), utc_now_iso()),
+            ((image_id, str(path), now) for image_id, path in exports),
         )

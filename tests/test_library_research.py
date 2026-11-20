@@ -272,6 +272,34 @@ def test_shape_search_through_normal_similarity_service(lib):
     assert service.similar_image_search(source.id, allowed_image_ids={source.id}).images == []
 
 
+def test_interactive_source_search_caps_new_descriptors_and_keeps_cached_matches(lib, monkeypatch):
+    from dataclasses import replace
+
+    store, _, add = lib
+    source = add("source.png", pattern())
+    crop = add("matching-crop.png", pattern().crop((55, 35, 435, 285)))
+    # Simulate a wide scope without generating hundreds of new media files.
+    candidates = {i: replace(source, id=i) for i in range(100, 410)}
+    candidates[crop.id] = crop
+    saved_crop_feature = visual.window_features(crop)
+    candidate_order = list(candidates)
+    computed = []
+
+    def cached_and_computed(_store, items, _kind, compute, _stopped, *, compute_ids):
+        for item in items:
+            if item.id == crop.id:
+                yield item, saved_crop_feature, ""
+            elif item.id in compute_ids:
+                computed.append(item.id)
+                yield item, saved_crop_feature, ""
+
+    monkeypatch.setattr(visual, "feature_rows", cached_and_computed)
+    matches = visual.source_matches(store, source, candidates, lambda: False, candidate_order[-50:-1])
+    assert crop.id in matches
+    assert len(computed) == 160
+    assert candidate_order[-2] in computed
+
+
 def test_research_search_widgets_and_failure_groups(app, window, library):
     from unittest.mock import patch
     from PySide6.QtCore import Qt, QPoint

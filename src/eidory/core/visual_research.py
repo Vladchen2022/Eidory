@@ -34,7 +34,7 @@ def pixels(image, limit, *, original=False, mode="RGB"):
     raise ValueError("无法读取图像")
 
 
-def feature_rows(store, images, kind, compute, stopped=lambda: False):
+def feature_rows(store, images, kind, compute, stopped=lambda: False, *, compute_ids=None):
     stream = iter(images)
     while batch := list(islice(stream, 64)):
         ids = [i.id for i in batch]
@@ -52,12 +52,16 @@ def feature_rows(store, images, kind, compute, stopped=lambda: False):
                 if stopped():
                     return
                 expected = image.file_size, image.modified_time_ns
+                found = cached.get(image.id)
+                current = found is not None and found[:2] == expected
+                if not current and compute_ids is not None and image.id not in compute_ids:
+                    continue
                 value = None
                 try:
                     if signature(image.file_path) != expected:
                         raise ValueError("文件已更改，请先重新扫描")
-                    if image.id in cached and cached[image.id][:2] == expected:
-                        value = cached[image.id][2]
+                    if current:
+                        value = found[2]
                     else:
                         value = compute(image)
                         if signature(image.file_path) != expected:
@@ -108,7 +112,8 @@ def window_features(image):
 
 
 def local_scores(
-    store, reference, candidates, *, rect=None, stopped=lambda: False, progress=None, unreadable=None
+    store, reference, candidates, *, rect=None, stopped=lambda: False, progress=None, unreadable=None,
+    compute_ids=None,
 ):
     source = pixels(reference, 640, original=True)
     if rect:
@@ -126,7 +131,7 @@ def local_scores(
     ranks = []
     unknown = 0
     for index, (img, blob, error) in enumerate(
-        feature_rows(store, candidates, "shape-1", window_features, stopped), 1
+        feature_rows(store, candidates, "shape-1", window_features, stopped, compute_ids=compute_ids), 1
     ):
         if blob is None:
             unknown += 1
@@ -186,7 +191,25 @@ def aligned_score(source, candidate):
 
 
 def source_matches(store, reference, candidates, stopped, vector_ids=()):
-    ranked, _ = local_scores(store, reference, candidates.values(), stopped=stopped)
+    # Search cached shapes across the entire scope, and only compute fresh descriptors
+    # for the most promising candidates during an interactive similarity search.
+    vector_ids = [iid for iid in vector_ids if iid in candidates]
+    limit = 160
+    compute_ids = None
+    if len(candidates) > limit:
+        chosen = dict.fromkeys(vector_ids[:limit])
+        if len(chosen) < limit:
+            ratio = (reference.width or 1) / (reference.height or 1)
+            by_shape = sorted(
+                candidates.values(),
+                key=lambda image: abs((image.width or 1) / (image.height or 1) - ratio),
+            )
+            for image in by_shape:
+                chosen[image.id] = None
+                if len(chosen) >= limit:
+                    break
+        compute_ids = set(chosen)
+    ranked, _ = local_scores(store, reference, candidates.values(), stopped=stopped, compute_ids=compute_ids)
     if stopped():
         return {}
     src = keypoints(pixels(reference, 640, original=True))

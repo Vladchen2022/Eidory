@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
@@ -32,22 +33,32 @@ def export_images_to_directory(
     target.mkdir(parents=True, exist_ok=True)
     result = ExportResult(target, directories=1)
     from eidory.core import media_manifest
-    from eidory.core.library_records import record_export
+    from eidory.core.library_records import record_exports
     if metadata and store is None:
         raise ValueError("导出资料需要图库连接")
     entries = []
+    exported = []
     for image in images:
         destination = _copy_image_file(image, target, result)
         if destination and store is not None:
-            record_export(store,image.id,destination)
+            exported.append((image.id, destination))
             if metadata:
                 try:
-                    entries.append(media_manifest.entry(store,image,destination))
-                except (OSError,ValueError) as exc:
+                    entries.append(media_manifest.entry(store, image, destination))
+                except (OSError, ValueError, sqlite3.Error) as exc:
                     result.failed += 1
-                    result.issues.append(f'{destination.name} · 图片已复制，资料未导出：{exc}')
+                    result.issues.append(f"{destination.name} · 图片已复制，资料未导出：{exc}")
+    if exported:
+        try:
+            record_exports(store, exported)
+        except sqlite3.Error as exc:
+            result.issues.append(f"图片已复制，导出记录未写入：{exc}")
     if entries:
-        media_manifest.write_manifest(target,entries)
+        try:
+            media_manifest.write_manifest(target, entries)
+        except OSError as exc:
+            result.failed += len(entries)
+            result.issues.append(f"图片已复制，资料清单未写入：{exc}")
     return result
 
 

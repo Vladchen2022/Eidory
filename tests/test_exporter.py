@@ -3,12 +3,34 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+import sqlite3
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from eidory.core.exporter import export_images_to_directory, export_library_to_directory
 from eidory.core.metadata_store import MetadataStore
 
 
 class ExporterTest(unittest.TestCase):
+    def test_record_write_failure_does_not_interrupt_image_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            images = []
+            for index in range(2):
+                source = root / f"source-{index}.jpg"
+                source.write_bytes(f"image {index}".encode())
+                images.append(SimpleNamespace(id=index, file_name=source.name, file_path=str(source),
+                                              file_ext=".jpg", is_missing=False))
+            target = root / "export"
+            with patch(
+                "eidory.core.library_records.record_exports", side_effect=sqlite3.OperationalError("locked")
+            ):
+                result = export_images_to_directory(images, target, store=object())
+            self.assertEqual(result.copied, 2)
+            self.assertEqual(result.failed, 0)
+            self.assertIn("导出记录未写入", result.issues[0])
+            self.assertEqual([p.read_bytes() for p in sorted(target.iterdir())], [b"image 0", b"image 1"])
+
     def test_export_library_preserves_collection_tree_and_unassigned_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "source"

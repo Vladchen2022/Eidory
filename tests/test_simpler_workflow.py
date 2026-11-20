@@ -1,6 +1,7 @@
 from copy import deepcopy
 from unittest.mock import patch
 from dataclasses import replace
+from pathlib import Path
 
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtTest import QTest
@@ -244,10 +245,12 @@ def test_target_typing_is_one_undo_step(window):
 
 def test_thumbnail_repair_runs_off_gui_and_cancel_preserves_finished_items(window, library):
     import threading
+    from PySide6.QtTest import QSignalSpy
     w = window
     original = w.thumbnailer.generate
     thread_ids = []
     threads = []
+    finished = QSignalSpy(w.thumbnail_job.finished)
     def generate(*args):
         thread_ids.append(threading.get_ident())
         path = original(*args)
@@ -267,7 +270,11 @@ def test_thumbnail_repair_runs_off_gui_and_cancel_preserves_finished_items(windo
     assert thread_ids and all(t != threading.get_ident() for t in thread_ids)
     assert len(thread_ids) == 1
     assert not w.thumbnail_job.running
-    assert '成功 1' in w.statusBar().currentMessage()
+    assert finished.count() == 1
+    assert finished.at(0) == [1, 0, True]
+    first = w.store.get_image(library[2][0].id)
+    assert first.thumbnail_status == 'ready'
+    assert Path(first.thumbnail_path).is_file()
 
 
 def test_navigation_map_stays_at_corner_after_scroll(window, library):

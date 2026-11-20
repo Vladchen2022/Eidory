@@ -168,6 +168,7 @@ class ProjectBoardViewTest(unittest.TestCase):
             # request a larger image while color-managed decoding is in flight;
             # do not make the expectation depend on beating its 120 ms timer.
             board.reset_view()
+            board._zoom_by(0.4)
             board.centerOn(item)
             self.wait_for_images(board)
             self.assertEqual(max(item.source_pixmap().width(), item.source_pixmap().height()), 384)

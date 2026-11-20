@@ -95,8 +95,13 @@ def test_board_keys_preserve_text_inputs_and_work_when_overflowed(window, librar
     assert board.selected_image_ids() == [iid]
     QTest.keyClick(board, Qt.Key.Key_2)
     assert '主参考' in board._image_items[iid]._badges
-    for key in (Qt.Key.Key_G, Qt.Key.Key_L):
-        QTest.keyClick(board, key)
+    had_sections = bool(board._section_items)
+    QTest.keyClick(board, Qt.Key.Key_G)
+    assert bool(board._section_items) != had_sections
+    if had_sections:
+        QTest.keyClick(board, Qt.Key.Key_G)
+    assert board.selected_image_ids() == [iid]
+    QTest.keyClick(board, Qt.Key.Key_L)
     assert next(s for s in board._section_items if iid in s.image_ids).locked
     assert '(G)' in w.creative_workspace.board_buttons[1].text()
     QTest.keyClick(board, Qt.Key.Key_H)

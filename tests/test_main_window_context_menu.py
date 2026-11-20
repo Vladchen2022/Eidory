@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 import json
 import shutil
@@ -108,16 +109,23 @@ class MainWindowContextMenuTest(unittest.TestCase):
         if not hasattr(self.app, '_context_test_windows'):
             self.app._context_test_windows = []
         self.app._context_test_windows.extend(self._test_windows)
+        self._test_windows.clear()
+
+    @contextmanager
+    def _window_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                yield directory
+            finally:
+                self._close_test_windows()
 
     def _adopt_suggestions(self, window):
-        # These legacy cases verify the contents after the user adopts a suggestion.
-        # Staging and non-mutation are independently covered in test_creative_workspace.
         for project in window.store.list_creative_projects():
             for node in window.store.list_creative_nodes(project.id):
                 state = window.creative_workspace.store.node(node.id)
                 if state['proposal_note'] or state['proposal_query']:
-                    window.creative_workspace.store.accept(node.id, note=state['proposal_note'], query=state['proposal_query'])
-                    window.creative_workspace.reload_node(node.id)
+                    window._load_creative_project(project.id, select_node_id=node.id, show_board=False)
+                    window.creative_workspace.accept_note()
 
     def test_search_defaults_to_semantic_mode(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1205,8 +1213,8 @@ class MainWindowContextMenuTest(unittest.TestCase):
             )
             window.close()
 
-    def test_cancel_condition_dialog_keeps_current_results(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+    def test_cancel_inline_condition_keeps_current_results(self) -> None:
+        with self._window_directory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",
@@ -1226,13 +1234,15 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.search_filters = list(original_filters)
 
             window.filter_workflow.sync()
-            with (
-                patch("eidory.ui.filter_panel.FilterEditorDialog.exec", return_value=QDialog.DialogCode.Rejected),
-                patch.object(window, "_execute_search_chain") as execute_search_chain,
-            ):
-                window.filter_panel.edit_condition("include", 0)
+            with patch.object(window, "_execute_search_chain") as execute_search_chain:
+                window.filter_panel.edit_condition("include", 0, 0)
+                editor = window.filter_panel.condition_editors["include"][0]
+                cancel = next(button for button in editor.findChildren(QPushButton) if button.text() == "取消")
+                cancel.click()
 
             self.assertEqual(window.search_filters, original_filters)
+            self.assertNotIn("include", window.filter_panel.condition_editors)
+            self.assertEqual([image.id for image in window.grid_view.images()], [1, 2])
             execute_search_chain.assert_not_called()
             window.close()
 
@@ -1771,7 +1781,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
         dialog.close()
 
     def test_clear_search_restores_open_duplicate_results_dialog(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._window_directory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",
@@ -1802,12 +1812,13 @@ class MainWindowContextMenuTest(unittest.TestCase):
                 window._clear_search()
                 self.app.processEvents()
 
-            self.assertTrue(dialog.isVisible())
+            self.assertIsNotNone(dialog.compare_dialog)
+            self.assertTrue(dialog.compare_dialog.isVisible())
             dialog.close()
             window.close()
 
-    def test_duplicate_detection_loads_all_groups_into_grid(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+    def test_duplicate_detection_opens_comparison_and_can_load_all_groups(self) -> None:
+        with self._window_directory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",
@@ -1842,6 +1853,10 @@ class MainWindowContextMenuTest(unittest.TestCase):
 
             window._handle_duplicates_done(groups)
 
+            dialog = window._duplicate_results_dialog
+            self.assertIsNotNone(dialog.compare_dialog)
+            self.assertTrue(dialog.compare_dialog.isVisible())
+            dialog.allGroupsLoadRequested.emit()
             self.assertEqual([image.id for image in window.grid_view.images()], [1, 2, 3, 4])
             self.assertEqual(window.current_result_mode, "duplicate_group")
             self.assertEqual(window.manual_result_order_ids, [1, 2, 3, 4])
@@ -3257,7 +3272,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.close()
 
     def test_virtual_collection_filters_are_separate_and_selectable(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._window_directory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",
@@ -3300,7 +3315,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             self.assertNotIn("未AI标签", top_labels)
             self.assertNotIn("未AI场景标签", top_labels)
             self.assertNotIn("未AI角色标签", top_labels)
-            self.assertEqual(top_labels[-2:], ["未分类", "回收站"])
+            self.assertEqual(top_labels[-3:], ["未分类", "暂时收藏", "回收站"])
             tag_labels = [window.tag_list.item(index).text() for index in range(window.tag_list.count())]
             self.assertTrue(any(label.startswith("未标签") for label in tag_labels))
             ai_labels = [
@@ -3320,7 +3335,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
                 if window.tag_list.item(index).text().startswith("未标签")
             )
             window.tag_list.setCurrentItem(untagged_item)
-            self.app.processEvents()
+            self._wait_for_gallery(window)
 
             self.assertEqual(window._selected_virtual_filter(), "untagged")
             self.assertIsNone(window.collection_tree.currentItem())
@@ -5785,7 +5800,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.close()
 
     def test_creative_node_ai_completion_preserves_user_written_note(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._window_directory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",
@@ -6212,8 +6227,8 @@ class MainWindowContextMenuTest(unittest.TestCase):
             self.assertFalse(window.project_sidebar_expanded_sections["temporary"])
             window.close()
 
-    def test_selecting_creative_project_from_project_sidebar_opens_board(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+    def test_selecting_creative_project_from_sidebar_can_open_its_board(self) -> None:
+        with self._window_directory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",
@@ -6258,6 +6273,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             self.app.processEvents()
 
             self.assertEqual(window.current_creative_project_id, project_id)
+            window.creative_flow.show_project_board()
             self.assertEqual(window.center_result_stack.currentWidget(), window.project_board_view)
             self.assertIn("项目看板", window.result_state_label.text())
             window.close()
@@ -6427,7 +6443,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.close()
 
     def test_creative_node_completion_buttons_use_current_and_all_labels(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._window_directory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",
@@ -6446,7 +6462,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             self.assertEqual(window.creative_template_label.text(), "新建项目模板")
             self.assertEqual(window.creative_new_project_button.text(), "按此主题新建项目")
             self.assertEqual(window.creative_ai_project_button.text(), "给我一个新创作题目")
-            self.assertEqual(window.open_creative_copy_button.text(), "文案")
+            self.assertEqual(window.open_creative_copy_button.text(), "项目文案")
             self.assertEqual(window.back_creative_nodes_button.text(), "返回节点树")
             self.assertFalse(hasattr(window, "open_creative_board_button"))
             self.assertFalse(window.creative_content_tabs.isEnabled())
@@ -6580,7 +6596,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.close()
 
     def test_complete_all_creative_nodes_preserves_existing_user_notes(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._window_directory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",
@@ -6793,7 +6809,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.close()
 
     def test_complete_all_creative_nodes_preserves_unsaved_user_node_note(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._window_directory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",
@@ -6874,7 +6890,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.close()
 
     def test_complete_all_creative_nodes_preserves_query_only_user_constraint(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._window_directory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",
@@ -6955,7 +6971,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.close()
 
     def test_complete_current_creative_node_preserves_query_only_user_constraint(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._window_directory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",
@@ -7021,7 +7037,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.close()
 
     def test_complete_current_creative_node_preserves_user_note_over_existing_ai_text(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._window_directory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",
@@ -7094,7 +7110,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.close()
 
     def test_complete_all_creative_nodes_merges_query_constraint_with_existing_ai_note(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._window_directory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",
@@ -7182,7 +7198,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.close()
 
     def test_complete_all_creative_nodes_saves_every_edited_node_before_batch(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._window_directory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",
@@ -7364,7 +7380,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.close()
 
     def test_complete_all_creative_nodes_uses_notes_typed_then_switched_away(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._window_directory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",
@@ -7450,7 +7466,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.close()
 
     def test_complete_all_creative_nodes_seeds_blank_existing_project_before_completion(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._window_directory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",
@@ -7542,7 +7558,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.close()
 
     def test_complete_all_creative_nodes_preserves_user_notes_for_every_template(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._window_directory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",
@@ -7631,7 +7647,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.close()
 
     def test_complete_all_creative_nodes_preserves_query_constraints_for_every_template(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._window_directory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",
@@ -7804,7 +7820,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.close()
 
     def test_apply_creative_node_note_suggestion_keeps_request_snapshot_over_later_live_text(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._window_directory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",
@@ -7964,7 +7980,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.close()
 
     def test_complete_current_creative_node_preserves_dreadlocks_from_user_note(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._window_directory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",
@@ -9028,7 +9044,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.close()
 
     def test_project_board_external_file_imports_are_processed_one_by_one(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._window_directory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
                 thumbnail_dir=Path(tmp) / "data" / "thumbs",

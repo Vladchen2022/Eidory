@@ -1712,7 +1712,10 @@ class ProjectBoardView(QGraphicsView):
     def _needs_focus_quality_upgrade_from_thumbnail(self, item):
         thumbnail = self._thumbnail_pixmaps.get(item.image_id)
         if thumbnail is None:
-            return True
+            # Wait for the first thumbnail before deciding whether current zoom
+            # warrants a second decode. Its arrival schedules another check.
+            first = (self._image_generation, item.image_id, MAX_BOARD_THUMBNAIL_SIDE)
+            return first not in self._pending_image_loads
         rendered = max(item.sceneBoundingRect().width(), item.sceneBoundingRect().height()) * self._zoom * self.devicePixelRatioF()
         return rendered > max(thumbnail.width(), thumbnail.height()) * .92
 

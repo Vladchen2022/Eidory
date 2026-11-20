@@ -16381,10 +16381,16 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self.statusBar().showMessage("已生成主题，可手动编辑或批量补全项目节点。")
             return
         if target_project_id is not None:
-            if self.store.get_creative_project(target_project_id) is None:
+            previous_project = self.store.get_creative_project(target_project_id)
+            if previous_project is None:
                 self._set_creative_all_nodes_busy(False, "原项目已不存在，未应用这次主题。")
                 return
+            if previous_project.brief.strip():
+                self._set_creative_all_nodes_busy(False, "项目主题已填写，保留现有内容。")
+                return
             project_id = target_project_id
+            if self.current_creative_project_id == project_id:
+                self._save_current_creative_node_editor_snapshot()
             self.store.update_creative_project_details(
                 project_id,
                 title=title or None,
@@ -16394,15 +16400,22 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             if root_id is not None:
                 root = self.store.get_creative_node(root_id)
                 root_note = (root.note or "").strip() if root is not None else ""
+                title_only = root is not None and root_note == root.search_query.strip() == previous_project.title
                 should_update_root = root is not None and not self.creative_workspace.store.node(root_id)["locked"] and (
                     not root_note
+                    or title_only
                     or " ".join(root_note.split()) in CREATIVE_TEMPLATE_NOTE_TEXTS
                 )
                 if should_update_root:
+                    query = root.search_query.strip()
+                    if query in ("", previous_project.title) or self._creative_node_query_is_default_template_text(
+                        root, previous_project, query
+                    ):
+                        query = brief
                     updated_root = self.store.update_creative_node(
                         root_id,
                         note=brief,
-                        search_query=brief or title or root.title,
+                        search_query=query,
                     )
                     if updated_root is not None:
                         self._set_creative_node_editor_draft(
@@ -16696,10 +16709,12 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             if not _creative_note_has_meaningful_expansion(original_note, note):
                 return None
         if stage_only:
-            # Keep only the addition in the editable suggestion. The accepted
-            # text is read again when the user adopts it.
-            if original_note and note.startswith(original_note):
-                note = note[len(original_note):].strip()
+            # Omit the already accepted text from the suggestion. Keep any
+            # user constraint that only appeared in the prompt or search field.
+            if original_note and note.startswith(original_note) and stored_note:
+                accepted = " ".join(stored_note.split())
+                if original_note == accepted or original_note.startswith(accepted + " "):
+                    note = note[len(accepted):].strip()
             if not note:
                 return None
             self.creative_workspace.store.save_node(

@@ -17,7 +17,7 @@ import uuid
 from PIL import ExifTags, Image, ImageCms
 from PIL.PngImagePlugin import PngInfo
 
-from eidory.core.comfy_reference import ACTIVE_STATES, ComfyClient, GeneratedReferences, local_url, connection_message
+from eidory.core.comfy_reference import ACTIVE_STATES, TASK_ISSUE_STATES, ComfyClient, GeneratedReferences, local_url, connection_message
 from eidory.core.image_loader import open_local_image, oriented_pixels, srgb_pixels
 from eidory.core.recycle_bin import RecycleBin
 from eidory.core.thumbnailer import Thumbnailer
@@ -51,11 +51,11 @@ def processing_input_size(width, height, *, reduce_input=False):
     return tuple(max(1, round(n * scale)) for n in (width, height))
 
 
-def source_info(path):
+def source_info(path, *, ai_input=True):
     if Path(path).is_symlink():
         raise ValueError('请使用源文件，暂不替换符号链接图片。')
     with open_local_image(path) as image:
-        if image.format not in FORMATS or getattr(image, 'n_frames', 1) != 1:
+        if ai_input and (image.format not in FORMATS or getattr(image, 'n_frames', 1) != 1):
             raise ValueError('目前支持单帧 JPG、PNG 和 WebP 图片。')
         w, h = image.size
         if image.getexif().get(274, 1) in (5, 6, 7, 8):
@@ -197,9 +197,11 @@ class UpscaleJobs(GeneratedReferences):
     def poll_status(self):
         with self.store.connect(readonly=True) as conn:
             conn.execute("BEGIN")
-            rows = dict(conn.execute("""SELECT json_extract(payload, '$.state'), COUNT(*)
+            counted = ('ready', *TASK_ISSUE_STATES)
+            placeholders = ','.join('?' for _ in counted)
+            rows = dict(conn.execute(f"""SELECT json_extract(payload, '$.state'), COUNT(*)
                 FROM image_upscale_jobs WHERE json_extract(payload, '$.state') IN
-                ('ready', 'failed', 'missing', 'offline') GROUP BY 1"""))
+                ({placeholders}) GROUP BY 1""", counted))
             waiting = conn.execute("""SELECT EXISTS(SELECT 1 FROM image_upscale_jobs
                 WHERE json_extract(payload, '$.state') = 'waiting')""").fetchone()[0]
             states = tuple(sorted(ACTIVE_STATES))
@@ -208,7 +210,7 @@ class UpscaleJobs(GeneratedReferences):
                 + ",".join("?" for _ in states) + ") ORDER BY created_at, rowid LIMIT 1", states
             ).fetchone()
         active = json.loads(row[0]) if row else None
-        failed = sum(rows.get(state, 0) for state in ('failed', 'missing', 'offline'))
+        failed = sum(rows.get(state, 0) for state in TASK_ISSUE_STATES)
         return rows.get('ready', 0), failed, bool(waiting), active
 
     def active(self):
@@ -417,6 +419,20 @@ class ImageReplacement:
         result.save(prepared, fmt, **options)
         return omitted
 
+    def replace_import(self, image, incoming):
+        source = Path(image.file_path)
+        before = source.stat()
+        signature = (before.st_size, before.st_mtime_ns)
+        if signature != (image.file_size, image.modified_time_ns):
+            raise ValueError('图库中的原图已变化，请刷新后重试。')
+        original_digest = digest(source)
+        candidate_digest = digest(incoming)
+        if original_digest == candidate_digest:
+            return image
+        return self._apply(image.id, incoming, original_digest, expected_path=image.file_path,
+                           indexed_signature=signature, candidate_digest=candidate_digest,
+                           kind='import', semantic_edit=True)
+
     def replace_web_hd(self, image_id, source, candidate, prepared, expected_digest, indexed_signature):
         if source.is_symlink() or digest(source) != expected_digest:
             raise ValueError('原图已在外部发生变化，请重新打开搜索。')
@@ -458,8 +474,9 @@ class ImageReplacement:
         directory = self.root / key
         directory.mkdir(parents=True, exist_ok=True)
         ai_replacement = kind in {'ai_edit', 'ai_upscale'}
+        recycle_original = ai_replacement or kind == 'import'
         before_stat = source.stat()
-        backup = directory / ('original' + source.suffix) if not ai_replacement and recycle_entry_id is None else None
+        backup = directory / ('original' + source.suffix) if not recycle_original and recycle_entry_id is None else None
         # Stage on the destination filesystem; rename must be atomic, even across volumes.
         stage = source.with_name('.eidory-upscale-' + key + '.part')
         record = dict(id=key, image_id=image_id, source=str(source), backup=str(backup) if backup else None, stage=str(stage),
@@ -468,9 +485,12 @@ class ImageReplacement:
                       metadata_omissions=metadata_omissions or [])
         if kind:
             record['kind'] = kind
+        if recycle_original:
+            record['recycle_path'] = str(self.recycle.directory / 'replaced' / key / source.name)
+        if semantic_edit:
+            record['semantic_edit'] = True
         if ai_replacement:
-            record.update(applied_result_path=str(candidate), retire_ai_input=True,
-                          recycle_path=str(self.recycle.directory / 'replaced' / key / source.name))
+            record.update(applied_result_path=str(candidate), retire_ai_input=True)
         if recycle_entry_id is not None:
             record.update(recycle_entry_id=recycle_entry_id, recycle_cleanup_path=str(candidate),
                           semantic_edit=bool(semantic_edit))
@@ -494,10 +514,10 @@ class ImageReplacement:
                 raise ValueError('替换文件在读取过程中发生变化。')
             if record['after_digest'] == expected_digest:
                 raise ValueError('替换结果与当前位置的图片相同。')
-            info = source_info(stage)
+            info = source_info(stage, ai_input=kind not in {'import', 'recycle_restore'})
             record['width'], record['height'] = info['width'], info['height']
-            if ai_replacement:
-                record['original_size'] = source_info(source)
+            if recycle_original:
+                record['original_size'] = source_info(source, ai_input=ai_replacement)
             with self.store.connect() as conn:
                 conn.execute('PRAGMA synchronous=FULL')
                 conn.execute('BEGIN IMMEDIATE')
@@ -522,17 +542,28 @@ class ImageReplacement:
                     entry = self.recycle.replacement_entry(recycle_entry_id, connection=conn)
                     if entry is None or (entry['replacement_id'], entry['stored_path']) != (restore_of, str(candidate)):
                         raise ValueError('回收站中的原图已被移除。')
-                archive = Path(record['recycle_path']) if ai_replacement else backup
+                archive = Path(record['recycle_path']) if recycle_original else backup
                 if archive is not None:
                     self._archive_original(source, archive, expected_digest)
+                # Update the still-uncommitted database transaction before the rename.
+                # An index/recycle failure leaves the source intact. A crash after the
+                # rename is completed from the previously committed recovery journal.
+                if kind == "import":
+                    self._finish(record, conn, media_path=stage)
                 os.replace(stage, source)
                 RecycleBin._sync_directory(source.parent)
-                self._finish(record, conn)
+                if kind != "import":
+                    self._finish(record, conn)
         except Exception:
             # If rename succeeded but the DB commit did not, recovery finishes the recorded
             # update. If no rename happened the candidate and original both remain intact.
             if journaled:
                 self.recover(replacement_id=key)
+                if kind == 'import':
+                    with self.store.connect(readonly=True) as conn:
+                        state = conn.execute('SELECT state FROM image_replacements WHERE id=?', (key,)).fetchone()
+                    if state and state[0] == 'applied':
+                        return self.store.get_image(image_id)
             raise
         finally:
             stage.unlink(missing_ok=True)
@@ -551,9 +582,8 @@ class ImageReplacement:
         RecycleBin._sync_directory(archive.parent)
         RecycleBin._sync_directory(archive.parent.parent)
 
-    def _finish(self, record, conn):
-        source = Path(record['source'])
-        stat = source.stat()
+    def _finish(self, record, conn, *, media_path=None):
+        stat = (media_path or Path(record['source'])).stat()
         if record.get('recycle_path'):
             image = dict(conn.execute('SELECT * FROM images WHERE id=?', (record['image_id'],)).fetchone())
             info = record['original_size']

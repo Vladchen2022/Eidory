@@ -557,7 +557,7 @@ class CreativeWorkspace(QObject):
     def search_finished(self, *, search_return=None):
         w = self.w
         self.refresh_project_references()
-        if self.search_node_id and self.search_node_id == w.current_creative_node_id:
+        if not hasattr(w, "workflow_upgrade") and self.search_node_id and self.search_node_id == w.current_creative_node_id:
             badges = w.store.creative_node_image_badges(w.current_creative_project_id)
             w.grid_view.set_images(w.current_chain_filtered_images, badges_by_image_id=badges)
         if hasattr(w, 'workflow_upgrade'):

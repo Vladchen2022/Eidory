@@ -54,6 +54,9 @@ class FilterWorkflow(QObject):
             label_for=_weak_callback(window._filter_label),
             pick_values=_weak_callback(self.pick_values),
         )
+        self.panel.draftChanged.connect(window._sync_preset_label)
+        for field in self.panel.quick_fields.values():
+            field.textEdited.connect(window._sync_preset_label)
         self.panel.applyRequested.connect(self.apply)
         self.panel.matchModeChanged.connect(lambda plan: self.apply(plan, keep_panel=True))
         self.panel.scopeRequested.connect(self.choose_scope)
@@ -404,6 +407,7 @@ class FilterWorkflow(QObject):
             self.capture_external_scope()
         plan = self.plan()
         self.panel.set_plan(plan)
+        w._sync_preset_label()
         label = self.scope_label()
         self.panel.scope_button.setText(f"搜索范围：{label} ▾")
         self.panel.scope_button.setToolTip(label)

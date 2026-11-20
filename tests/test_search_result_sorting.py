@@ -71,7 +71,8 @@ def test_metadata_sort_survives_nonsemantic_result_presentation(images, key, asc
     shown = upgrade.w.grid_view.set_images.call_args.args[0]
     assert [im.id for im in shown] == (desc if descending else asc)
     upgrade.w.simple_search.sort.assert_not_called()
-    upgrade.w.grid_view.select_image_ids.assert_called_once_with([2])
+    assert upgrade.w.grid_view.set_images.call_args.kwargs["selected_image_ids"] == [2]
+    upgrade.w.grid_view.select_image_ids.assert_not_called()
 
 
 @pytest.mark.parametrize('descending,expected', [(False, [2,3]), (True, [3,2])])

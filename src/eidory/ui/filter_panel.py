@@ -99,7 +99,7 @@ class FilterConditionEditor(QWidget):
         self.strength_slider.setValue(50)
         self.strength_slider.setAccessibleName("当前条件匹配强度")
         strength_row.addWidget(self.strength_slider, 1)
-        self.strength_box.setToolTip("左侧宽松，右侧严格。每个条件独立计算相对匹配强度。")
+        self.strength_box.setToolTip("每项独立筛选。语义关联过弱的图片在宽松模式下也可能没有匹配。")
         form.addRow(self.strength_box)
         layout.addLayout(form)
         self.help_label = QLabel()

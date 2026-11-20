@@ -29,7 +29,7 @@ class Encoder:
     dim = 2
 
     def encode_text(self, text):
-        return np.array({'战斗': [1, 0], '夜战': [0, 1], '红色': [1, 0]}[text], dtype=np.float32)
+        return np.array({'战斗': [1, 0], '战斗场面': [.8, .6], '夜战': [0, 1], '红色': [1, 0]}[text], dtype=np.float32)
 
 
 def run_immediately(target, **_kwargs):
@@ -68,6 +68,8 @@ def test_search_scope_is_resolved_or_rejected_and_refinement_cannot_widen(indexe
     with pytest.raises(ConversationSearchError, match='找不到'):
         run(SearchCommand('search', 'folder', '不存在', include='战斗'))
     batch = run(SearchCommand('search', 'folder', '其他 / 战斗场景', include='战斗', limit=8))
+    assert [image.id for image in batch.images] == [ids['red-car']]
+    batch = run(SearchCommand('search', 'folder', '其他 / 战斗场景', include='战斗场面', limit=8))
     assert [image.id for image in batch.images] == [ids['red-car'], ids['blue-boat']]
     refined = run(SearchCommand('refine', 'all', include='夜战'), previous=batch)
     assert [image.id for image in refined.images] == [ids['blue-boat']]

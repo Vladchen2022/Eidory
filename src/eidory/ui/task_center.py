@@ -3,11 +3,29 @@ from pathlib import Path
 from sqlite3 import Error as DatabaseError
 
 from PySide6.QtCore import Qt, QSignalBlocker
-from PySide6.QtWidgets import (QComboBox, QHeaderView, QHBoxLayout, QLabel, QPushButton,
+from PySide6.QtWidgets import (QComboBox, QHeaderView, QHBoxLayout, QLabel, QMenu, QPushButton,
                                QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from eidory.ui.preview_ai import LABELS
-from eidory.core.comfy_reference import STATE_LABELS
+from eidory.core.comfy_reference import ACTIVE_STATES, STATE_LABELS, TASK_ISSUE_STATES
+
+
+def task_category(job):
+    state = job["state"]
+    if state == "ready" and not job.get("detached_reason"):
+        return 1
+    if state in TASK_ISSUE_STATES:
+        return 3
+    if state == "paused":
+        return 4
+    if state in ACTIVE_STATES or state in {"waiting", "preparing"}:
+        return 2
+    return 0
+
+
+def review_counts(jobs):
+    categories = [task_category(job) for job in jobs]
+    return categories.count(1), categories.count(3)
 
 
 class TaskCenter:
@@ -28,7 +46,7 @@ class TaskCenter:
         content = QVBoxLayout(self.ai_page)
         actions = QHBoxLayout()
         self.kind = QComboBox()
-        self.kind.addItems(["全部状态", "待审核", "运行中", "失败与中断"])
+        self.kind.addItems(["全部状态", "待审核", "排队与运行", "失败与中断", "已暂停"])
         self.kind.currentIndexChanged.connect(self.refresh_ai)
         actions.addWidget(self.kind)
         actions.addStretch()
@@ -37,6 +55,7 @@ class TaskCenter:
         actions.addWidget(new)
         content.addLayout(actions)
         self.ai_summary = QLabel()
+        self.ai_summary.linkActivated.connect(lambda mode: self.kind.setCurrentIndex(int(mode)))
         content.addWidget(self.ai_summary)
         self.ai_table = QTableWidget(0, 4)
         self.ai_table.setHorizontalHeaderLabels(["类型", "任务", "状态", "说明"])
@@ -64,6 +83,13 @@ class TaskCenter:
         self.tabs.addTab(self.ai_page, "AI 生图与编辑")
         self.tabs.currentChanged.connect(self.tab_changed)
         self.counts = {}
+        self.count_buttons = []
+        header = chrome.header.layout()
+        for column in range(2):
+            button = QPushButton()
+            button.clicked.connect(lambda _checked=False, col=column: self.show_count(col))
+            header.insertWidget(header.indexOf(chrome.settings_button), button)
+            self.count_buttons.append(button)
         self.references = []
         window.image_upscaler.result_button.hide()
         window.preview_ai.entry.hide()
@@ -99,9 +125,7 @@ class TaskCenter:
         self.dialog.activateWindow()
 
     def update_counts(self, source, jobs):
-        ready = sum(j["state"] == "ready" for j in jobs)
-        failed = sum(j["state"] in {"failed", "offline", "missing"} for j in jobs)
-        self.set_counts(source, ready, failed)
+        self.set_counts(source, *review_counts(jobs))
         if source == "ai" and self.dialog.isVisible() and self.tabs.currentIndex() == 2:
             self.refresh_ai(jobs=jobs)
 
@@ -121,8 +145,7 @@ class TaskCenter:
 
     def refresh_references(self):
         self.references = self.w.reference_generation.repo.references_for_review()
-        self.counts["references"] = (sum(self.is_pending(j) for j in self.references),
-                                     sum(j["state"] in {"failed", "offline", "missing"} for j in self.references))
+        self.counts["references"] = review_counts(self.references)
         jobs = self.w.preview_ai.repo.all()
         self.update_counts("ai", jobs)
         if not self.dialog.isVisible() and self.tabs.currentIndex() == 2:
@@ -136,10 +159,37 @@ class TaskCenter:
         self.update_header()
 
     def update_header(self):
-        ready = sum(v[0] for v in self.counts.values())
-        failed = sum(v[1] for v in self.counts.values())
-        label = "后台任务" + (f" · 待审 {ready}" if ready else "") + (f" · 异常 {failed}" if failed else "")
-        self.w.workspace_chrome.tasks_button.setText(label)
+        for column, label in enumerate(("待审", "异常")):
+            count = sum(v[column] for v in self.counts.values())
+            button = self.count_buttons[column]
+            button.setText(f"{label} {count}")
+            button.setVisible(count > 0)
+
+    def show_count(self, column):
+        pages = [(0, "索引与识别", self.counts.get("index", (0, 0))[column]),
+                 (1, "AI 放大", self.counts.get("upscale", (0, 0))[column]),
+                 (2, "AI 生图与编辑", sum(self.counts.get(k, (0, 0))[column] for k in ("ai", "references")))]
+        pages = [(page, label, count) for page, label, count in pages if count]
+        if not pages:
+            return
+        page = pages[0][0]
+        if len(pages) > 1:
+            menu = QMenu(self.dialog)
+            for index, label, count in pages:
+                menu.addAction(f"{label} · {count}").setData(index)
+            button = self.count_buttons[column]
+            action = menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
+            menu.deleteLater()
+            if not action:
+                return
+            page = action.data()
+        self.open(page)
+        if page == 2:
+            self.kind.setCurrentIndex(1 if column == 0 else 3)
+        elif page == 1:
+            tasks = self.w.image_upscaler.tasks
+            tasks.batch_filter.setCurrentIndex(0)
+            tasks.filter.setCurrentIndex(0 if column == 0 else 2)
 
     def refresh_ai(self, *_args, jobs=None):
         if jobs is None:
@@ -148,14 +198,13 @@ class TaskCenter:
         current = self.ai_table.item(self.ai_table.currentRow(), 0)
         selected = current.data(Qt.ItemDataRole.UserRole) if current else None
         mode = self.kind.currentIndex()
-        failures = {"failed", "offline", "missing", "paused", "interrupted"}
-        running = {"preparing", "submitting", "queued", "running", "downloading", "waiting"}
-        counts = (sum(self.is_pending(j) for j in jobs), sum(j["state"] in failures for j in jobs))
+        categories = [task_category(j) for j in jobs]
         detached = sum(j["state"] == "ready" and bool(j.get("detached_reason")) for j in jobs)
         history_hint = f" · 原项目或节点已删除 {detached} 条（见「全部状态」）" if detached and mode == 1 else ""
-        self.ai_summary.setText(f"待审核 {counts[0]} · 失败与中断 {counts[1]} · 共 {len(jobs)} 条{history_hint}")
-        jobs = [j for j in jobs if not mode or (self.is_pending(j) if mode == 1 else
-                                               j["state"] in (running if mode == 2 else failures))]
+        parts = [f'<a href="{key}">{self.kind.itemText(key)} {categories.count(key)}</a>' for key in (1, 3, 4)]
+        parts.append(f'<a href="0">共 {len(jobs)} 条</a>')
+        self.ai_summary.setText(" · ".join(parts) + history_hint)
+        jobs = [job for job, category in zip(jobs, categories) if not mode or mode == category]
         self.visible_jobs = {job["id"]: job for job in jobs}
         with QSignalBlocker(self.ai_table):
             self.ai_table.clearSelection()
@@ -178,10 +227,6 @@ class TaskCenter:
                 if job["id"] == selected:
                     self.ai_table.selectRow(row)
         self.update_selection()
-
-    @staticmethod
-    def is_pending(job):
-        return job["state"] == "ready" and not job.get("detached_reason")
 
     def selected_job(self):
         item = self.ai_table.item(self.ai_table.currentRow(), 0)

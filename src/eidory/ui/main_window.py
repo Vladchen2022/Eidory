@@ -1084,6 +1084,8 @@ class TagPickerDialog(QDialog):
         *,
         apply_tag: Callable[[str], int],
         applied_tags: set[str] | None = None,
+        selection_counts: dict[str, int] | None = None,
+        selection_size: int = 1,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -1092,6 +1094,8 @@ class TagPickerDialog(QDialog):
         self._tags = {tag.tag_name: count for tag, count in tags_with_counts}
         self._apply_tag = apply_tag
         self._applied_tags = set(applied_tags or ())
+        self._selection_counts = dict(selection_counts or {})
+        self._selection_size = selection_size
 
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("输入标签名的一部分")
@@ -1144,7 +1148,11 @@ class TagPickerDialog(QDialog):
         for name in matches:
             count = self._tags[name]
             suffix = " · 已添加" if name in self._applied_tags else ""
-            item = QListWidgetItem(f"{name}    {count}{suffix}")
+            if self._selection_size > 1:
+                applied = self._selection_counts.get(name, 0)
+                item = QListWidgetItem(f"{name}    已加 {applied}/{self._selection_size}")
+            else:
+                item = QListWidgetItem(f"{name}    {count}{suffix}")
             item.setData(Qt.ItemDataRole.UserRole, name)
             self.tag_list.addItem(item)
         if matches:
@@ -1175,6 +1183,7 @@ class TagPickerDialog(QDialog):
             return
         self._tags[name] = self._tags.get(name, 0) + count
         self._applied_tags.add(name)
+        self._selection_counts[name] = self._selection_size
         self._refresh_tag_list()
         self.status_label.setText(f"已添加「{name}」")
         self.search_input.setFocus()
@@ -1513,6 +1522,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.current_temp_project_id: int | None = None
         self.current_search_result_set_project_id: int | None = None
         self.current_saved_view_id: int | None = None
+        self._preset_baseline = None
+        self._preset_name = ""
         self.current_temp_project_images: list[ImageItem] = []
         self.current_temp_project_badges: dict[int, list[str]] = {}
         self.project_sidebar_expanded_sections: dict[str, bool] = {
@@ -5162,12 +5173,19 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         if not isinstance(result, ExportResult):
             return
         self._set_export_controls_enabled(True)
+        outcome = "部分导出" if result.issues and result.copied else ("导出失败" if result.issues else "完成")
         message = (
-            f"{label}完成：复制 {result.copied}，"
+            f"{label} · {outcome}：复制 {result.copied}，"
             f"跳过缺失 {result.skipped_missing}，失败 {result.failed}，"
             f"目录 {result.directories}。位置：{result.target_dir}"
         )
-        self._record_operation_history(message)
+        self._record_operation_history("\n".join([message, *result.issues]))
+        if result.issues:
+            details = QMessageBox(QMessageBox.Icon.Warning, outcome, message, parent=self)
+            details.setInformativeText("\n".join(result.issues[:3]))
+            details.setDetailedText("\n".join(result.issues))
+            details.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            details.open()
         self.settings_status_label.setText(message)
         self.statusBar().showMessage(message)
 
@@ -5624,12 +5642,16 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                         Path(file_path),
                     )
                 except Exception as exc:
-                    QMessageBox.warning(
-                        self,
-                        "替换失败",
-                        f"替换已有图片失败：{exc}\n\n这张新图片将继续按新图片导入。",
+                    choice = QMessageBox.question(
+                        self, "替换失败", f"替换失败：{exc}\n\n要把新图片单独导入图库吗？",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No,
                     )
-                    accepted_paths.append(file_path)
+                    if choice == QMessageBox.StandardButton.Yes:
+                        accepted_paths.append(file_path)
+                    else:
+                        skipped_paths.add(file_path)
+                        skipped_count += 1
                     continue
                 replaced_image_ids.append(replaced_id)
                 skipped_paths.add(file_path)
@@ -5776,25 +5798,15 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         source_path: Path,
     ) -> int:
         target_path = Path(existing_image.file_path)
-        if not target_path.parent.is_dir():
-            raise FileNotFoundError(f"已有图片所在文件夹不存在：{target_path.parent}")
-        if source_path.resolve() != target_path.resolve():
-            temp_path = target_path.with_name(
-                f".{target_path.name}.eidory-replace-{uuid.uuid4().hex}.tmp"
-            )
-            try:
-                shutil.copy2(source_path, temp_path)
-                os.replace(temp_path, target_path)
-            finally:
-                if temp_path.exists():
-                    temp_path.unlink()
-        result = self.scanner.import_files([str(target_path)])
-        if result.image_ids:
-            self._invalidate_near_duplicate_hash_cache()
-            self.vector_index.invalidate()
-            self._refresh_embedding_stats()
-            self._refresh_ai_vision_stats()
-            return int(result.image_ids[0])
+        if source_path.resolve() == target_path.resolve():
+            # Same-path imports update the index of an already modified file.
+            self.scanner.import_files([str(target_path)])
+        else:
+            self.image_upscaler.replacements.replace_import(existing_image, source_path)
+        self._invalidate_near_duplicate_hash_cache()
+        self.vector_index.invalidate()
+        self._refresh_embedding_stats()
+        self._refresh_ai_vision_stats()
         return existing_image.id
 
     @staticmethod
@@ -6599,7 +6611,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             clean_name,
             json.dumps(payload, ensure_ascii=False, sort_keys=True),
         )
+        self._preset_baseline = None
         self._refresh_saved_views(select_saved_view_id=saved_view_id)
+        self._remember_preset_conditions()
         self.statusBar().showMessage(f"已保存筛选预设：{clean_name}")
         return saved_view_id
 
@@ -6613,7 +6627,11 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         except json.JSONDecodeError:
             QMessageBox.warning(self, "Eidory", "该筛选预设数据损坏，无法载入。")
             return
-        self._apply_view_payload(payload)
+        if not self._apply_view_payload(payload):
+            self.current_saved_view_id = self._preset_baseline = None
+            self._refresh_saved_views()
+            return
+        self._remember_preset_conditions()
         self.statusBar().showMessage(f"已载入筛选预设：{saved_view.name}")
 
     def _rename_selected_saved_view(self) -> None:
@@ -7343,13 +7361,13 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self.manual_result_order_ids = list(search_return.manual_order) or None
         self._apply_search_chain_filters()
         images = self.current_chain_filtered_images
-        self.grid_view.set_images(images)
+        if not hasattr(self, "workflow_upgrade"):
+            self.grid_view.set_images(images)
+        if hasattr(self, "creative_workspace"):
+            self.creative_workspace.search_finished(search_return=search_return)
         self._set_search_chain_result_status(filters, images)
         self._update_search_chain_diagnostics(filters, images)
         self._refresh_feedback_buttons(self.selected_image)
-
-        if hasattr(self, "creative_workspace"):
-            self.creative_workspace.search_finished(search_return=search_return)
         if search_return is not None:
             self.grid_view.select_image_ids(search_return.selected_ids)
             self.grid_view.restore_scroll_position(search_return.scroll, reveal_if_hidden=search_return.source_image_id)
@@ -12385,8 +12403,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self.statusBar().showMessage("没有选中图片")
             return
         image_ids = [image.id for image in images]
+        selection_counts = self.store.tag_counts_for_images(image_ids)
         applied = {
-            name for name, count in self.store.tag_counts_for_images(image_ids).items()
+            name for name, count in selection_counts.items()
             if count == len(image_ids)
         }
         added: list[str] = []
@@ -12400,7 +12419,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
 
         dialog = TagPickerDialog(
             self.store.list_tags_with_counts(recent_first=True),
-            apply_tag=apply_tag, applied_tags=applied, parent=self,
+            apply_tag=apply_tag, applied_tags=applied, selection_counts=selection_counts,
+            selection_size=len(image_ids), parent=self,
         )
         dialog.exec()
         if added:
@@ -19434,12 +19454,14 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             for preset in presets:
                 action = load.addAction(preset.name, lambda _=False, pid=preset.id: self._load_saved_view(pid))
                 action.setCheckable(True)
-                action.setChecked(preset.id == self.current_saved_view_id)
+                action.setChecked(preset.id == self.current_saved_view_id and self._preset_matches)
             if self.current_saved_view_id in {preset.id for preset in presets}:
-                menu.addAction("重命名当前预设…", self._rename_selected_saved_view)
-                menu.addAction("删除当前预设…", self._delete_selected_saved_view)
+                target = "当前预设" if self._preset_matches else f"预设《{self._preset_name}》"
+                menu.addAction(f"重命名{target}…", self._rename_selected_saved_view)
+                menu.addAction(f"删除{target}…", self._delete_selected_saved_view)
 
     def _load_saved_view(self, preset_id: int) -> None:
+        self._preset_baseline = None
         self._refresh_saved_views(select_saved_view_id=preset_id)
         self._apply_selected_saved_view()
 
@@ -19447,9 +19469,40 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         current_id = self.current_saved_view_id if select_saved_view_id is None else select_saved_view_id
         saved = self.store.get_saved_view(current_id) if current_id is not None else None
         self.current_saved_view_id = saved.id if saved is not None else None
-        self.save_search_button.setToolTip(
-            f"当前预设：{saved.name}" if saved is not None else "保存筛选条件或当前图片，也可载入已有预设"
-        )
+        self._preset_name = saved.name if saved else ""
+        if not saved:
+            self._preset_baseline = None
+        self._sync_preset_label()
+
+    def _preset_conditions(self):
+        workflow = self.filter_workflow
+        return (workflow.plan(), workflow.serialized_scope(), self._selected_folder_path_prefix(),
+                self._selected_virtual_filter(), self._selected_status_filter(), self._selected_tag_match_mode(),
+                frozenset(self._selected_tag_ids()), frozenset(self.result_excluded_image_ids),
+                frozenset(self.result_excluded_collection_ids),
+                None if self.current_chain_base_image_ids is None else frozenset(self.current_chain_base_image_ids))
+
+    def _remember_preset_conditions(self):
+        self._preset_baseline = self._preset_conditions()
+        self._sync_preset_label()
+
+    def _sync_preset_label(self, *_):
+        self._preset_matches = False
+        label = "保存筛选条件或当前图片，也可载入已有预设"
+        if self._preset_baseline is not None and self._preset_name and not self._applying_view_payload:
+            state = self._preset_conditions()
+            plan = state[0]
+            if state == self._preset_baseline and self.filter_panel.plan_with_quick_entries() == plan:
+                self._preset_matches = True
+                label = f"当前预设：{self._preset_name}"
+            elif (self._preset_baseline[0].has_conditions and not plan.has_conditions
+                  and not self.filter_panel.plan_with_quick_entries().has_conditions):
+                self.current_saved_view_id = self._preset_baseline = None
+                self._preset_name = ""
+            else:
+                label = f"已修改 · {self._preset_name}"
+        self.save_search_button.setToolTip(label)
+        self.save_search_button.setText("保存搜索 · 已修改" if label.startswith("已修改") else "保存搜索")
 
     def _selected_saved_view_id(self) -> int | None:
         return self.current_saved_view_id
@@ -19494,10 +19547,10 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
     def _search_filter_from_payload(payload: object) -> SearchFilter | None:
         return search_filter_from_payload(payload)
 
-    def _apply_view_payload(self, payload: object, *, search_return: SearchReturnState | None = None) -> None:
+    def _apply_view_payload(self, payload: object, *, search_return: SearchReturnState | None = None) -> bool:
         if not isinstance(payload, dict):
             QMessageBox.warning(self, "Eidory", "该筛选预设格式无效。")
-            return
+            return False
         try:
             if "filter_plan" in payload:
                 restored_plan = FilterPlan.from_payload(payload["filter_plan"])
@@ -19518,7 +19571,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                     raise ValueError("invalid scope IDs")
         except (ValueError, TypeError):
             QMessageBox.warning(self, "Eidory", "筛选预设包含无效条件或范围，未载入。")
-            return
+            return False
         signal_widgets = [
             self.status_filter_combo,
             self.tag_match_combo,
@@ -19597,6 +19650,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self._execute_search_chain(operation_mode="recompute", search_return=search_return)
         else:
             self._reload_images(search_return=search_return)
+        return True
 
     def _apply_folder_from_payload(self, raw_prefix: object) -> None:
         prefix = str(raw_prefix) if raw_prefix else None

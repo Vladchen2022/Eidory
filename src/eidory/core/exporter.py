@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
@@ -13,13 +13,14 @@ from eidory.models import ImageItem
 UNASSIGNED_EXPORT_FOLDER = "未归类"
 
 
-@dataclass(frozen=True)
+@dataclass
 class ExportResult:
     target_dir: Path
     copied: int = 0
     skipped_missing: int = 0
     failed: int = 0
     directories: int = 0
+    issues: list[str] = field(default_factory=list)
 
 
 def export_images_to_directory(
@@ -28,24 +29,10 @@ def export_images_to_directory(
 ) -> ExportResult:
     target = Path(target_dir).expanduser()
     target.mkdir(parents=True, exist_ok=True)
-    copied = 0
-    skipped_missing = 0
-    failed = 0
+    result = ExportResult(target, directories=1)
     for image in images:
-        outcome = _copy_image_file(image, target)
-        if outcome == "copied":
-            copied += 1
-        elif outcome == "missing":
-            skipped_missing += 1
-        else:
-            failed += 1
-    return ExportResult(
-        target_dir=target,
-        copied=copied,
-        skipped_missing=skipped_missing,
-        failed=failed,
-        directories=1,
-    )
+        _copy_image_file(image, target, result)
+    return result
 
 
 def export_library_to_directory(
@@ -54,63 +41,61 @@ def export_library_to_directory(
 ) -> ExportResult:
     target = Path(target_dir).expanduser()
     target.mkdir(parents=True, exist_ok=True)
-    copied = 0
-    skipped_missing = 0
-    failed = 0
-    directories = 0
+    result = ExportResult(target)
+
+    def export_folder(directory, images):
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            result.issues.append(f"{directory} · {exc}")
+            for image in images:
+                result.failed += 1
+                result.issues.append(f"{image.file_path} · 无法创建导出目录 {directory.name}")
+            return
+        result.directories += 1
+        for image in images:
+            _copy_image_file(image, directory, result)
 
     for collection, segments in store.collection_export_paths():
-        export_dir = target.joinpath(*safe_export_segments(segments))
-        export_dir.mkdir(parents=True, exist_ok=True)
-        directories += 1
-        for image in store.list_images_for_collection_direct(collection.id):
-            outcome = _copy_image_file(image, export_dir)
-            if outcome == "copied":
-                copied += 1
-            elif outcome == "missing":
-                skipped_missing += 1
-            else:
-                failed += 1
-
+        export_folder(target.joinpath(*safe_export_segments(segments)),
+                      store.list_images_for_collection_direct(collection.id))
     unassigned = store.list_images_without_collections()
     if unassigned:
-        export_dir = target / UNASSIGNED_EXPORT_FOLDER
-        export_dir.mkdir(parents=True, exist_ok=True)
-        directories += 1
-        for image in unassigned:
-            outcome = _copy_image_file(image, export_dir)
-            if outcome == "copied":
-                copied += 1
-            elif outcome == "missing":
-                skipped_missing += 1
-            else:
-                failed += 1
-
-    return ExportResult(
-        target_dir=target,
-        copied=copied,
-        skipped_missing=skipped_missing,
-        failed=failed,
-        directories=directories,
-    )
+        export_folder(target / UNASSIGNED_EXPORT_FOLDER, unassigned)
+    return result
 
 
-def _copy_image_file(image: ImageItem, target_dir: Path) -> str:
+def _copy_image_file(image: ImageItem, target_dir: Path, result: ExportResult) -> None:
     source = Path(image.file_path)
-    if image.is_missing or not source.is_file():
-        return "missing"
+    destination = None
     try:
-        destination = _unique_destination_path(
-            target_dir / _safe_filename(image.file_name, image.id, image.file_ext)
-        )
+        if image.is_missing or not source.is_file():
+            result.skipped_missing += 1
+            result.issues.append(f"{source} · 找不到源文件")
+            return
+        # Reserve the name before copying; a failed copy must not leave a partial export.
+        while True:
+            path = _unique_destination_path(target_dir / _safe_filename(image.file_name, image.id, image.file_ext))
+            try:
+                path.touch(exist_ok=False)
+            except FileExistsError:
+                continue
+            destination = path
+            break
         shutil.copy2(source, destination)
-        return "copied"
-    except OSError:
-        return "failed"
+        result.copied += 1
+    except OSError as exc:
+        result.failed += 1
+        result.issues.append(f"{source} · {exc}")
+        if destination is not None:
+            try:
+                destination.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                result.issues.append(f"{destination} · 无法清理未完成的副本（{cleanup_error}）")
 
 
 def _unique_destination_path(path: Path) -> Path:
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         return path
     stem = path.stem
     suffix = path.suffix
@@ -118,7 +103,7 @@ def _unique_destination_path(path: Path) -> Path:
     index = 2
     while True:
         candidate = parent / f"{stem}-{index}{suffix}"
-        if not candidate.exists():
+        if not candidate.exists() and not candidate.is_symlink():
             return candidate
         index += 1
 

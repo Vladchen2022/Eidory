@@ -54,7 +54,7 @@ class RecycleBinPage(QWidget):
     def set_images(self, images) -> None:
         selected = self.grid.selected_image_ids()
         self._ids = tuple(image.id for image in images)
-        label = 'Before AI replacement' if self._english else 'AI 替换前'
+        label = 'Before replacement' if self._english else '替换前原图'
         badges = {image.id: [label] for image in images if image.id < 0}
         self.grid.set_images(images, selected_image_ids=selected, badges_by_image_id=badges)
         self.grid.setVisible(bool(images))

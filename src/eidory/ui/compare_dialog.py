@@ -74,7 +74,11 @@ class ImageCompareDialog(QDialog):
     def load(self, index):
         image = self.images[self.choices[index].currentIndex()]
         self.generation[index] += 1
-        self.views[index].set_message('正在载入…')
+        self.syncing = True
+        try:
+            self.views[index].set_message('正在载入…')
+        finally:
+            self.syncing = False
         self.loader.request((index, self.generation[index]), [image.file_path, image.thumbnail_path or ''], 2048, urgent=True)
         combo = self.owners[index]
         combo.blockSignals(True)
@@ -127,8 +131,18 @@ class ImageCompareDialog(QDialog):
             self.views[index].set_message('无法读取图片')
             return
         source = self.images[self.choices[index].currentIndex()]
-        self.views[index].set_pixmap(QPixmap.fromImage(image), original_width=source.width, original_height=source.height,
-                                    fit_to_window=True, zoom_factor=1.)
+        view = self.views[index]
+        other = self.views[1-index]
+        center = other._current_center_ratio() if self.link.isChecked() else None
+        fit = center is None or other.fit_to_window
+        self.syncing = True
+        try:
+            view.set_pixmap(QPixmap.fromImage(image), original_width=source.width, original_height=source.height,
+                            fit_to_window=fit, zoom_factor=1. if fit else other.zoom_factor)
+            if not fit:
+                view._center_on_ratio(center)
+        finally:
+            self.syncing = False
 
     def sync_zoom(self, index, zoom, fit):
         if self.syncing or not self.link.isChecked():

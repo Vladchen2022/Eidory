@@ -398,7 +398,8 @@ def test_task_center_uses_one_window_and_settings_are_split(window):
     assert center.upscale_placeholder.isAncestorOf(w.image_upscaler.tasks)
     center.tabs.setCurrentIndex(2)
     assert center.ai_table.isVisible()
-    assert w.settings_categories.count() == 4
+    assert {w.settings_categories.tabText(i) for i in range(w.settings_categories.count())} == {
+        "外观", "模型", "图库维护", "备份与迁移", "MCP"}
     backup = w.settings_sections["backup"].parentWidget()
     assert backup.isAncestorOf(w.workspace_migration_button)
     assert backup.isAncestorOf(w.backup_database_button)

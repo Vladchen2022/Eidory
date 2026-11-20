@@ -302,7 +302,13 @@ class WorkspaceChrome(QObject):
                 project = self.w.store.get_temporary_project(project_id)
                 title = project.name if project else None
         english = self.w.current_language == "en"
+        self.current_project_button.setVisible(title is not None)
         self.current_project_button.setEnabled(title is not None)
+        if title:
+            full = f'Return to “{title}”' if english else f'返回《{title}》'
+            self.current_project_button.setText(self.current_project_button.fontMetrics().elidedText(
+                full, Qt.TextElideMode.ElideMiddle, 180))
+            self.current_project_button.setAccessibleName(full)
         unavailable = (("Already in the project workspace" if english else "已在项目工作区") if self._has_project_context
                        else ("No project to return to" if english else "还没有可返回的项目"))
         self.current_project_button.setToolTip(title or unavailable)
@@ -509,7 +515,7 @@ class WorkspaceChrome(QObject):
         self.node_board_button.setToolTip("Open the current node’s board" if english else "打开当前节点的看板")
         self.return_to_planning_button.setText("Back to Planning" if english else "返回构思")
         self.new_project_button.setText("＋ New Project" if english else "＋ 新建项目")
-        self.current_project_button.setText("Current Project" if english else "当前项目")
+        self._current_project_target()
         self.import_project_button.setText("Import Project…" if english else "导入项目包…")
         self.project_type_picker.setWindowTitle("Choose Project Type" if english else "选择项目类型")
         self.create_node_project_button.setText("Creative Node Project" if english else "创作节点项目")

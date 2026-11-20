@@ -51,9 +51,9 @@ def matching_group_ids(group: FilterGroup, matches: dict[SearchFilter, set[int]]
 
 def threshold_matches(condition: SearchFilter, images: Sequence[ImageItem]) -> list[ImageItem]:
     strength = condition.score_threshold or 0
-    if strength <= 0 or condition.kind not in {"semantic", "similar", "color"}:
+    if condition.kind not in {"semantic", "similar", "color"} or (strength <= 0 and condition.kind != "semantic"):
         return list(images)
-    scores = [float(image.score) for image in images if image.score is not None]
+    scores = [float(image.score) for image in images if image.score is not None and isfinite(image.score)]
     if not scores:
         return []
     # Evaluate relative strength against this condition's ENTIRE base scope.
@@ -61,7 +61,11 @@ def threshold_matches(condition: SearchFilter, images: Sequence[ImageItem]) -> l
     high = max(scores)
     low = 0.0 if condition.kind == "color" else min(scores)
     threshold = low + (high - low) * max(0, min(100, strength)) / 100.0
-    return [image for image in images if image.score is not None and image.score >= threshold]
+    if condition.kind == "semantic":
+        # Absolute cosine floor for local Jina CLIP image/text scores. The scope's
+        # best picture can itself be irrelevant. Strength 0/50/100 uses .20/.25/.30.
+        threshold = max(threshold, .20 + .001 * max(0, min(100, strength)))
+    return [image for image in images if image.score is not None and isfinite(image.score) and image.score >= threshold - 1e-8]
 
 
 def semantic_refinement_matches(condition: SearchFilter, images: Sequence[ImageItem]) -> list[ImageItem]:

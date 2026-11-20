@@ -23,12 +23,13 @@ from eidory.core.time_utils import utc_now_iso
 
 
 ACTIVE_STATES = {'submitting', 'unknown', 'queued', 'running', 'downloading', 'offline'}
+TASK_ISSUE_STATES = frozenset({"failed", "missing", "offline", "interrupted"})
 STATE_LABELS = {
     'submitting': '正在提交', 'unknown': '连接中断，正在核对原任务',
     'queued': '等待 ComfyUI', 'running': '正在生成', 'downloading': '正在保存候选',
     'ready': '待采用', 'adopted': '已采用并保存', 'discarded': '已丢弃，可撤销',
     'offline': '服务离线，等待重连', 'paused': '已停止等待，服务端状态未确认',
-    'cancelled': '已取消', 'failed': '生成失败', 'missing': '服务中未找到原任务',
+    'interrupted': '任务已中断', 'cancelled': '已取消', 'failed': '生成失败', 'missing': '服务中未找到原任务',
 }
 
 

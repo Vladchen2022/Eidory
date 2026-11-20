@@ -4,10 +4,11 @@ import json
 from datetime import datetime
 
 from PySide6.QtCore import Qt, QSignalBlocker
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox,
     QHBoxLayout, QHeaderView, QLabel, QMessageBox, QPushButton, QSpinBox, QTableWidget,
     QTableWidgetItem, QVBoxLayout)
-from eidory.core.comfy_reference import ACTIVE_STATES, STATE_LABELS
+from eidory.core.comfy_reference import ACTIVE_STATES, STATE_LABELS, TASK_ISSUE_STATES
 from eidory.core.upscale_workflow import batch_size_plan
 from eidory.ui.wrapping_layout import WrappingLayout
 
@@ -39,7 +40,7 @@ class BatchUpscaleDialog(QDialog):
         layout.addWidget(self.summary)
         self.table = QTableWidget(0, 6)
         self.table.setAccessibleName('逐张放大方案')
-        self.table.setHorizontalHeaderLabels(['图片', '原图尺寸', 'AI 输入尺寸', '实际倍数', '输出尺寸', '自动调整说明'])
+        self.table.setHorizontalHeaderLabels(['图片', '原图尺寸', 'AI 输入尺寸', '相对原图长边', '输出尺寸', '自动调整说明'])
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
@@ -63,9 +64,10 @@ class BatchUpscaleDialog(QDialog):
         return self.mode.currentData()
 
     def refresh(self, *_):
-        counts = dict(four=0, two=0, reduced=0, invalid=0)
+        counts = dict(four=0, two=0, reduced=0, smaller=0, invalid=0)
         self.table.setRowCount(len(self.images))
         for row, image in enumerate(self.images):
+            smaller = False
             try:
                 if image.is_missing:
                     raise ValueError('原图缺失，请先重新定位')
@@ -74,18 +76,28 @@ class BatchUpscaleDialog(QDialog):
                 counts['reduced'] += plan['reduce_input']
                 sizes = plan['size_plan']
                 dimension = lambda key: ' × '.join(map(str, sizes[key]))
-                cells = [image.file_name, dimension('source'), dimension('input'), f"{plan['factor']:g} 倍",
+                before, after = max(sizes['source']), max(sizes['output'])
+                smaller = after < before
+                counts['smaller'] += smaller
+                change = (f'缩小 {(1 - after / before):.0%}' if smaller else
+                          ('尺寸相同' if before == after else f'放大至 {after / before:.2f} 倍'))
+                cells = [image.file_name, dimension('source'), dimension('input'), f'{before} → {after}，{change}',
                          dimension('output'), plan['adjustment_reason'] or '使用首选倍数']
             except (ValueError, TypeError) as exc:
                 counts['invalid'] += 1
                 cells = [image.file_name, '—', '—', '—', '—', str(exc)]
             for col, value in enumerate(cells):
                 item = QTableWidgetItem(value)
+                if smaller and col == 3:
+                    item.setForeground(QBrush(QColor("#e38b45")))
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
                 item.setToolTip(image.file_path if col == 0 else value)
                 self.table.setItem(row, col, item)
         self.table.resizeRowsToContents()
-        self.summary.setText(f"4 倍：{counts['four']} 张 · 2 倍：{counts['two']} 张"
-                             f"（其中先缩小输入：{counts['reduced']} 张） · 图片缺失或尺寸无效：{counts['invalid']} 张")
+        self.summary.setText(f"模型处理倍数　4 倍：{counts['four']} 张 · 2 倍：{counts['two']} 张"
+                             f"（其中先缩小输入：{counts['reduced']} 张） · 输出小于原图：{counts['smaller']} 张 · 图片缺失或尺寸无效：{counts['invalid']} 张")
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(counts['invalid'] < len(self.images))
 
 
@@ -98,7 +110,7 @@ class UpscaleTasks(QDialog):
         layout = QVBoxLayout(self)
         row = WrappingLayout()
         self.filter = QComboBox()
-        self.filter.addItems(['待确认结果', '排队与运行', '失败与中断', '全部历史'])
+        self.filter.addItems(['待确认结果', '排队与运行', '失败与中断', '全部历史', '已暂停'])
         self.filter.currentIndexChanged.connect(self.refresh)
         row.addWidget(self.filter)
         self.batch_filter = QComboBox()
@@ -122,7 +134,7 @@ class UpscaleTasks(QDialog):
         self.summary = QLabel()
         layout.addWidget(self.summary)
         self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(['图片', '状态', '倍数', '时间', '批次', '说明'])
+        self.table.setHorizontalHeaderLabels(['图片', '状态', '模型处理倍数', '时间', '批次', '说明'])
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -168,16 +180,20 @@ class UpscaleTasks(QDialog):
             jobs = [j for j in jobs if j.get('batch_id') == selected_batch]
             waiting = [j for j in waiting if j.get('batch_id') == selected_batch]
         counts = {state: sum(j['state'] == state for j in jobs) for state in ('ready', 'waiting', 'failed')}
-        self.summary.setText(f"待确认 {counts['ready']} · 排队 {counts['waiting']} · 失败 {counts['failed']} · 共 {len(jobs)} 次")
+        issues = sum(j['state'] in TASK_ISSUE_STATES for j in jobs)
+        paused_jobs = sum(j['state'] == 'paused' for j in jobs)
+        self.summary.setText(f"待确认 {counts['ready']} · 排队 {counts['waiting']} · 失败与中断 {issues} · 已暂停 {paused_jobs} · 共 {len(jobs)} 次")
         paused = self.c.w.store.get_setting('upscale.queue_paused', '0') == '1'
         self.pause.setText('继续队列' if paused else '暂停队列')
         selected_filter = self.filter.currentIndex()
         if selected_filter == 1:
-            jobs = [j for j in jobs if j['state'] in ACTIVE_STATES | {'paused'}] + waiting
+            jobs = [j for j in jobs if j['state'] in ACTIVE_STATES - TASK_ISSUE_STATES] + waiting
         elif selected_filter == 0:
             jobs = [j for j in jobs if j['state'] == 'ready']
         elif selected_filter == 2:
-            jobs = [j for j in jobs if j['state'] in {'failed', 'missing', 'paused', 'offline'}]
+            jobs = [j for j in jobs if j['state'] in TASK_ISSUE_STATES]
+        elif selected_filter == 4:
+            jobs = [j for j in jobs if j['state'] == 'paused']
         with QSignalBlocker(self.table):
             self.table.clearSelection()
             self.table.setCurrentCell(-1, -1)

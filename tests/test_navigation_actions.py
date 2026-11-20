@@ -129,6 +129,10 @@ def test_reference_set_has_explicit_context_and_can_exit_to_library(window, libr
     tid = w.store.create_temporary_project('导航验收参考集', [library[2][0].id], kind=kind)
     w._show_temporary_project_board(tid)
     w.workspace_chrome.refresh()
+    if kind == 'quick':
+        assert w._selected_virtual_filter() == 'temporary_favorites'
+        assert w.center_result_stack.currentWidget() is w.grid_view
+        return
     assert w.creative_project_combo.currentText() != '独立图库'
     assert w.workspace_chrome.stage_buttons[3].isVisible() == (kind != 'search')
     w.creative_project_combo.setCurrentIndex(0)
@@ -146,7 +150,8 @@ def test_project_tools_show_only_inside_a_project_and_import_stays_available(win
     chrome.project_navigation.click()
     assert chrome.import_project_button.isVisible()
     assert not chrome.current_project_button.isEnabled()
-    assert chrome.close_project_picker_button.y() == chrome.new_project_button.y() == chrome.current_project_button.y()
+    assert chrome.current_project_button.isHidden()
+    assert chrome.close_project_picker_button.y() == chrome.new_project_button.y()
     assert chrome.import_project_button.y() > w.temp_project_list.geometry().bottom()
     with patch.object(QFileDialog, 'getOpenFileName', return_value=('', '')) as choose_file:
         chrome.import_project_button.click()

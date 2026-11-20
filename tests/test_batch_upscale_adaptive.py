@@ -117,7 +117,9 @@ def test_preview_and_queue_report_the_same_per_image_plan(app, library, mixed_im
     dialog.mode.setCurrentIndex(dialog.mode.findData(4))
     jobs, _ = UpscaleWorkflow(library[1], library[0]).enqueue([i.id for i in mixed_images], 4, 'http://127.0.0.1:8188')
     for row, job in enumerate(jobs):
-        assert dialog.table.item(row, 3).text() == f"{job['factor']} 倍"
+        expected_change = ["1024 → 4096，放大至 4.00 倍", "1600 → 3200，放大至 2.00 倍", "5001 → 4096，缩小 18%"]
+        assert dialog.table.item(row, 3).text() == expected_change[row]
+        assert dialog.table.item(row, 3).font().bold() == (row == 2)
         assert dialog.table.item(row, 4).text() == ' × '.join(map(str, job['size_plan']['output']))
     assert '4 倍：1 张' in dialog.summary.text()
     assert '2 倍：2 张' in dialog.summary.text()

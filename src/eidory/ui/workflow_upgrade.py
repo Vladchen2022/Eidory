@@ -379,7 +379,8 @@ class WorkflowUpgrade(QObject):
             filters = plan.reference if result.reference_matches else plan.positive_filters
             scores = {im.id: im.score for f in filters
                       if f.kind == 'semantic' and str(f.value) == target
-                      for im in result_filter_matches(result, f)}
+                      for im in (result_filter_matches(result, f) if visible_ids is not None else
+                                 result.reference_matches.get(f, result.filter_matches.get(f, ())))}
             target_ids = scores.keys() if visible_ids is not None else self.match_ids.get(target, set())
             images = [im for im in images if im.id in target_ids]
         if key != 'relevance':
@@ -399,8 +400,7 @@ class WorkflowUpgrade(QObject):
         self.decorate_references(self.w.current_creative_project_id, badges, node.id if node else None)
         for image_id, reasons in getattr(self, 'match_badges', {}).items():
             badges.setdefault(image_id, []).extend(reasons)
-        self.w.grid_view.set_images(images, badges_by_image_id=badges)
-        self.w.grid_view.select_image_ids(selected)
+        self.w.grid_view.set_images(images, badges_by_image_id=badges, selected_image_ids=selected)
         self.result_mode.setToolTip(f'当前显示 {len(images)} 张，可按命中条件查看')
         if hasattr(self.w, 'creative_flow'):
             self.w.creative_flow.refresh_search_status()

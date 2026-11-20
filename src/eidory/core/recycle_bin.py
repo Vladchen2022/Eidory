@@ -57,7 +57,7 @@ class RecycleBin:
             VALUES (?,?,?,?)''', (record['id'], record['recycle_path'], json.dumps(image, ensure_ascii=False),
                                   record['created_at']))
 
-    def move(self, images, *, move_source: bool, batch_id: str) -> RecycleResult:
+    def move(self, images, *, move_source: bool, batch_id: str, prepare_merge=None) -> RecycleResult:
         result = RecycleResult()
         if not move_source:
             result.image_ids = self.store.trash_images([image.id for image in images], batch_id)
@@ -100,11 +100,18 @@ class RecycleBin:
             if staging.is_dir():
                 for directory in (staging, self.directory, self.directory.parent):
                     self._sync_directory(directory)
-            result.image_ids = self.store.trash_images(
-                eligible, batch_id,
-                stored_sources={key: (str(backup), *self._signature(source_stat))
-                                for key, (_, backup, source_stat) in prepared.items()},
-            )
+            stored = {key: (str(backup), *self._signature(source_stat))
+                      for key, (_, backup, source_stat) in prepared.items()}
+            if prepare_merge is None:
+                result.image_ids = self.store.trash_images(eligible, batch_id, stored_sources=stored)
+            else:
+                if len(prepared) != len(images):
+                    raise ValueError("部分副本无法安全移入回收站，本组未合并")
+                with self.store.connect() as conn:
+                    conn.execute("PRAGMA synchronous=FULL")
+                    conn.execute("BEGIN IMMEDIATE")
+                    prepare_merge(conn, stored)
+                    result.image_ids = self.store._trash_images(conn, eligible, batch_id, stored_sources=stored)
         except Exception:
             shutil.rmtree(staging, ignore_errors=True)
             raise

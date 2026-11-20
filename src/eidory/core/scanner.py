@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from eidory.core.file_identity import record_batch
 from eidory.core.color_features import encode_image_color
 from eidory.core.image_loader import open_local_image
 from eidory.core.media_types import (
@@ -30,6 +31,7 @@ class ScanResult:
     image_ids: tuple[int, ...]
     removed_thumbnail_paths: tuple[str, ...] = ()
     restored_files: int = 0
+    identity_conflicts: int = 0
 
 
 ScanProgressCallback = Callable[[int, str, str], None]
@@ -186,6 +188,8 @@ class ImageScanner:
 
         flush_pending_media()
 
+        conflicts = sum(item.state == "identity_conflict" for item in scanned_media)
+        scanned_media = [item for item in scanned_media if item.state != "identity_conflict"]
         thumbnail_failures = self._refresh_media_derivatives(scanned_media)
 
         removed_thumbnail_paths: list[str] = []
@@ -205,6 +209,7 @@ class ImageScanner:
             missing_marked=missing_marked,
             thumbnail_failures=thumbnail_failures,
             image_ids=tuple(image_ids),
+            identity_conflicts=conflicts,
             restored_files=sum(item.file_path in missing_paths for item in scanned_media),
             removed_thumbnail_paths=tuple(removed_thumbnail_paths),
         )
@@ -217,6 +222,7 @@ class ImageScanner:
     ) -> tuple[list[_ScannedMedia], int, int, int, list[int]]:
         records = [
             {
+                "check_missing_identity": True,
                 "folder_id": item.folder_id,
                 "file_path": item.file_path,
                 "file_size": item.file_size,
@@ -229,6 +235,8 @@ class ImageScanner:
             for item in pending_media
         ]
         results = self.store.upsert_images(records)
+        record_batch(self.store, ((iid, item.file_path, item.file_size, item.modified_time_ns)
+                                 for item, (iid, state) in zip(pending_media, results) if state not in {"trashed","identity_conflict"}))
         scanned_media: list[_ScannedMedia] = []
         image_ids: list[int] = []
         video_ids: list[int] = []
@@ -236,6 +244,9 @@ class ImageScanner:
         changed_files = 0
         unchanged_files = 0
         for item, (image_id, state) in zip(pending_media, results):
+            if state == "identity_conflict":
+                scanned_media.append(_ScannedMedia(image_id,item.file_path,state,item.duration_ms))
+                continue
             if state == "trashed":
                 continue
             image_ids.append(image_id)
@@ -317,6 +328,8 @@ class ImageScanner:
         scanned_media, new_files, changed_files, unchanged_files, image_ids = (
             self._upsert_pending_media(pending_media, on_progress=on_progress)
         )
+        conflicts = sum(item.state == "identity_conflict" for item in scanned_media)
+        scanned_media = [item for item in scanned_media if item.state != "identity_conflict"]
         thumbnail_failures = self._refresh_media_derivatives(scanned_media)
 
         return ScanResult(
@@ -328,6 +341,7 @@ class ImageScanner:
             missing_marked=0,
             thumbnail_failures=thumbnail_failures,
             image_ids=tuple(image_ids),
+            identity_conflicts=conflicts,
         )
 
     @staticmethod

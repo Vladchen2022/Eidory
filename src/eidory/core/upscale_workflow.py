@@ -225,7 +225,10 @@ class UpscaleWorkflow(UpscaleJobs):
             conn.execute('INSERT OR IGNORE INTO image_tags SELECT ?,tag_id,source,confirmed_by_user,? FROM image_tags WHERE image_id=?',
                          (image_id, utc_now_iso(), job['image_id']))
             conn.execute('UPDATE images SET note=? WHERE id=?', (f'AI 放大副本 · 原图：{job["source_path"]}', image_id))
-            job.setdefault('copies', []).append({'image_id': image_id, 'path': str(target), 'created_at': utc_now_iso()})
+            from eidory.core.library_records import record_copy
+            saved_at = utc_now_iso()
+            record_copy(conn,job,image_id,target,'放大结果另存副本',saved_at)
+            job.setdefault('copies', []).append({'image_id': image_id, 'path': str(target), 'created_at': saved_at})
             if job['state'] == 'ready':
                 job['state'] = 'exported'
             self.save(job, conn)

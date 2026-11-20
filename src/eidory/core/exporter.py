@@ -26,12 +26,28 @@ class ExportResult:
 def export_images_to_directory(
     images: Iterable[ImageItem],
     target_dir: Path | str,
+    *, store=None, metadata=False,
 ) -> ExportResult:
     target = Path(target_dir).expanduser()
     target.mkdir(parents=True, exist_ok=True)
     result = ExportResult(target, directories=1)
+    from eidory.core import media_manifest
+    from eidory.core.library_records import record_export
+    if metadata and store is None:
+        raise ValueError("导出资料需要图库连接")
+    entries = []
     for image in images:
-        _copy_image_file(image, target, result)
+        destination = _copy_image_file(image, target, result)
+        if destination and store is not None:
+            record_export(store,image.id,destination)
+            if metadata:
+                try:
+                    entries.append(media_manifest.entry(store,image,destination))
+                except (OSError,ValueError) as exc:
+                    result.failed += 1
+                    result.issues.append(f'{destination.name} · 图片已复制，资料未导出：{exc}')
+    if entries:
+        media_manifest.write_manifest(target,entries)
     return result
 
 
@@ -65,7 +81,7 @@ def export_library_to_directory(
     return result
 
 
-def _copy_image_file(image: ImageItem, target_dir: Path, result: ExportResult) -> None:
+def _copy_image_file(image: ImageItem, target_dir: Path, result: ExportResult) -> Path | None:
     source = Path(image.file_path)
     destination = None
     try:
@@ -84,6 +100,7 @@ def _copy_image_file(image: ImageItem, target_dir: Path, result: ExportResult) -
             break
         shutil.copy2(source, destination)
         result.copied += 1
+        return destination
     except OSError as exc:
         result.failed += 1
         result.issues.append(f"{source} · {exc}")

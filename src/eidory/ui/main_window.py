@@ -966,6 +966,8 @@ class DuplicateResultsDialog(QDialog):
         if not self.groups:
             return
         dialog = DuplicateCompareDialog(self.groups, start_index=max(0, index), parent=self.parentWidget() or self)
+        from eidory.ui.research_tools import merge_selection
+        dialog.mergeRequested.connect(lambda images:merge_selection(self.parentWidget(),images))
         dialog.removeRequested.connect(self.removeRequested.emit)
         dialog.deleteRequested.connect(self.deleteRequested.emit)
         dialog.undoRequested.connect(self.undoRequested.emit)
@@ -2922,6 +2924,13 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.legacy_search_controls.hide()
         self.filter_workflow = FilterWorkflow(self)
         self.filter_panel = self.filter_workflow.panel
+        from eidory.ui.research_tools import open_search
+        research_button = QPushButton("专项搜索")
+        research_menu = QMenu(research_button)
+        for key,title in (("verify","逐张核实画面…"),("composition","按构图搜索…"),("ocr","搜索图片内文字…")):
+            research_menu.addAction(title,lambda _checked=False, mode=key:open_search(self,mode))
+        research_button.setMenu(research_menu)
+        self.filter_panel.scope_row.insertWidget(1,research_button)
         self.save_search_button = QPushButton("保存搜索")
         self.save_search_menu = QMenu(self.save_search_button)
         self.saved_presets_menu = QMenu("载入筛选预设", self.save_search_button)
@@ -5106,7 +5115,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             on_rejected=lambda: self._set_export_controls_enabled(True),
         )
 
-    def _export_selected_images(self) -> None:
+    def _export_selected_images(self, *, metadata=False) -> None:
         if self._export_controls_enabled is False:
             return
         images = self._selected_grid_images()
@@ -5128,7 +5137,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
 
         def run() -> None:
             try:
-                result = export_images_to_directory(images, Path(target_dir))
+                result = export_images_to_directory(images, Path(target_dir), store=self.store, metadata=metadata)
                 self.events.put(("export_done", ("选中图片导出", result)))
             except Exception as exc:
                 self.events.put(("error", f"导出选中图片失败：{exc}"))
@@ -9538,6 +9547,17 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self._save_images_to_creative_node(node, selected_images, node.search_query or node.title)
         elif command == "remove_from_creative_node":
             self._remove_selection_from_current_creative_node()
+        elif command == "region_search":
+            from eidory.ui.research_tools import open_search
+            open_search(self,"shape",context_image)
+        elif command in ("image_history","project_usage"):
+            from eidory.ui.research_tools import show_records
+            show_records(self,context_image,"history" if command == "image_history" else "usage")
+        elif command == "merge_identical":
+            from eidory.ui.research_tools import merge_selection
+            merge_selection(self,selected_images)
+        elif command == "export_with_metadata":
+            self._export_selected_images(metadata=True)
         elif command == "export_selection":
             self._export_selected_images()
         elif command == "delete_source":
@@ -9624,6 +9644,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         batch_upscale.setEnabled(bool(selected_images) and not self._database_maintenance_active
                                  and not self.image_upscaler.working)
         add_action(menu, "find_similar", "查找相似图片")
+        if context_image and len(selected_images)<=1 and not self._similar_image_blocking_reason(context_image):
+            add_action(menu, "region_search", "框选相似造型…")
         if self.current_result_mode == "search_chain" and context_image is not None:
             add_action(menu, "prefer_more", "更像这张（调整排序）")
             add_action(menu, "prefer_less", "减少这类（调整排序）")
@@ -9649,7 +9671,13 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         add_action(file_menu, "reveal", "在 Finder 中显示")
         add_action(file_menu, "copy_path", "复制路径")
         file_menu.addSeparator()
+        if has_single_context:
+            add_action(file_menu, "image_history", "查看处理记录")
+            add_action(file_menu, "project_usage", "查看项目用途")
+        if len(selected_images)>1:
+            add_action(file_menu, "merge_identical", "合并内容完全相同的图片…")
         add_action(file_menu, "export_selection", "导出选中图片")
+        add_action(file_menu, "export_with_metadata", "导出图片和资料清单…").setEnabled(bool(selected_images))
         file_menu.addSeparator()
         add_action(file_menu, "delete_source", "移除图片…")
 
@@ -12845,7 +12873,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         def worker():
             try:
                 restored = self.image_upscaler.replacements.restore_from_recycle(
-                    entry_id, image.id, image.file_path, current_digest
+                    entry_id, image.id, image.file_path, current_digest, origin='回收站确认窗口'
                 )
             except Exception as error:
                 self.events.put(('replaced_original_restored', (None, str(error))))
@@ -13344,7 +13372,18 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             )
             if not file_path:
                 return
+            from eidory.core.file_identity import known_hash, hash_file
             try:
+                with self.store.connect(readonly=True) as conn:
+                    row = conn.execute("SELECT * FROM images WHERE id=?",(image.id,)).fetchone()
+                    expected = known_hash(conn,row) if row else None
+                actual = hash_file(file_path)
+                if expected != actual:
+                    message = "文件内容不同。" if expected else "旧记录缺少可核对的内容指纹。"
+                    if QMessageBox.question(dialog,"确认手动关联",message+"仍将此图库记录关联到所选文件？",
+                                            QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,
+                                            QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:
+                        return
                 self._repair_missing_image_path(image.id, Path(file_path))
             except Exception as exc:
                 QMessageBox.warning(dialog, "修复失败", str(exc))
@@ -13378,7 +13417,13 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return
-            result = self.store.remap_path_prefix(old_prefix, new_prefix)
+            from eidory.ui.research_tools import run_file_operation
+            try:
+                result = run_file_operation(self, dialog, "正在按文件内容核对新目录…",
+                                            lambda: self.store.remap_path_prefix(old_prefix, new_prefix))
+            except (ValueError, OSError, RuntimeError) as exc:
+                QMessageBox.warning(dialog, "重定位未完成", str(exc))
+                return
             self.vector_index.invalidate()
             self._refresh_after_database_change()
             refresh_dialog()
@@ -13386,7 +13431,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                 f"批量路径重定位：{old_prefix} -> {new_prefix}，恢复 {result.get('relinked', 0)}"
             )
             self.statusBar().showMessage(
-                f"批量重定位完成：恢复 {result.get('relinked', 0)}，仍丢失 {result.get('still_missing', 0)}"
+                f"已找回 {result['relinked']} 个，仍缺失 {result['still_missing']} 个，需人工核对 {result['conflicts']} 个"
             )
 
         def remove_selected() -> None:
@@ -13429,6 +13474,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             modified_time_ns=stat.st_mtime_ns,
             duration_ms=duration_ms,
         )
+        from eidory.core.file_identity import record_batch
+        record_batch(self.store,[(image_id,str(path),stat.st_size,stat.st_mtime_ns)])
         try:
             thumbnail_path = (
                 self.thumbnailer.generate_video(image_id, str(path))
@@ -14192,6 +14239,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._refresh_after_scan_database_change()
         self.statusBar().showMessage(
             f"扫描完成：新增 {result.new_files}，变化 {result.changed_files}，标记缺失 {result.missing_marked}"
+            + (f"，{result.identity_conflicts} 个同名文件需手动确认" if result.identity_conflicts else "")
         )
 
     def _handle_scan_all_done(self, results: list[ScanResult]) -> None:
@@ -14206,6 +14254,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         message = (
             f"全部重新扫描完成：目录 {len(results)}，扫描 {scanned}，"
             f"新增 {new_files}，变化 {changed_files}，标记缺失 {removed}"
+            + (f"，{conflicts} 个同名文件需手动确认" if (conflicts := sum(r.identity_conflicts for r in results)) else "")
         )
         self.settings_status_label.setText(message)
         self.statusBar().showMessage(message)

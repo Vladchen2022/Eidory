@@ -366,7 +366,7 @@ class ImageReplacement:
             ON CONFLICT(id) DO UPDATE SET state=excluded.state,payload=excluded.payload''',
             (record['id'], record['image_id'], record['state'], record['created_at'], json.dumps(record, ensure_ascii=False)))
 
-    def replace(self, job):
+    def replace(self, job, *, origin=None):
         if job['state'] != 'ready':
             raise ValueError('放大结果尚未准备好。')
         image = self.store.get_image(job['image_id'])
@@ -387,7 +387,7 @@ class ImageReplacement:
                 original, result, prepared, preserve_gray=job.get('origin') != 'preview')
         kind = 'ai_edit' if job.get('origin') == 'preview' else 'ai_upscale'
         return self._apply(image.id, prepared, job['source_digest'], key=key, job_id=job['id'],
-                           kind=kind, expected_path=str(source), metadata_omissions=omitted)
+                           kind=kind, expected_path=str(source), metadata_omissions=omitted, origin=origin)
 
     @staticmethod
     def _write_replacement(original, result, prepared, *, preserve_gray=True, preserve_alpha=True):
@@ -448,7 +448,7 @@ class ImageReplacement:
             raise ValueError('AI 替换只能从回收站确认恢复。')
         return self._apply(image_id, Path(previous['backup']), previous['after_digest'], restore_of=previous['id'])
 
-    def restore_from_recycle(self, entry_id, image_id, expected_path, expected_digest):
+    def restore_from_recycle(self, entry_id, image_id, expected_path, expected_digest, *, origin=None):
         entry = self.recycle.replacement_entry(entry_id)
         if entry is None or entry['image_id'] != image_id:
             raise ValueError('回收站里的原图已被移除。')
@@ -457,13 +457,13 @@ class ImageReplacement:
         if digest(original) != previous['before_digest']:
             raise ValueError('回收站中的原图内容已经变化。')
         return self._apply(image_id, original, expected_digest, expected_path=expected_path,
-                           restore_of=previous['id'], kind='recycle_restore', recycle_entry_id=entry_id,
+                           restore_of=previous['id'], kind='recycle_restore', recycle_entry_id=entry_id, origin=origin,
                            candidate_digest=previous['before_digest'], semantic_edit=(
                                previous.get('semantic_edit') or previous['after_digest'] != expected_digest))
 
     def _apply(self, image_id, candidate, expected_digest, *, key=None, job_id=None, restore_of=None,
                metadata_omissions=None, expected_path=None, indexed_signature=None, kind=None,
-               recycle_entry_id=None, candidate_digest=None, semantic_edit=False):
+               recycle_entry_id=None, candidate_digest=None, semantic_edit=False, origin=None):
         image = self.store.get_image(image_id)
         if image is None or (expected_path is not None and image.file_path != expected_path):
             raise ValueError('图片已移动或移出图库。')
@@ -481,6 +481,7 @@ class ImageReplacement:
         stage = source.with_name('.eidory-upscale-' + key + '.part')
         record = dict(id=key, image_id=image_id, source=str(source), backup=str(backup) if backup else None, stage=str(stage),
                       before_digest=expected_digest, after_digest=digest(candidate), state='prepared',
+                      action_origin=origin or '替换服务，未记录界面操作',
                       created_at=utc_now_iso(), job_id=job_id, restore_of=restore_of,
                       metadata_omissions=metadata_omissions or [])
         if kind:
@@ -597,6 +598,9 @@ class ImageReplacement:
                      (stat.st_size, record['width'], record['height'], stat.st_mtime_ns,
                       timestamp_ns_to_iso(stat.st_mtime_ns), record['image_id']))
         conn.execute('DELETE FROM image_hashes WHERE image_id=?', (record['image_id'],))
+        conn.execute('INSERT OR REPLACE INTO media_fingerprints VALUES(?,?,?,?)',
+                     (record['image_id'],stat.st_size,stat.st_mtime_ns,record['after_digest']))
+        conn.execute('DELETE FROM research_features WHERE image_id=?',(record['image_id'],))
         # Same-framing replacements retain relative ink geometry.
         conn.execute('''UPDATE image_preview_annotations SET file_size=?,modified_time_ns=? WHERE image_id=?
                         AND file_size=? AND modified_time_ns=?''',
@@ -704,6 +708,7 @@ class ImageReplacement:
                 actual = digest(source) if source.is_file() else None
                 row = conn.execute('SELECT file_path FROM images WHERE id=?', (record['image_id'],)).fetchone()
                 if row and row[0] == str(source) and actual == record['after_digest']:
+                    record['recovery_finalized'] = True
                     self._finish(record, conn)
                 else:
                     record['state'] = 'aborted' if actual == record['before_digest'] else 'conflict'

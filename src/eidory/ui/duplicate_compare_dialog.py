@@ -22,6 +22,7 @@ GroupKey = tuple[str, tuple[int, ...]]
 
 class DuplicateCompareDialog(QDialog):
     groupsRequested = Signal()
+    mergeRequested = Signal(object)
     removeRequested = Signal(int)
     deleteRequested = Signal(int)
     undoRequested = Signal()
@@ -104,6 +105,9 @@ class DuplicateCompareDialog(QDialog):
             button = QPushButton(label)
             button.clicked.connect(lambda _=False, state=state: self.mark_review(state))
             review_row.addWidget(button)
+        self.merge_button = QPushButton('合并完全相同的文件…')
+        self.merge_button.clicked.connect(lambda:self.mergeRequested.emit([m.image for m in self.groups[self.group_index].members]))
+        review_row.addWidget(self.merge_button)
         self.next_pending = QPushButton('下一待审组')
         self.next_pending.clicked.connect(self.next_unreviewed)
         review_row.addWidget(self.next_pending)
@@ -367,6 +371,7 @@ class DuplicateCompareDialog(QDialog):
         self.previous_button.setEnabled(bool(self.groups) and self.group_index > 0)
         self.next_button.setEnabled(self.group_index + 1 < len(self.groups))
         self.fit_button.setEnabled(bool(self.groups))
+        self.merge_button.setVisible(bool(self.groups and self.groups[self.group_index].kind=="exact"))
         self.previous_candidate_button.setEnabled(False)
         self.next_candidate_button.setEnabled(False)
         self.pair_label.setText("")

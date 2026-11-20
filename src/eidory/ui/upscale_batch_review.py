@@ -191,7 +191,7 @@ class UpscaleBatchReview(QDialog):
                 self.next_pending()
                 self.raise_()
                 self.activateWindow()
-        operation = (lambda: self.c.replacements.replace(job)) if decision == 'adopt' else (lambda: self.c.repo.discard(job['id']))
+        operation = (lambda: self.c.replacements.replace(job,origin='批量放大逐张审核')) if decision == 'adopt' else (lambda: self.c.repo.discard(job['id']))
         self.c.run(operation, done, stage='批次采用' if decision == 'adopt' else '批次放弃', job_id=job['id'])
 
     def export_copy(self):

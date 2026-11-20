@@ -13,6 +13,14 @@ overlay_helper = Path("build/helpers/EidoryOverlayHelper")
 if overlay_helper.exists():
     helper_binaries.append((str(overlay_helper), "."))
 
+from subprocess import run
+ocr_helper = Path("build/helpers/EidoryText")
+ocr_source = Path("tools/vision_text/EidoryText.swift")
+ocr_helper.parent.mkdir(parents=True, exist_ok=True)
+if not ocr_helper.exists() or ocr_helper.stat().st_mtime < ocr_source.stat().st_mtime:
+    run(["xcrun", "swiftc", str(ocr_source), "-O", "-o", str(ocr_helper)], check=True)
+helper_binaries.append((str(ocr_helper), "."))
+
 a = Analysis(
     ["src/eidory/main.py"],
     pathex=["."],
@@ -62,8 +70,8 @@ app = BUNDLE(
     info_plist={
         "CFBundleName": "Eidory",
         "CFBundleDisplayName": "Eidory",
-        "CFBundleShortVersionString": "0.1.49",
-        "CFBundleVersion": "20261116.4",
+        "CFBundleShortVersionString": "0.1.50",
+        "CFBundleVersion": "20261120.1",
         "NSHighResolutionCapable": "True",
     },
 )

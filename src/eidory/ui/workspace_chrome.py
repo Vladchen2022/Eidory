@@ -114,6 +114,8 @@ class WorkspaceChrome(QObject):
         menu = QMenu(imports)
         menu.addAction("导入图片…", w.add_folder_button.click)
         menu.addAction("导入文件夹…", w.import_folder_tree_button.click)
+        from eidory.ui.research_tools import load_manifest
+        menu.addAction("导入图片资料清单…",lambda:load_manifest(w))
         imports.setMenu(menu)
         actions.addWidget(imports)
         lib.addWidget(w.collection_tree, 1)

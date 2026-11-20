@@ -1068,149 +1068,8 @@ class MetadataStore:
         }
 
     def remap_path_prefix(self, old_prefix: str, new_prefix: str) -> dict[str, int]:
-        old_normalized = self._normalize_folder_prefix(old_prefix)
-        new_normalized = self._normalize_folder_prefix(new_prefix)
-        if old_normalized == new_normalized:
-            raise ValueError("old and new paths are the same")
-        if not os.path.isdir(new_normalized):
-            raise FileNotFoundError(f"new path does not exist: {new_normalized}")
-
-        now = utc_now_iso()
-        folder_like = self._folder_path_like(old_normalized)
-        image_like = self._folder_path_like(old_normalized)
-        counts = {
-            "folders_updated": 0,
-            "folders_merged": 0,
-            "images_updated": 0,
-            "relinked": 0,
-            "still_missing": 0,
-            "conflicts": 0,
-        }
-
-        with self.connect() as conn:
-            folder_rows = conn.execute(
-                """
-                SELECT id, folder_path
-                FROM folders
-                WHERE folder_path = ?
-                   OR folder_path LIKE ? ESCAPE '\\'
-                ORDER BY LENGTH(folder_path), folder_path
-                """,
-                (old_normalized, folder_like),
-            ).fetchall()
-            for row in folder_rows:
-                folder_id = int(row["id"])
-                old_folder_path = str(row["folder_path"])
-                new_folder_path = self._replace_path_prefix(
-                    old_folder_path,
-                    old_normalized,
-                    new_normalized,
-                )
-                if new_folder_path is None or new_folder_path == old_folder_path:
-                    continue
-                existing = conn.execute(
-                    "SELECT id FROM folders WHERE folder_path = ? AND id != ?",
-                    (new_folder_path, folder_id),
-                ).fetchone()
-                if existing is not None:
-                    target_id = int(existing["id"])
-                    conn.execute(
-                        "UPDATE images SET folder_id = ? WHERE folder_id = ?",
-                        (target_id, folder_id),
-                    )
-                    conn.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
-                    counts["folders_merged"] += 1
-                    continue
-                conn.execute(
-                    """
-                    UPDATE folders
-                    SET folder_path = ?, is_active = 1
-                    WHERE id = ?
-                    """,
-                    (new_folder_path, folder_id),
-                )
-                counts["folders_updated"] += 1
-
-            image_rows = conn.execute(
-                """
-                SELECT id, file_path, file_size, modified_time_ns, is_missing
-                FROM images
-                WHERE file_path LIKE ? ESCAPE '\\'
-                ORDER BY file_path
-                """,
-                (image_like,),
-            ).fetchall()
-            for row in image_rows:
-                image_id = int(row["id"])
-                old_file_path = str(row["file_path"])
-                new_file_path = self._replace_path_prefix(
-                    old_file_path,
-                    old_normalized,
-                    new_normalized,
-                )
-                if new_file_path is None or new_file_path == old_file_path:
-                    continue
-                existing = conn.execute(
-                    "SELECT id FROM images WHERE file_path = ? AND id != ?",
-                    (new_file_path, image_id),
-                ).fetchone()
-                if existing is not None:
-                    counts["conflicts"] += 1
-                    continue
-
-                file_name = os.path.basename(new_file_path)
-                file_ext = Path(file_name).suffix.lower()
-                try:
-                    stat = os.stat(new_file_path, follow_symlinks=False)
-                    exists = os.path.isfile(new_file_path)
-                except OSError:
-                    stat = None
-                    exists = False
-
-                if exists and stat is not None:
-                    file_size = int(stat.st_size)
-                    modified_time_ns = int(stat.st_mtime_ns)
-                    modified_at = timestamp_ns_to_iso(modified_time_ns)
-                    changed = (
-                        int(row["file_size"]) != file_size
-                        or int(row["modified_time_ns"]) != modified_time_ns
-                    )
-                    conn.execute(
-                        """
-                        UPDATE images
-                        SET file_path = ?, file_name = ?, file_ext = ?, file_size = ?,
-                            modified_at = ?, modified_time_ns = ?, last_seen_at = ?,
-                            is_missing = 0
-                        WHERE id = ?
-                        """,
-                        (
-                            new_file_path,
-                            file_name,
-                            file_ext,
-                            file_size,
-                            modified_at,
-                            modified_time_ns,
-                            now,
-                            image_id,
-                        ),
-                    )
-                    counts["relinked"] += 1
-                    if changed:
-                        self._mark_image_media_stale(conn, image_id, now)
-                else:
-                    conn.execute(
-                        """
-                        UPDATE images
-                        SET file_path = ?, file_name = ?, file_ext = ?,
-                            last_seen_at = ?, is_missing = 1
-                        WHERE id = ?
-                        """,
-                        (new_file_path, file_name, file_ext, now, image_id),
-                    )
-                    counts["still_missing"] += 1
-                counts["images_updated"] += 1
-
-        return counts
+        from eidory.core.file_identity import remap
+        return remap(self, old_prefix, new_prefix)
 
     def list_collections(self) -> list[CollectionItem]:
         with self.connect(readonly=True) as conn:
@@ -1901,7 +1760,7 @@ class MetadataStore:
     ) -> tuple[int, str]:
         now = utc_now_iso()
         with self.connect() as conn:
-            return self._upsert_image_on_connection(
+            result = self._upsert_image_on_connection(
                 conn,
                 now=now,
                 folder_id=folder_id,
@@ -1914,6 +1773,11 @@ class MetadataStore:
                 duration_ms=duration_ms,
             )
 
+        from eidory.core.file_identity import record_batch
+        if result[1] != 'trashed':
+            record_batch(self, [(result[0],file_path,file_size,modified_time_ns)])
+        return result
+
     def upsert_images(self, records: Sequence[Mapping[str, object]]) -> list[tuple[int, str]]:
         if not records:
             return []
@@ -1921,6 +1785,19 @@ class MetadataStore:
         results: list[tuple[int, str]] = []
         with self.connect() as conn:
             for record in records:
+                if record.get('check_missing_identity'):
+                    from eidory.core.file_identity import known_hash, hash_file
+                    missing = conn.execute("SELECT * FROM images WHERE file_path=? AND is_missing=1",
+                                           (record["file_path"],)).fetchone()
+                    if missing:
+                        expected = known_hash(conn,missing)
+                        try:
+                            matches = expected and expected == hash_file(record["file_path"],(record["file_size"],record["modified_time_ns"]))
+                        except (ValueError,OSError):
+                            matches = False
+                        if not matches:
+                            results.append((missing['id'],"identity_conflict"))
+                            continue
                 results.append(
                     self._upsert_image_on_connection(
                         conn,
@@ -2188,6 +2065,8 @@ class MetadataStore:
                 ),
             )
             if changed:
+                for table in ('media_fingerprints','research_features','image_hashes'):
+                    conn.execute(f"DELETE FROM {table} WHERE image_id=?",(image_id,))
                 self._mark_image_media_stale(conn, image_id, now)
 
     def mark_embedding_not_required(self, image_id: int) -> None:
@@ -3836,7 +3715,7 @@ class MetadataStore:
                 ),
                 **{table: rows(conn, f"SELECT * FROM {table} WHERE image_id IN ({placeholders})", clean_ids)
                    for table in ("temporary_favorites", "creative_node_images", "creative_reference_decisions",
-                                 "creative_reference_notes", "ai_vision_tags", "image_hashes", "image_preview_annotations")},
+                                 "creative_reference_notes", "ai_vision_tags", "image_hashes", "media_fingerprints", "image_preview_annotations")},
             }
 
     def restore_images_snapshot(
@@ -3937,7 +3816,7 @@ class MetadataStore:
                         favorite_links.append({"image_id": link["image_id"]})
             insert_rows(conn, "temporary_project_images", project_links)
             insert_rows(conn, "temporary_favorites", favorite_links)
-            for table in ("creative_node_images", "creative_reference_decisions", "creative_reference_notes", "ai_vision_tags", "image_hashes", "image_preview_annotations"):
+            for table in ("creative_node_images", "creative_reference_decisions", "creative_reference_notes", "ai_vision_tags", "image_hashes", "media_fingerprints", "image_preview_annotations"):
                 saved_rows = table_rows(table)
                 if table.startswith("creative_"):
                     saved_rows = [row for row in saved_rows if conn.execute(

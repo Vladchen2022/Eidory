@@ -795,7 +795,7 @@ class ImageUpscaler(QObject):
     def replace(self):
         if self.panel and self.panel.job:
             job = self.repo.get(self.panel.job['id'])
-            self.run(lambda: self.replacements.replace(job), self.media_changed, stage='替换原图', job_id=job['id'])
+            self.run(lambda: self.replacements.replace(job,origin='图片放大审核窗口'), self.media_changed, stage='替换原图', job_id=job['id'])
 
     def media_changed(self, image):
         if not image:

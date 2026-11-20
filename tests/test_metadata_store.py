@@ -304,12 +304,17 @@ class MetadataStoreTest(unittest.TestCase):
             image_id, _state = store.upsert_image(
                 folder_id=folder_id,
                 file_path=str(old_root / "image.jpg"),
-                file_size=1,
+                file_size=new_file.stat().st_size,
                 width=10,
                 height=20,
                 created_time_ns=None,
                 modified_time_ns=1,
             )
+            # The file must have a known identity before it goes offline.
+            from eidory.core.file_identity import hash_file
+            with store.connect() as conn:
+                conn.execute("INSERT INTO media_fingerprints VALUES(?,?,?,?)",
+                             (image_id,new_file.stat().st_size,1,hash_file(new_file)))
             self.assertEqual(store.mark_missing_for_folder(folder_id, []), 1)
 
             self.assertEqual(

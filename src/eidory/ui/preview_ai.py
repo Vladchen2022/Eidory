@@ -1242,7 +1242,7 @@ class PreviewAI(QObject):
     def replace(self):
         job = self.panel.job() if self.panel else None
         if job:
-            self.run(lambda: self.repo.replace(job['id']), self.media_changed)
+            self.run(lambda: self.repo.replace(job['id'],origin='图片预览中的 AI 编辑替换'), self.media_changed)
 
     def media_changed(self, image, *, status='图片已更新。原图已移入回收站。'):
         self.w.vector_index.invalidate()

@@ -4380,6 +4380,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
                     "对比查看",
                     "AI 放大…",
                     "查找相似图片",
+                    "框选相似造型…",
                     "搜索高清图片（Google）…",
                     "文件与导出",
                     "标签",
@@ -4391,7 +4392,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             )
             self.assertEqual(
                 self._submenu_texts(menu, "文件与导出"),
-                ["打开源文件", "进入此图片所在的文件夹", "在 Finder 中显示", "复制路径", "导出选中图片", "移除图片…"],
+                ["打开源文件", "进入此图片所在的文件夹", "在 Finder 中显示", "复制路径", "查看处理记录", "查看项目用途", "导出选中图片", "导出图片和资料清单…", "移除图片…"],
             )
             self.assertEqual(
                 self._submenu_texts(menu, "标签"),

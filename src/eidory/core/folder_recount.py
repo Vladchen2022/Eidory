@@ -5,6 +5,7 @@ import stat
 from collections import Counter
 from dataclasses import dataclass
 
+from eidory.core.file_identity import known_hash, hash_file
 from eidory.core.metadata_store import MetadataStore
 
 
@@ -50,6 +51,18 @@ def recount_collection(store: MetadataStore, collection_id: int) -> FolderRecoun
             unchecked += 1
             errors[path] = f'无法核对，保留原记录：{path}（{exc.strerror}）'
             continue
+        if row['is_missing'] and not missing:
+            with store.connect(readonly=True) as conn:
+                saved = conn.execute('SELECT * FROM images WHERE id=?',(row['id'],)).fetchone()
+                expected = known_hash(conn,saved) if saved else None
+            try:
+                verified = expected and hash_file(path) == expected
+            except (OSError,ValueError):
+                verified = False
+            if not verified:
+                unchecked += 1
+                errors[path] = f'同名文件无法确认内容，请手动定位：{path}'
+                continue
         if missing != bool(row['is_missing']):
             updates.append((int(missing), int(row['id']), path,
                             int(row['is_missing']), int(row['modified_time_ns'])))

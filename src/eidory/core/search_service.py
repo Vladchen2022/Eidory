@@ -258,6 +258,17 @@ class SearchService:
                         scores[matched_id] = min(.93, similarity)
                 elif cosine >= .78:
                     scores[matched_id] = min(.93, cosine)
+        from eidory.core.visual_research import source_matches
+        if not self._stop_event.is_set():
+            pending = {iid: item for iid, item in candidates.items() if scores.get(iid,0)<.94}
+            if pending:
+                try:
+                    verified = source_matches(self.store, reference, pending, self._stop_event.is_set,
+                                              sorted(pending, key=lambda i: -scores.get(i,0))[:50])
+                    scores.update(verified)
+                    candidate_limit = max(candidate_limit, len(scores))
+                except (OSError, ValueError):
+                    pass
         ordered_ids = sorted(scores, key=lambda iid: (-scores[iid], iid))
         return SemanticSearchResult(
             images=[replace(candidates[iid], score=scores[iid]) for iid in ordered_ids[:limit]],

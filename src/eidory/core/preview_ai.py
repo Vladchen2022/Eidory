@@ -412,11 +412,11 @@ class PreviewAIJobs(GeneratedReferences):
         job = self.get(job_id)
         return self.render_tone(job_id) if job.get('tone_pending') else job
 
-    def replace(self, job_id):
+    def replace(self, job_id, *, origin=None):
         job = self._settled(job_id)
         if job['mode'] != 'edit' or not job.get('composited'):
             raise ValueError('只有已完成的编辑结果可以替换原图。')
-        return ImageReplacement(self.store, self.paths).replace(job)
+        return ImageReplacement(self.store, self.paths).replace(job,origin=origin)
 
     @staticmethod
     def board_title(conn, board):
@@ -493,7 +493,7 @@ class PreviewAIJobs(GeneratedReferences):
                 VALUES(?,?,(SELECT COALESCE(MAX(sort_order),-1)+1 FROM {table} WHERE {key}=?),?,?)""",
                 (owner, image_id, owner, now, 'AI 生成'))
             conn.execute(f'UPDATE {project_table} SET updated_at=? WHERE id=?', (now, board['project_id']))
-            job.update(state='board', board=dict(board), board_title=title, saved_image_id=image_id, error='')
+            job.update(state='board', board=dict(board), board_title=title, saved_image_id=image_id, saved_at=utc_now_iso(), error='')
             self.save(job, conn)
         return job
 
@@ -604,7 +604,9 @@ class PreviewAIJobs(GeneratedReferences):
                 self.store._assign_collection_images(conn, [image_id], collection_id, now)
             label = {'generate': 'AI 生图', 'edit': 'AI 编辑副本'}[job['mode']]
             conn.execute('UPDATE images SET note=? WHERE id=?', (label, image_id))
-            job.update(state='adopted', saved_image_id=image_id, saved_path=str(target))
+            from eidory.core.library_records import record_copy
+            record_copy(conn,job,image_id,target,'另存编辑副本' if job['mode']=='edit' else '保存生成结果',now)
+            job.update(state='adopted', saved_image_id=image_id, saved_path=str(target), saved_at=now)
             self.save(job, conn)
         try:
             thumbnail = Thumbnailer(self.paths.thumbnail_dir).generate(image_id, str(target))

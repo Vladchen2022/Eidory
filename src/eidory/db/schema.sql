@@ -525,3 +525,23 @@ CREATE TABLE IF NOT EXISTS replacement_trash (
     image_json TEXT NOT NULL,
     deleted_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS media_fingerprints (
+    image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+    file_size INTEGER NOT NULL, modified_time_ns INTEGER NOT NULL, sha256 TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS research_features (
+    image_id INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL, file_size INTEGER NOT NULL, modified_time_ns INTEGER NOT NULL,
+    value BLOB NOT NULL, PRIMARY KEY(image_id,kind)
+);
+CREATE TABLE IF NOT EXISTS media_exports (
+    image_id INTEGER NOT NULL, destination TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_media_exports_image ON media_exports(image_id);
+CREATE TABLE IF NOT EXISTS media_derivations (
+    operation_id TEXT PRIMARY KEY, source_image_id INTEGER, result_image_id INTEGER NOT NULL,
+    operation TEXT NOT NULL, source_path TEXT, result_path TEXT, created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_derivation_source ON media_derivations(source_image_id);
+CREATE INDEX IF NOT EXISTS idx_derivation_result ON media_derivations(result_image_id);

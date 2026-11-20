@@ -19,6 +19,7 @@ from PIL.PngImagePlugin import PngInfo
 
 from eidory.core.comfy_reference import ACTIVE_STATES, ComfyClient, GeneratedReferences, local_url, connection_message
 from eidory.core.image_loader import open_local_image, oriented_pixels, srgb_pixels
+from eidory.core.recycle_bin import RecycleBin
 from eidory.core.thumbnailer import Thumbnailer
 from eidory.core.time_utils import utc_now_iso, timestamp_ns_to_iso
 
@@ -340,11 +341,23 @@ class ImageReplacement:
     def __init__(self, store, paths):
         self.store, self.paths = store, paths
         self.root = paths.data_dir / 'image-upscale' / 'replacements'
+        self.recycle = RecycleBin(store, paths.data_dir, paths.thumbnail_dir)
 
     def latest(self, image_id):
         with self.store.connect(readonly=True) as conn:
             row = conn.execute("SELECT payload FROM image_replacements WHERE image_id=? AND state='applied' ORDER BY rowid DESC LIMIT 1", (image_id,)).fetchone()
         return json.loads(row[0]) if row else None
+
+    def restorable_web_hd(self, image_id):
+        with self.store.connect(readonly=True) as conn:
+            event = conn.execute('''SELECT payload FROM image_replacements WHERE image_id=?
+                AND state IN ('applied','restored') ORDER BY rowid DESC LIMIT 1''', (image_id,)).fetchone()
+        if event and json.loads(event[0]).get('kind') == 'recycle_restore':
+            return None
+        previous = self.latest(image_id)
+        if previous and previous.get('kind') == 'web_hd' and previous.get('backup'):
+            return previous
+        return None
 
     def _save(self, record, conn):
         conn.execute('''INSERT INTO image_replacements(id,image_id,state,created_at,payload) VALUES(?,?,?,?,?)
@@ -370,7 +383,9 @@ class ImageReplacement:
             result = result.convert('RGBA' if 'A' in result.getbands() else 'RGB')
             omitted = self._write_replacement(
                 original, result, prepared, preserve_gray=job.get('origin') != 'preview')
-        return self._apply(image.id, prepared, job['source_digest'], key=key, job_id=job['id'], metadata_omissions=omitted)
+        kind = 'ai_edit' if job.get('origin') == 'preview' else 'ai_upscale'
+        return self._apply(image.id, prepared, job['source_digest'], key=key, job_id=job['id'],
+                           kind=kind, expected_path=str(source), metadata_omissions=omitted)
 
     @staticmethod
     def _write_replacement(original, result, prepared, *, preserve_gray=True, preserve_alpha=True):
@@ -412,13 +427,27 @@ class ImageReplacement:
                            indexed_signature=indexed_signature, kind='web_hd', metadata_omissions=omitted)
 
     def restore(self, image_id, *, kind=None):
-        previous = self.latest(image_id)
-        if not previous or (kind and previous.get('kind') != kind):
-            raise ValueError('没有可恢复的原图。')
+        previous = self.restorable_web_hd(image_id)
+        if not previous or kind not in (None, 'web_hd'):
+            raise ValueError('AI 替换只能从回收站确认恢复。')
         return self._apply(image_id, Path(previous['backup']), previous['after_digest'], restore_of=previous['id'])
 
+    def restore_from_recycle(self, entry_id, image_id, expected_path, expected_digest):
+        entry = self.recycle.replacement_entry(entry_id)
+        if entry is None or entry['image_id'] != image_id:
+            raise ValueError('回收站里的原图已被移除。')
+        previous = json.loads(entry['payload'])
+        original = self.recycle.replacement_path(entry['stored_path'])
+        if digest(original) != previous['before_digest']:
+            raise ValueError('回收站中的原图内容已经变化。')
+        return self._apply(image_id, original, expected_digest, expected_path=expected_path,
+                           restore_of=previous['id'], kind='recycle_restore', recycle_entry_id=entry_id,
+                           candidate_digest=previous['before_digest'], semantic_edit=(
+                               previous.get('semantic_edit') or previous['after_digest'] != expected_digest))
+
     def _apply(self, image_id, candidate, expected_digest, *, key=None, job_id=None, restore_of=None,
-               metadata_omissions=None, expected_path=None, indexed_signature=None, kind=None):
+               metadata_omissions=None, expected_path=None, indexed_signature=None, kind=None,
+               recycle_entry_id=None, candidate_digest=None, semantic_edit=False):
         image = self.store.get_image(image_id)
         if image is None or (expected_path is not None and image.file_path != expected_path):
             raise ValueError('图片已移动或移出图库。')
@@ -428,43 +457,55 @@ class ImageReplacement:
         key = key or str(uuid.uuid4())
         directory = self.root / key
         directory.mkdir(parents=True, exist_ok=True)
-        backup = directory / ('original' + source.suffix)
-        shutil.copy2(source, backup)
-        with backup.open('rb') as f:
-            os.fsync(f.fileno())
-        if digest(backup) != expected_digest:
-            raise ValueError('备份期间原图发生变化，操作已停止。')
+        ai_replacement = kind in {'ai_edit', 'ai_upscale'}
+        before_stat = source.stat()
+        backup = directory / ('original' + source.suffix) if not ai_replacement and recycle_entry_id is None else None
         # Stage on the destination filesystem; rename must be atomic, even across volumes.
         stage = source.with_name('.eidory-upscale-' + key + '.part')
-        record = dict(id=key, image_id=image_id, source=str(source), backup=str(backup), stage=str(stage),
+        record = dict(id=key, image_id=image_id, source=str(source), backup=str(backup) if backup else None, stage=str(stage),
                       before_digest=expected_digest, after_digest=digest(candidate), state='prepared',
                       created_at=utc_now_iso(), job_id=job_id, restore_of=restore_of,
                       metadata_omissions=metadata_omissions or [])
         if kind:
             record['kind'] = kind
+        if ai_replacement:
+            record.update(applied_result_path=str(candidate), retire_ai_input=True,
+                          recycle_path=str(self.recycle.directory / 'replaced' / key / source.name))
+        if recycle_entry_id is not None:
+            record.update(recycle_entry_id=recycle_entry_id, recycle_cleanup_path=str(candidate),
+                          semantic_edit=bool(semantic_edit))
         if job_id:
             with self.store.connect(readonly=True) as conn:
                 row = conn.execute('SELECT payload FROM generated_reference_jobs WHERE id=?', (job_id,)).fetchone()
             if row and json.loads(row[0]).get('origin') == 'preview':
                 record['job_table'] = 'generated_reference_jobs'
                 record['semantic_edit'] = True
-        before_stat = backup.stat()
         record.update(before_file_size=before_stat.st_size, before_modified_time_ns=before_stat.st_mtime_ns)
+        journaled = False
         try:
             shutil.copyfile(candidate, stage)
-            shutil.copymode(source, stage)
+            if restore_of:
+                shutil.copystat(candidate, stage)
+            else:
+                shutil.copymode(source, stage)
             with stage.open('rb') as f:
                 os.fsync(f.fileno())
+            if digest(stage) != (candidate_digest or record['after_digest']):
+                raise ValueError('替换文件在读取过程中发生变化。')
+            if record['after_digest'] == expected_digest:
+                raise ValueError('替换结果与当前位置的图片相同。')
             info = source_info(stage)
             record['width'], record['height'] = info['width'], info['height']
-            if restore_of:
-                # Restoring original bytes also restores the original file timestamp.
-                shutil.copystat(candidate, stage)
+            if ai_replacement:
+                record['original_size'] = source_info(source)
             with self.store.connect() as conn:
                 conn.execute('PRAGMA synchronous=FULL')
-                if record.get('semantic_edit'):
-                    record['semantic_snapshot'] = self._semantic_snapshot(conn, image_id)
+                conn.execute('BEGIN IMMEDIATE')
+                if conn.execute("SELECT 1 FROM image_replacements WHERE image_id=? AND state='prepared'",
+                                (image_id,)).fetchone():
+                    raise ValueError('此图片正在替换，请等当前操作结束。')
                 self._save(record, conn)  # Durable recovery intent, before touching the source.
+            journaled = True
             with self.store.connect() as conn:
                 conn.execute('PRAGMA synchronous=FULL')
                 conn.execute('BEGIN IMMEDIATE')
@@ -477,21 +518,50 @@ class ImageReplacement:
                 processing = conn.execute("SELECT 1 FROM embeddings WHERE image_id=? AND status='processing' UNION ALL SELECT 1 FROM ai_vision_tags WHERE image_id=? AND status='processing' LIMIT 1", (image_id, image_id)).fetchone()
                 if processing:
                     raise ValueError('此图正在建立 AI 索引，请等索引完成后再替换。')
+                if recycle_entry_id is not None:
+                    entry = self.recycle.replacement_entry(recycle_entry_id, connection=conn)
+                    if entry is None or (entry['replacement_id'], entry['stored_path']) != (restore_of, str(candidate)):
+                        raise ValueError('回收站中的原图已被移除。')
+                archive = Path(record['recycle_path']) if ai_replacement else backup
+                if archive is not None:
+                    self._archive_original(source, archive, expected_digest)
                 os.replace(stage, source)
+                RecycleBin._sync_directory(source.parent)
                 self._finish(record, conn)
         except Exception:
             # If rename succeeded but the DB commit did not, recovery finishes the recorded
             # update. If no rename happened the candidate and original both remain intact.
-            self.recover()
+            if journaled:
+                self.recover(replacement_id=key)
             raise
         finally:
             stage.unlink(missing_ok=True)
+        self._cleanup(record)
         self._thumbnail(image_id)
         return self.store.get_image(image_id)
+
+    @staticmethod
+    def _archive_original(source, archive, expected_digest):
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, archive)
+        with archive.open('rb') as stream:
+            os.fsync(stream.fileno())
+        if digest(archive) != expected_digest or source.is_symlink() or digest(source) != expected_digest:
+            raise ValueError('存入原图时源文件已变化，操作已停止。')
+        RecycleBin._sync_directory(archive.parent)
+        RecycleBin._sync_directory(archive.parent.parent)
 
     def _finish(self, record, conn):
         source = Path(record['source'])
         stat = source.stat()
+        if record.get('recycle_path'):
+            image = dict(conn.execute('SELECT * FROM images WHERE id=?', (record['image_id'],)).fetchone())
+            info = record['original_size']
+            image.update(width=info['width'], height=info['height'], file_size=record['before_file_size'],
+                         modified_time_ns=record['before_modified_time_ns'], thumbnail_path=None)
+            self.recycle.add_replacement(record, image, conn)
+        if record.get('recycle_entry_id') is not None:
+            conn.execute('DELETE FROM replacement_trash WHERE id=?', (-record['recycle_entry_id'],))
         conn.execute('''UPDATE images SET file_size=?,width=?,height=?,modified_time_ns=?,modified_at=?,
                         thumbnail_status='pending',thumbnail_path=NULL,is_missing=0 WHERE id=?''',
                      (stat.st_size, record['width'], record['height'], stat.st_mtime_ns,
@@ -513,7 +583,7 @@ class ImageReplacement:
         if record['restore_of']:
             row = conn.execute('SELECT payload FROM image_replacements WHERE id=?', (record['restore_of'],)).fetchone()
             previous = json.loads(row[0])
-            if previous.get('semantic_snapshot'):
+            if previous.get('semantic_snapshot') and record.get('kind') != 'recycle_restore':
                 self._restore_semantics(conn, record['image_id'], previous['semantic_snapshot'])
             previous['state'] = 'restored'
             self._save(previous, conn)
@@ -530,18 +600,9 @@ class ImageReplacement:
             if row:
                 job = json.loads(row[0])
                 job.update(state='applied', error='')
+                if record.get('applied_result_path'):
+                    job['applied_result_path'] = record['applied_result_path']
                 conn.execute(f'UPDATE {table} SET payload=? WHERE id=?', (json.dumps(job, ensure_ascii=False), job['id']))
-
-    @staticmethod
-    def _semantic_snapshot(conn, image_id):
-        snapshot = {'embedding_status': conn.execute('SELECT embedding_status FROM images WHERE id=?', (image_id,)).fetchone()[0]}
-        for table in ('embeddings', 'color_features', 'ai_vision_tags', 'ai_vision_profile_results'):
-            if not ImageReplacement._table_present(conn, table):
-                continue
-            snapshot[table] = [{key: {'bytes': base64.b64encode(value).decode('ascii')} if isinstance(value, bytes) else value
-                                for key, value in dict(row).items()}
-                               for row in conn.execute(f'SELECT * FROM {table} WHERE image_id=?', (image_id,))]
-        return snapshot
 
     @staticmethod
     def _restore_semantics(conn, image_id, snapshot):
@@ -554,9 +615,42 @@ class ImageReplacement:
                 row = {k: base64.b64decode(v['bytes']) if isinstance(v, dict) and 'bytes' in v else v for k, v in raw.items()}
                 conn.execute(f'INSERT INTO {table} ('+','.join(row)+') VALUES ('+','.join('?' for _ in row)+')', tuple(row.values()))
 
-    @staticmethod
-    def _table_present(conn, table):
-        return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
+    def _cleanup(self, record):
+        if record['state'] == 'restored' and record.get('recycle_cleanup_path'):
+            try:
+                path = self.recycle.replacement_path(record['recycle_cleanup_path'])
+                path.unlink(missing_ok=True)
+                self.recycle._remove_empty_directory(path.parent)
+            except (OSError, ValueError):
+                logging.getLogger('eidory.runtime').exception('Could not remove restored recycle entry %s', record['id'])
+                return
+            record.pop('recycle_cleanup_path')
+            with self.store.connect() as conn:
+                self._save(record, conn)
+        self._retire_ai_input(record)
+
+    def _retire_ai_input(self, record):
+        if record['state'] != 'applied' or not record.get('retire_ai_input') or not record.get('job_id'):
+            return
+        key = record['job_id']
+        try:
+            if str(uuid.UUID(key)) != key:
+                return
+        except ValueError:
+            return
+        subdir = 'generated-references/inputs' if record.get('semantic_edit') else 'image-upscale/sources'
+        directory = self.paths.data_dir / subdir / key
+        if directory.resolve() != self.paths.data_dir.resolve() / subdir / key:
+            return
+        try:
+            if directory.exists():
+                shutil.rmtree(directory)
+        except OSError:
+            logging.getLogger('eidory.runtime').exception('Could not retire temporary AI input %s', key)
+            return
+        record.pop('retire_ai_input')
+        with self.store.connect() as conn:
+            self._save(record, conn)
 
     def _thumbnail(self, image_id):
         image = self.store.get_image(image_id)
@@ -567,10 +661,12 @@ class ImageReplacement:
             except (OSError, ValueError):
                 pass  # Pending thumbnail can be rebuilt without losing the replacement.
 
-    def recover(self):
+    def recover(self, *, replacement_id=None):
         """Run before scanners/workers start; resolves a crash between rename and DB commit."""
         with self.store.connect(readonly=True) as conn:
-            pending = [json.loads(r[0]) for r in conn.execute("SELECT payload FROM image_replacements WHERE state='prepared'")]
+            pending = [json.loads(r[0]) for r in conn.execute(
+                "SELECT payload FROM image_replacements WHERE state='prepared' AND (? IS NULL OR id=?)",
+                (replacement_id, replacement_id))]
         for record in pending:
             source = Path(record['source'])
             with self.store.connect() as conn:
@@ -583,5 +679,18 @@ class ImageReplacement:
                     record['state'] = 'aborted' if actual == record['before_digest'] else 'conflict'
                     self._save(record, conn)
             Path(record['stage']).unlink(missing_ok=True)
+            if record['state'] == 'aborted' and record.get('recycle_path'):
+                path = self.recycle.replacement_path(record['recycle_path'])
+                path.unlink(missing_ok=True)
+                self.recycle._remove_empty_directory(path.parent)
             if record['state'] in {'applied', 'restored'}:
                 self._thumbnail(record['image_id'])
+        with self.store.connect(readonly=True) as conn:
+            retire = [json.loads(row[0]) for row in conn.execute(
+                """SELECT payload FROM image_replacements WHERE (? IS NULL OR id=?) AND
+                    ((state='applied' AND json_extract(payload,'$.retire_ai_input')=1) OR
+                     (state='restored' AND json_extract(payload,'$.recycle_cleanup_path') IS NOT NULL))""",
+                (replacement_id, replacement_id)
+            )]
+        for record in retire:
+            self._cleanup(record)

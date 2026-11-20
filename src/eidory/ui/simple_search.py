@@ -2,7 +2,8 @@
 from dataclasses import replace
 from weakref import ref
 import numpy as np
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QPushButton, QMenu
 from eidory.core.search_filters import FilterPlan
 from eidory.core.filter_engine import evaluate_plan_matches, threshold_matches
@@ -25,13 +26,20 @@ class SimpleSearch(QObject):
         self.timer.timeout.connect(self.update)
         self.ranked.connect(self.accept_ranking)
         panel = window.filter_panel
-        panel.draftChanged.connect(lambda: self.schedule('filters'))
+        panel.draftChanged.connect(self.refresh)
         panel.quickChanged.connect(self.refresh)
-        panel.strengthChanged.connect(lambda _: self.schedule('strength'))
+        panel.strengthChanged.connect(lambda _: self.refresh())
         panel.clear_button.setToolTip('清除后自动更新图片墙')
-        panel.apply_button.setText('更新结果')
+        panel.apply_button.setText('搜索')
         panel.applyRequested.disconnect()
         panel.applyRequested.connect(lambda _: self.update(force=True))
+        self.gallery_search_shortcuts = []
+        for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            shortcut = QShortcut(QKeySequence(key), window.grid_view)
+            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.setEnabled(False)
+            shortcut.activated.connect(panel.apply_button.click)
+            self.gallery_search_shortcuts.append(shortcut)
         self.rescue = QPushButton('没有结果？')
         self.rescue.clicked.connect(self.show_rescue)
         panel.result_row.insertWidget(1, self.rescue)
@@ -64,12 +72,12 @@ class SimpleSearch(QObject):
             self.timer.start()
             return
         self.pending = None
-        if source == 'targets':
+        if force:
+            w.filter_workflow.apply(panel.draft)
+        elif source == 'targets':
             if self.target_node != w.current_creative_node_id:
                 return
             w.creative_flow.run_targets()
-        elif panel.draft != panel.applied or panel.clear_context_on_apply or force or panel.error:
-            w.filter_workflow.apply(panel.draft)
         self.refresh()
 
     def signature(self):
@@ -80,12 +88,15 @@ class SimpleSearch(QObject):
     def refresh(self):
         w, p = self.w, self.w.filter_panel
         gallery = w.center_result_stack.currentWidget() is w.grid_view
-        quick_dirty = any(getattr(p.draft, key) != getattr(p.applied, key)
-                          for key in ('quick_include', 'quick_exclude'))
-        p.apply_button.setText('搜索' if quick_dirty else '重试筛选')
-        p.apply_button.setVisible(bool(p.error) or quick_dirty)
+        dirty = p.has_pending_edits
+        for shortcut in self.gallery_search_shortcuts:
+            shortcut.setEnabled(gallery and dirty and not p._busy)
+        p.apply_button.setText('重试筛选' if p.error and not dirty else '搜索')
+        p.apply_button.setVisible(bool(p.error) or dirty)
         if not p._busy and not p.error:
-            p.status_label.setText('正在准备更新…' if self.pending else '按回车搜索' if quick_dirty else '自动更新')
+            status = ('条件未应用 · 上次结果' if w.current_result_mode == 'search_chain' else '条件未应用') if dirty else ''
+            p.status_label.setText(status or ('正在准备更新…' if self.pending else ''))
+            p.status_label.setToolTip('按回车或点「搜索」应用修改。' if dirty else '')
         flow = w.creative_flow
         flow.refresh_target_controls()
         flow.search_refresh.hide()
@@ -188,7 +199,8 @@ class SimpleSearch(QObject):
         base = {im.id for im in result.ranked_scope_images or ()}
         overview = next(iter(result.reference_matches), None)
         def count(candidate):
-            keep, exclude, _ = evaluate_plan_matches(candidate, result.filter_matches, matches, base, result.reference_matches)
+            keep, exclude, _, _ = evaluate_plan_matches(candidate, result.filter_matches, matches, base,
+                                                        result.reference_matches, result.joint_semantic_scores)
             return len(keep - exclude - w.result_excluded_image_ids - w.result_excluded_collection_image_ids)
         options = []
         for section in ('include', 'exclude'):

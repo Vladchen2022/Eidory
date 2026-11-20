@@ -200,16 +200,19 @@ def test_reference_wall_filters_narrow_only_node_candidates_and_restore_after_cl
         workflow = w.creative_workspace.store
         saved = json.loads(workflow.node(node.id)['search_json'])
         legacy = saved['view']['filter_plan']
+        legacy['quick_include'] = legacy.pop('include')[0]['filters'][0]
+        legacy['quick_exclude'] = legacy.pop('exclude')[0]['filters'][0]
         legacy['include'] = [{'match_mode': 'any', 'filters': legacy.pop('reference')}]
         workflow.save_node(node.id, search_json=json.dumps(saved))
         w.creative_workspace.search_states.clear()
         w.creative_workspace.open_project(project_id)
         w._poll_events()
-        assert (include.text(), exclude.text()) == ('破旧', '古代')
+        assert not include.text() and not exclude.text()
         assert visible() == {'red-plane.png'}
-        assert w.filter_workflow.plan().include == ()
+        assert w.filter_workflow.plan().refinement_include == (SearchFilter('semantic', '破旧', 50),)
+        assert w.filter_workflow.plan().negative_filters == (SearchFilter('semantic', '古代', 50),)
 
-        include.clear()
+        panel.remove_condition('include', 0, 0)
         include.returnPressed.emit()
         w._poll_events()
         assert visible() == set(names) - {'red-car.png'}
@@ -229,12 +232,11 @@ def test_reference_wall_filters_narrow_only_node_candidates_and_restore_after_cl
         panel.put_condition('include', 1, SearchFilter('filename', 'unrelated'))
         panel.put_condition('exclude', 0, SearchFilter('semantic', '古代', 50))
         panel.put_condition('exclude', 0, SearchFilter('filename', 'blue'))
-        w.simple_search.update()
+        panel.apply_button.click()
         w._poll_events()
         assert visible() == {'red-plane.png', 'blue-boat.png'}
 
         panel.set_group_mode('exclude', 0, 'any')
-        w.simple_search.update()
         w._poll_events()
         assert visible() == {'red-plane.png'}
         assert w.filter_workflow.plan().reference == baseline.reference

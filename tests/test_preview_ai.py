@@ -13,13 +13,13 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QMessageBox
 
 from test_filter_workflow import app, library, window
-from test_image_upscale import annotate, annotations
+from test_image_upscale import annotate, annotations, restore_recycled
 from eidory.core.comfy_reference import ComfyClient, GeneratedReferences, prepare_template, sampling_description
 from eidory.core.comfy_workflows import official_turbo_graph
 from eidory.core.image_upscale import ImageReplacement, UpscaleJobs, digest
 from eidory.core.preview_ai import PreviewAIJobs, raster_mask
 from eidory.core.time_utils import utc_now_iso
-from eidory.ui.preview_ai import DEFAULT_EDIT_PROMPT, MaskCanvas
+from eidory.ui.preview_ai import DEFAULT_EDIT_PROMPT, DEFAULT_WHOLE_EDIT_PROMPT, MaskCanvas
 
 DRAWING = [dict(points=[[.35, .4], [.65, .6]], diameter=.3)]
 
@@ -37,10 +37,10 @@ def suspend_qt_wrapper_cycle_collection():
         gc.enable()
 
 
-def candidate(library):
+def candidate(library, *, drawing=DRAWING):
     paths, store, images = library
     repo = PreviewAIJobs(store, paths)
-    job = repo.create(images[0].id, 'edit', '改成绿色', 'http://127.0.0.1:8188', drawing=DRAWING)
+    job = repo.create(images[0].id, 'edit', '改成绿色', 'http://127.0.0.1:8188', drawing=drawing)
     target = repo.root/'candidates'/'0'/(job['id']+'.png')
     target.parent.mkdir(parents=True, exist_ok=True)
     Image.new('RGB', (96, 64), 'green').save(target)
@@ -217,6 +217,7 @@ def test_legacy_reference_uses_only_a_unique_matching_board(library):
     ids = [i.id for i in images[:2]]
     store.create_temporary_project('部分参考', ids[:1])
     target = store.create_temporary_project('来源看板', ids)
+    store.create_temporary_project('旧收藏', ids, kind='quick')
     job = reference_candidate(repo, images[:2])
     assert repo.resolve_board(job) == dict(kind='temporary', project_id=target)
     store.create_temporary_project('另一个看板', ids)
@@ -258,9 +259,11 @@ def test_archive_on_exit_can_cancel_defer_or_save_to_temporary_folder(window, li
         choose('选择其他文件夹…')
         assert not window.preview_ai.confirm_board_archive_on_exit()
     with patch.object(window, '_collection_import_directory', return_value=tmp_path/'临时文件夹'):
-        choose('存到临时文件夹')
+        choose('存到暂时收藏')
         assert window.preview_ai.confirm_board_archive_on_exit()
     assert saved['saved_image_id'] in store.image_ids_for_collection(window._temporary_import_collection_id())
+    assert saved['saved_image_id'] in store.image_ids_for_virtual_filter("temporary_favorites")
+    assert Path(store.get_image(saved['saved_image_id']).file_path).parent == tmp_path / "临时文件夹"
     assert not repo.pending_board_images()
 
     second = reference_candidate(repo, images[:1], board)
@@ -297,7 +300,18 @@ def test_edit_keeps_unselected_pixels_and_source_untouched(library):
     assert result.shape == original.shape
 
 
-def test_edit_replace_restore_recovers_original_and_semantics(library):
+def test_whole_image_edit_composites_to_the_edges(library):
+    _, job, image = candidate(library, drawing=[])
+    assert job['whole_image'] and not job['tone']['match']
+    with Image.open(job['blend_path']) as blend:
+        assert blend.getextrema() == (255, 255)
+    with Image.open(job['file_path']) as result:
+        assert result.size == (image.width, image.height)
+        assert result.getpixel((0, 0)) == (0, 128, 0)
+        assert result.getpixel((result.width - 1, result.height - 1)) == (0, 128, 0)
+
+
+def test_edit_replace_restore_recovers_original_and_reindexes(library):
     repo, job, image = candidate(library)
     annotate(repo.store, image)
     before, sha = annotations(repo.store, image.id), digest(image.file_path)
@@ -305,10 +319,12 @@ def test_edit_replace_restore_recovers_original_and_semantics(library):
     assert repo.get(job['id'])['state']=='applied'
     with repo.store.connect(readonly=True) as conn:
         assert conn.execute('SELECT status FROM embeddings WHERE image_id=?', (image.id,)).fetchone()[0]=='stale'
-    ImageReplacement(repo.store, repo.paths).restore(image.id)
+    restore_recycled(ImageReplacement(repo.store, repo.paths), image.id)
     assert digest(image.file_path)==sha
     assert repo.get(job['id'])['state']=='restored'
-    assert annotations(repo.store, image.id)==before
+    assert annotations(repo.store, image.id)['image_tags'] == before['image_tags']
+    with repo.store.connect(readonly=True) as conn:
+        assert conn.execute('SELECT status FROM embeddings WHERE image_id=?', (image.id,)).fetchone()[0] == 'stale'
 
 
 def test_external_changes_block_replacement(library):
@@ -337,9 +353,9 @@ def test_edit_recovery_finishes_interrupted_file_database_commit(library):
         with pytest.raises(RuntimeError):
             replacement.replace(job)
     assert repo.get(job['id'])['state']=='applied'
-    replacement.restore(image.id)
+    restore_recycled(replacement, image.id)
     assert digest(image.file_path)==sha
-    assert annotations(repo.store, image.id)==before
+    assert annotations(repo.store, image.id)['image_tags'] == before['image_tags']
 
 
 def test_save_copy_indexes_new_image_once_and_preserves_original(library, tmp_path):
@@ -370,18 +386,27 @@ def test_generation_needs_no_creative_project_and_locks_other_jobs(library):
     assert reopened.active()['id']==job['id']
 
 
-def test_edit_graph_uploads_reference_and_mask_without_replacing_source(library):
+@pytest.mark.parametrize('drawing', [DRAWING, None], ids=['masked', 'whole-image'])
+def test_edit_graph_uploads_inputs_without_replacing_source(library, drawing):
     paths, store, images = library
     repo = PreviewAIJobs(store, paths)
-    job = repo.create(images[0].id, 'edit', '去掉文字', 'http://127.0.0.1:8188', drawing=DRAWING)
+    job = repo.create(images[0].id, 'edit', '去掉文字', 'http://127.0.0.1:8188', drawing=drawing)
     sha = digest(images[0].file_path)
+    uploads = []
     def request(client, method, route, **kw):
         if route=='/upload/image':
-            return {'subfolder': 'EidoryEdit', 'name': kw['files']['image'][0]}
+            name = kw['files']['image'][0]
+            uploads.append(name)
+            return {'subfolder': 'EidoryEdit', 'name': name}
         assert route=='/prompt'
         graph = kw['json']['prompt']
         assert graph['6']['inputs']['latent_image']==['4',2]
-        assert graph['4']['inputs']['images.image_2']==['16',0]
+        if drawing:
+            assert graph['4']['inputs']['images.image_2']==['16',0]
+            assert uploads == [job['id']+'-9.png', job['id']+'-16.png']
+        else:
+            assert '16' not in graph and 'images.image_2' not in graph['4']['inputs']
+            assert uploads == [job['id']+'-9.png']
         assert graph['9']['inputs']['image'].startswith('EidoryEdit/')
         return {'prompt_id': job['id']}
     with patch.object(ComfyClient, 'validate'), patch.object(ComfyClient, 'request', request):
@@ -436,7 +461,7 @@ def test_grayscale_source_can_be_colorized_and_restored(library):
     sha = digest(image.file_path)
     repo.replace(job['id'])
     assert Image.open(image.file_path).mode=='RGB'
-    ImageReplacement(store,paths).restore(image.id)
+    restore_recycled(ImageReplacement(store,paths), image.id)
     assert digest(image.file_path)==sha
 
 
@@ -522,19 +547,14 @@ def test_preview_pages_and_drafts_survive_close(window, library, app):
     preview.close()
 
 
-def test_masked_edit_enter_uses_default_or_custom_prompt(window, library, app):
+def test_edit_enter_uses_default_or_custom_prompt_with_or_without_mask(window, library, app):
     window._open_image_preview(library[2][0])
     preview = next(iter(window._preview_dialogs))
     preview.edit_button.click()
     app.processEvents()
     controller = window.preview_ai
     panel = controller.panel
-    assert panel.prompt.placeholderText() == DEFAULT_EDIT_PROMPT
-    QTest.keyClick(panel.prompt, Qt.Key.Key_Return)
-    assert not controller.repo.all(mode='edit')
-    assert '请先' in panel.status.text()
-
-    panel.canvas.strokes = DRAWING.copy()
+    assert panel.prompt.placeholderText() == DEFAULT_WHOLE_EDIT_PROMPT
     submitted = []
 
     def submit(job_id):
@@ -545,16 +565,23 @@ def test_masked_edit_enter_uses_default_or_custom_prompt(window, library, app):
         return job
 
     with patch.object(controller.repo, 'submit', side_effect=submit):
+        QTest.keyClick(panel.prompt, Qt.Key.Key_Return)
+        assert submitted[0]['whole_image']
+        panel.canvas.strokes = DRAWING.copy()
+        panel.mask_changed()
+        assert panel.prompt.placeholderText() == DEFAULT_EDIT_PROMPT
         QTest.keyClick(panel.canvas, Qt.Key.Key_Return)
         assert panel.prompt.toPlainText() == ''
         panel.prompt.setPlainText('把招牌改成蓝色')
         panel.prompt.moveCursor(panel.prompt.textCursor().MoveOperation.End)
         QTest.keyClick(panel.prompt, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
-        assert len(submitted) == 1 and panel.prompt.toPlainText().endswith('\n')
+        assert len(submitted) == 2 and panel.prompt.toPlainText().endswith('\n')
         panel.prompt.insertPlainText('保留边框')
         QTest.keyClick(panel.prompt, Qt.Key.Key_Enter, Qt.KeyboardModifier.KeypadModifier)
 
-    assert [job['prompt'] for job in submitted] == [DEFAULT_EDIT_PROMPT, '把招牌改成蓝色\n保留边框']
+    assert [job['prompt'] for job in submitted] == [
+        DEFAULT_WHOLE_EDIT_PROMPT, DEFAULT_EDIT_PROMPT, '把招牌改成蓝色\n保留边框']
+    assert [job['whole_image'] for job in submitted] == [True, False, False]
     for job in submitted:
         assert job['workflow']['4']['inputs']['prompt'].endswith('修改要求：' + job['prompt'])
         assert Path(job['mask_path']).is_file()
@@ -585,6 +612,7 @@ def test_preview_generation_keeps_references_across_library_searches(window, lib
 
     with patch.object(window.search_service, 'semantic_search', side_effect=semantic):
         for name in ('red-car', 'blue-boat', 'red-plane'):
+            window.filter_panel.clear_button.click()
             search.setText(name)
             search.returnPressed.emit()
             window._poll_events()

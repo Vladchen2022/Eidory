@@ -11,17 +11,18 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from PIL import Image
-from PySide6.QtCore import QThreadPool, Qt
+from PySide6.QtCore import QPoint, QThreadPool, QTimer, Qt
+from PySide6.QtGui import QAction
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QPushButton
+from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QLabel, QPushButton, QStyle, QStyleOptionSlider, QTreeWidget
 
 from eidory.config import AppPaths
-from eidory.core.filter_engine import FilterEngine
-from eidory.core.metadata_store import MetadataStore
+from eidory.core.filter_engine import FilterEngine, rethreshold_result
+from eidory.core.metadata_store import MetadataStore, TEMPORARY_FAVORITES_FILTER
 from eidory.core.scanner import ImageScanner
 from eidory.core.search_filters import FilterGroup, FilterPlan, SearchFilter
 from eidory.core.thumbnailer import Thumbnailer
-from eidory.ui.filter_panel import FilterEditorDialog
+from eidory.ui.filter_panel import FilterConditionEditor
 from eidory.ui.main_window import MainWindow
 from eidory.ui.accessibility import disable_qt_accessibility
 
@@ -94,78 +95,268 @@ def visible_names(result):
     return {im.file_name for im in result.images if im.id not in result.excluded_image_ids}
 
 
-def test_saved_filename_search_keeps_its_rules_until_quick_text_is_edited(window):
+def test_context_similarity_search_replaces_filters_and_uses_similarity_order(window):
     w = window
+    by_name = {image.file_name: image for image in w.search_service.images}
+    reference = by_name["red-plane.png"]
+    first, second = by_name["red-car.png"], by_name["blue-boat.png"]
+    old_scope = {"kind": "snapshot", "image_ids": [reference.id], "label": "之前的结果"}
+    old_plan = FilterPlan(quick_include=SearchFilter("semantic", "有字幕的影片截图", 84))
+    w.filter_workflow.scope = old_scope
+    w.filter_workflow.apply(old_plan)
+    w._poll_events()
+    w._set_combo_to_data(w.sort_combo, "name")
+    w._set_combo_to_data(w.sort_order_combo, "asc")
+    w.workflow_upgrade.request_toolbar_sort()
+    w.grid_view.select_image_id(reference.id)
+
+    matches = [replace(first, score=.92), replace(second, score=.88), replace(by_name['blue-plane.png'], score=.60)]
+    with (
+        patch.object(w, "_similar_image_blocking_reason", return_value=None),
+        patch.object(w.search_service, "similar_image_search", create=True, return_value=SimpleNamespace(
+            images=matches, searchable_count=3, candidate_limit=3,
+        )) as similar,
+        patch.object(w.search_service, "semantic_search", wraps=w.search_service.semantic_search) as semantic,
+    ):
+        menu = w._build_grid_context_menu(selected_images=[reference], context_image=reference)
+        action = next(action for action in menu.actions() if action.data() == "find_similar")
+        with patch.object(w, "_build_grid_context_menu", return_value=SimpleNamespace(exec=lambda _: action)):
+            w._show_grid_context_menu(reference, QPoint())
+        w._poll_events()
+        similar.assert_called_once_with(reference.id, allowed_image_ids={image.id for image in by_name.values()})
+        semantic.assert_not_called()
+
+    assert w.filter_workflow.plan() == FilterPlan(include=(FilterGroup((SearchFilter("similar", reference.id, 0),)),))
+    assert w.sort_combo.currentText() == "相关度优先"
+    assert w.workflow_upgrade.result_mode.isHidden()
+    assert [image.id for image in w.grid_view.images()] == [image.id for image in matches]
+    assert w.filter_panel.undo_button.text() == "返回原图"
+
+    w.filter_workflow.undo()
+    w._poll_events()
+    assert w.filter_workflow.plan() == old_plan.with_grouped_quick_filters()
+    assert w.filter_workflow.scope == old_scope
+    assert w.sort_combo.currentData() == "name"
+    assert w.sort_order_combo.currentData() == "asc"
+    assert w.grid_view.selected_image_ids() == [reference.id]
+
+
+def test_return_to_source_restores_library_pages_and_selection(window):
+    w = window
+    w.page_size = 2
+    w.grid_view.set_thumbnail_size(420)
+    collection = w.store.create_collection("查找前的文件夹")
+    w.store.assign_images_to_collection([im.id for im in w.search_service.images], collection)
+    w._refresh_collections()
+    w._apply_collection_from_payload(collection)
+    w._reload_images()
+    assert w.grid_view.rowCount() == 2
+    w._load_more()
+    original = w.grid_view.images()
+    source = original[-1]
+    w.grid_view.select_image_id(source.id)
+    scrollbar = w.grid_view.verticalScrollBar()
+    scroll = scrollbar.value()
+    assert scroll > 0
+
+    with patch.object(w.search_service, "similar_image_search", create=True, return_value=SimpleNamespace(
+        images=[replace(original[0], score=.95)], searchable_count=3, candidate_limit=3,
+    )):
+        w._find_similar_to_image(source)
+        w._poll_events()
+    assert w.grid_view.images()[0].id != source.id
+    assert w.filter_panel.undo_button.text() == "返回原图"
+    w.filter_panel.undo_button.click()
+    QTest.qWait(w.grid_view._scroll_restore_timer.interval() + 40)
+
+    assert w.current_result_mode == "library"
+    assert w._selected_collection_id() == collection
+    assert [im.id for im in w.grid_view.images()] == [im.id for im in original]
+    assert w.grid_view.selected_image_ids() == [source.id]
+    assert scrollbar.value() == min(scroll, scrollbar.maximum())
+
+
+def test_temporary_favorites_and_tags_preserve_gallery_position(window):
+    w = window
+    w.page_size = 2
+    w.grid_view.set_thumbnail_size(420)
+    w._reload_images()
+    first_page_ids = [image.id for image in w.grid_view.images()]
+    assert len(first_page_ids) == 2
+    w._load_more()
+    loaded_ids = [image.id for image in w.grid_view.images()]
+    assert len(loaded_ids) == 4
+    image = w.grid_view.images()[-1]
+    assert image.id not in first_page_ids
+    w.grid_view.select_image_id(image.id)
+    scroll_position = w.grid_view.verticalScrollBar().value()
+    assert scroll_position > 0
+    revision = w.grid_view.content_revision
+
+    collection_id = w.store.create_collection("原文件夹")
+    w.store.assign_images_to_collection([image.id], collection_id)
+    menu = w._build_grid_context_menu(selected_images=[image], context_image=image)
+    action = next(action for action in menu.actions() if action.data() == "add_to_temporary_favorites")
+    with patch.object(w, "_build_grid_context_menu", return_value=SimpleNamespace(exec=lambda _: action)):
+        w._show_grid_context_menu(image, QPoint())
+    assert w.store.image_ids_for_virtual_filter(TEMPORARY_FAVORITES_FILTER) == {image.id}
+    assert w._temporary_favorites_item.text(1) == "1"
+
+    w.store.set_image_tags(first_page_ids[0], ["创作可能有用"])
+    with patch.object(w, "_refresh_current_results_for_filters") as refresh:
+        def apply_and_close(dialog):
+            dialog.search_input.setText("创作")
+            dialog.search_input.returnPressed.emit()
+            assert w.store.get_image_tags(image.id) == ["创作可能有用"]
+            return dialog.DialogCode.Rejected
+
+        with patch("eidory.ui.main_window.TagPickerDialog.exec", autospec=True, side_effect=apply_and_close):
+            w.detail_add_tag_button.click()
+        refresh.assert_not_called()
+
+    assert w.current_offset == len(loaded_ids)
+    assert [item.id for item in w.grid_view.images()] == loaded_ids
+    assert w.grid_view.selected_image_ids() == [image.id]
+    assert w.grid_view.verticalScrollBar().value() == scroll_position
+    assert w.grid_view.content_revision == revision
+    assert Path(image.file_path).is_file()
+
+    w.filter_workflow.apply(FilterPlan(quick_include=SearchFilter("filename", "red")))
+    w._poll_events()
+    w.collection_tree.setCurrentItem(w._temporary_favorites_item)
+    assert w.center_result_stack.currentWidget() is w.grid_view
+    assert not w.workspace_chrome.stage_buttons[3].isVisible()
+    assert w.filter_workflow.plan() == FilterPlan()
+    assert [item.id for item in w.grid_view.images()] == [image.id]
+    w.grid_view.select_image_id(image.id)
+    menu = w._build_grid_context_menu(selected_images=[image], context_image=image)
+    action = next(action for action in menu.actions() if action.data() == "remove_from_temporary_favorites")
+    with patch.object(w, "_build_grid_context_menu", return_value=SimpleNamespace(exec=lambda _: action)):
+        w._show_grid_context_menu(image, QPoint())
+    assert w._temporary_favorites_item.text(1) == "0"
+    assert w.grid_view.images() == []
+    assert w.store.get_image(image.id).file_path == image.file_path
+    assert w.store.image_ids_for_collection(collection_id) == {image.id}
+    assert Path(image.file_path).is_file()
+
+
+def test_importing_into_temporary_favorites_preserves_storage_and_source(window, tmp_path):
+    w = window
+    storage_id = w._temporary_import_collection_id()
+    assert storage_id is not None
+    original = tmp_path / "external.png"
+    Image.new("RGB", (20, 20), "green").save(original)
+    storage_dir = tmp_path / "Eidory Imports" / "临时文件夹"
+    w.collection_tree.setCurrentItem(w._temporary_favorites_item)
+    assert w._selected_collection_id() is None
+    assert w._selected_import_collection_id() == storage_id
+    assert w.open_collection_import_dir_button.isEnabled()
+
+    chosen_labels = []
+
+    def accept_default_destination():
+        dialog = QApplication.activeModalWidget()
+        if isinstance(dialog, QDialog):
+            tree = dialog.findChild(QTreeWidget)
+            if tree is not None and tree.currentItem() is not None:
+                chosen_labels.append(tree.currentItem().text(0))
+            dialog.accept()
+
+    QTimer.singleShot(0, accept_default_destination)
+    assert w._select_project_board_drop_collection(original.name) == storage_id
+    assert chosen_labels == ["暂时收藏"]
+
+    with patch.object(w, "_collection_import_directory", return_value=storage_dir):
+        w._continue_file_import_after_duplicate_resolution(
+            [str(original)], collection_id=storage_id, replaced_count=0, skipped_count=0,
+        )
+        w._poll_events()
+    image = w.grid_view.current_image()
+    saved_path = storage_dir / original.name
+    assert Path(image.file_path) == saved_path
+    assert saved_path.read_bytes() == original.read_bytes()
+    assert w.store.image_ids_for_collection(storage_id) == {image.id}
+    assert w.store.image_ids_for_virtual_filter(TEMPORARY_FAVORITES_FILTER) == {image.id}
+    assert w._selected_virtual_filter() == TEMPORARY_FAVORITES_FILTER
+
+    w._edit_temporary_favorites([image], remove=True)
+    assert w.grid_view.images() == []
+    assert w.store.image_ids_for_collection(storage_id) == {image.id}
+    assert saved_path.read_bytes() == original.read_bytes()
+    w._enter_image_collection(image)
+    assert w._selected_folder_path_prefix() == str(storage_dir)
+    assert w.grid_view.current_image().id == image.id
+
+
+def test_saved_filename_search_stays_editable_as_filename(window):
     advanced = (FilterGroup((SearchFilter("keyword", "plane"), SearchFilter("keyword", "car")), "any"),)
     saved = FilterPlan(include=advanced, quick_include=SearchFilter("filename", "red"),
                        quick_exclude=SearchFilter("filename", "plane"))
-    w.filter_workflow.apply(FilterPlan.from_payload(saved.to_payload()))
-    w._poll_events()
-    panel = w.filter_panel
-    exclude = panel.quick_fields["exclude"]
-    assert exclude.text() == "plane"
+    grouped = saved.with_grouped_quick_filters()
+    window.filter_workflow.apply(FilterPlan.from_payload(saved.to_payload()))
+    window._poll_events()
+    panel = window.filter_panel
+    assert window.filter_workflow.plan() == grouped
+    assert {im.file_name for im in window.grid_view.images()} == {"red-car.png"}
+    assert not panel.quick_fields["exclude"].text()
     assert not panel.quick_strength_sliders["exclude"].isVisible()
-    assert {im.file_name for im in w.grid_view.images()} == {"red-car.png"}
-    exclude.setText("boat")
-    assert panel.quick_strength_sliders["exclude"].isVisible()
-    exclude.returnPressed.emit()
-    w._poll_events()
-    plan = w.filter_workflow.plan()
-    assert plan.include == advanced
-    assert plan.quick_include == SearchFilter("filename", "red")
-    assert plan.quick_exclude == SearchFilter("semantic", "boat", 50)
-    assert w.grid_view.images() == []
-    w.filter_workflow.undo()
-    w._poll_events()
-    assert w.filter_workflow.plan() == saved
-    assert not panel.quick_strength_sliders["exclude"].isVisible()
+    panel.edit_condition("exclude", 0, 0)
+    editor = panel.condition_editors["exclude"][0]
+    assert editor.kind_combo.currentData() == "filename"
+    assert editor.text_input.text() == "plane"
+    editor.text_input.setText("car")
+    editor.text_input.returnPressed.emit()
+    window._poll_events()
+    assert [im.file_name for im in window.grid_view.images()] == ["red-plane.png"]
+    assert window.filter_workflow.plan().include == grouped.include
+    window.filter_workflow.undo()
+    window._poll_events()
+    assert window.filter_workflow.plan() == grouped
 
 
-def test_quick_semantic_strengths_are_staged_then_update_both_sides_live(window):
+def test_quick_semantic_entries_join_groups_and_can_be_retuned_live(window):
     panel = window.filter_panel
     include = panel.quick_fields["include"]
     exclude = panel.quick_fields["exclude"]
-    keep = panel.quick_strength_sliders["include"]
-    omit = panel.quick_strength_sliders["exclude"]
-    assert include.placeholderText() == exclude.placeholderText() == "输入搜索词，搜索语义，按回车就行了。"
-    assert not any(card.findChildren(QComboBox) for card in panel.section_boxes.values())
-    assert keep.isVisible() and omit.isVisible()
-    assert keep.value() == omit.value() == 50
-
+    assert not panel.quick_strength_sliders["include"].isVisible()
+    assert not panel.quick_strength_sliders["exclude"].isVisible()
     include.setText("plane")
-    keep.setValue(95)
+    assert panel.quick_strength_sliders["include"].isVisible()
+    panel.quick_strength_sliders["include"].setValue(95)
     QTest.qWait(500)
-    assert window.filter_workflow.plan().quick_include is None
-    assert panel.draft.quick_include == SearchFilter("semantic", "plane", 95)
+    assert not window.filter_workflow.plan().has_conditions
+    assert panel.has_pending_edits
     include.returnPressed.emit()
     window._poll_events()
+    assert not include.text() and not panel.quick_strength_sliders["include"].isVisible()
+    assert window.filter_workflow.plan().include == (FilterGroup((SearchFilter("semantic", "plane", 95),)),)
+    assert "1 项 · plane" in panel.section_toggles["include"].accessibleName()
     assert len(window.grid_view.images()) == 1
-    assert window.filter_workflow.plan().quick_include.score_threshold == 95
+    assert panel.condition_count_labels["include", 0, 0].text() == "匹配 1 张"
 
-    with patch.object(window.search_service, "semantic_search", side_effect=AssertionError("reuse existing scores")):
-        keep.setSliderDown(True)
-        keep.setValue(0)
-        keep.setSliderDown(False)
-        assert len(window.grid_view.images()) == 4
+    def drag(side, strength):
+        slider = panel.strength_sliders[side, 0, 0]
+        with patch.object(window.search_service, "semantic_search", side_effect=AssertionError("reuse existing scores")):
+            slider.setSliderDown(True)
+            slider.setValue(strength)
+            slider.setSliderDown(False)
+
+    drag("include", 0)
+    assert len(window.grid_view.images()) == 4
+    assert panel.condition_count_labels["include", 0, 0].text() == "匹配 4 张"
     exclude.setText("boat")
-    omit.setValue(100)
+    panel.quick_strength_sliders["exclude"].setValue(100)
     exclude.returnPressed.emit()
     window._poll_events()
     assert len(window.grid_view.images()) == 3
-    assert window.filter_workflow.plan().quick_exclude.score_threshold == 100
-
-    with patch.object(window.search_service, "semantic_search", side_effect=AssertionError("reuse existing scores")):
-        omit.setSliderDown(True)
-        omit.setValue(0)
-        omit.setSliderDown(False)
-        assert not window.grid_view.images()
-    assert window.filter_workflow.plan().quick_include.score_threshold == 0
-    assert window.filter_workflow.plan().quick_exclude.score_threshold == 0
-    assert panel.quick_strength_values["exclude"].text() == "0"
+    assert window.filter_workflow.plan().exclude == (FilterGroup((SearchFilter("semantic", "boat", 100),)),)
+    assert panel.condition_count_labels["exclude", 0, 0].text() == "匹配 1 张"
+    drag("exclude", 0)
+    assert not window.grid_view.images()
     window.filter_workflow.undo()
     window._poll_events()
-    assert omit.value() == 100 and keep.value() == 0
-    assert omit.isVisible() and keep.isVisible()
+    assert panel.strength_sliders["exclude", 0, 0].value() == 100
+    assert panel.strength_sliders["include", 0, 0].value() == 0
 
 
 RED = SearchFilter("color", (255, 0, 0), 50)
@@ -202,6 +393,88 @@ def test_scored_rules_are_order_independent_and_use_full_scope(library):
     assert all(scope == {im.id for im in images} for scope in search.scopes)
 
 
+def test_required_semantics_verify_the_group_and_rank_by_the_whole_scene(window):
+    w = window
+    base = w.search_service.images
+    boat_only, japan_only, fourth, best = base
+    values = {
+        "船": [.95, .00, .73, .60],
+        "日本": [.00, .95, .64, .73],
+        "同一画面中同时出现船和日本": [.99, .99, .65, .92],
+    }
+
+    def semantic(query, **kwargs):
+        hits = [replace(im, score=score) for im, score in zip(base, values[query])]
+        return SimpleNamespace(images=hits, searchable_count=len(hits), candidate_limit=len(hits))
+
+    boat, japan = (SearchFilter("semantic", term, 50) for term in ("船", "日本"))
+    with patch.object(w.search_service, "semantic_search", side_effect=semantic) as search:
+        apply(w, FilterPlan(include=(FilterGroup((boat, japan)),)))
+        assert [im.id for im in w.grid_view.images()] == [best.id, fourth.id]
+        assert not w.workflow_upgrade.match_badges
+        assert w.sort_combo.currentText() == "相关度优先"
+        assert w.workflow_upgrade.result_mode.isHidden()
+        assert w.workflow_upgrade.result_mode.findData("船") < 0
+        assert search.call_count == 3
+
+        search.reset_mock()
+        apply(w, FilterPlan(include=(FilterGroup((boat, japan), "any"),)))
+        assert {im.id for im in w.grid_view.images()} == {im.id for im in base}
+        assert w.workflow_upgrade.match_badges[boat_only.id] == ["命中：船"]
+        assert w.workflow_upgrade.match_badges[japan_only.id] == ["命中：日本"]
+        assert search.call_count == 2
+
+
+def test_joint_scores_only_rank_the_independent_intersection_and_strength_replays_it(library):
+    _, store, photos = library
+    base = [replace(photos[0], id=i) for i in range(1, 41)]
+    boat, japan = (SearchFilter("semantic", term, 50) for term in ("船", "日本"))
+    plan = FilterPlan(include=(FilterGroup((boat, japan)),))
+
+    def semantic(query, **kwargs):
+        scores = {"船": [.99, .65], "日本": [.59, .70], "同一画面中同时出现船和日本": [.05, .92]}
+        hits = [replace(im, score=score) for im, score in zip(base, [*scores[query], *([.15] * 38)])]
+        return SimpleNamespace(images=hits, searchable_count=len(hits), candidate_limit=len(hits))
+
+    engine = FilterEngine(store, SimpleNamespace(semantic_search=semantic))
+    result = engine.evaluate(plan, base)
+    # The first image passes both terms but ranks last for the combined text.
+    assert [im.id for im in result.images] == [2, 1]
+    assert result.condition_match_counts == {boat: 2, japan: 2}
+    stricter = replace(plan, include=(FilterGroup((replace(boat, score_threshold=90), japan)),))
+    replay = rethreshold_result(result, stricter)
+    assert [im.id for im in replay.images] == [1]
+    assert replay.condition_match_counts == {stricter.include[0].filters[0]: 1, japan: 2}
+    assert [im.id for im in engine.evaluate(stricter, base).images] == [1]
+
+
+def test_semantic_group_modes_combine_the_same_independent_hits_on_both_sides(library):
+    _, store, photos = library
+    base = [replace(photos[0], id=i) for i in range(1, 81)]
+    boat, japan = (SearchFilter("semantic", term, 50) for term in ("船", "日本"))
+    scores = {"船": [.32, .31, .09, .27], "日本": [.29, .09, .30, .18],
+              "同一画面中同时出现船和日本": [.31, .31, .30, .32]}
+
+    def semantic(query, **kwargs):
+        hits = [replace(im, score=score) for im, score in zip(base, scores[query] + [.12] * 76)]
+        return SimpleNamespace(images=hits, searchable_count=len(hits), candidate_limit=len(hits))
+
+    engine = FilterEngine(store, SimpleNamespace(semantic_search=semantic))
+    def kept(group):
+        return {im.id for im in engine.evaluate(FilterPlan(include=(group,)), base).images}
+    boat_ids, japan_ids = (kept(FilterGroup((term,))) for term in (boat, japan))
+    assert boat_ids == {1, 2, 4}
+    assert japan_ids == {1, 3}
+    for mode, expected in (("all", boat_ids & japan_ids), ("any", boat_ids | japan_ids)):
+        group = FilterGroup((boat, japan), mode)
+        assert kept(group) == expected
+        exclude = engine.evaluate(FilterPlan(exclude=(group,)), base)
+        assert exclude.excluded_image_ids == expected
+        assert not exclude.joint_semantic_scores
+        assert kept(FilterGroup((boat,), mode)) == boat_ids
+        assert engine.evaluate(FilterPlan(exclude=(FilterGroup((boat,), mode),)), base).excluded_image_ids == boat_ids
+
+
 def test_exclusion_strength_is_independent_of_positive_strength(library):
     _, store, images = library
     engine = FilterEngine(store, FakeSearch(images))
@@ -220,6 +493,37 @@ def test_filter_plan_roundtrip_preserves_groups_and_rejects_corruption():
         FilterPlan.from_payload(broken)
 
 
+def test_legacy_quick_filters_become_groups_without_changing_membership(library):
+    _, store, images = library
+    engine = FilterEngine(store, FakeSearch(images))
+    red = SearchFilter("filename", "red")
+    blue = SearchFilter("filename", "blue")
+    boat = SearchFilter("filename", "boat")
+    plane = SearchFilter("filename", "plane")
+    for mode in ("all", "any"):
+        groups = (FilterGroup((red, blue), mode), FilterGroup((boat,), "any"))
+        for section, quick in (("include", plane), ("exclude", blue)):
+            old = FilterPlan(**{section: groups, "quick_" + section: quick})
+            normalized = FilterPlan.from_payload(old.to_payload())
+            assert normalized.quick_include is normalized.quick_exclude is None
+            assert FilterPlan.from_payload(normalized.to_payload()) == normalized
+            assert visible_names(engine.evaluate(old, images)) == visible_names(engine.evaluate(normalized, images))
+
+
+def test_old_node_extracts_reference_phrases_before_grouping_its_quick_conditions():
+    scene = SearchFilter("semantic", "海边", 30)
+    detail = SearchFilter("semantic", "甲板", 65)
+    gate = SearchFilter("semantic", "冬天", 42)
+    omitted = SearchFilter("filename", "plane")
+    old = FilterPlan(include=(FilterGroup((scene, detail), "any"),), exclude=(FilterGroup((RED,)),),
+                     quick_include=gate, quick_exclude=omitted)
+    plan = FilterPlan.from_payload(old.to_payload(), reference_names=[scene.value, detail.value])
+    assert plan.reference == (scene, detail)
+    assert plan.include == (FilterGroup((gate,)),)
+    assert plan.exclude == (FilterGroup((omitted, RED), "any"),)
+    assert plan == FilterPlan.from_payload(plan.to_payload(), reference_names=[scene.value, detail.value])
+
+
 def apply(window, plan):
     window.filter_panel.draft = plan
     QTest.mouseClick(window.filter_panel.apply_button, Qt.MouseButton.LeftButton)
@@ -227,11 +531,14 @@ def apply(window, plan):
     QApplication.processEvents()
 
 
-def test_edits_wait_for_debounce_and_manual_update_can_flush(window):
+def test_edits_wait_for_manual_search(window):
     panel = window.filter_panel
     panel.put_condition("include", 0, PLANE)
     assert len(window.grid_view.images()) == 4
-    assert "正在准备更新" in panel.status_label.text()
+    assert "条件未应用" in panel.status_label.text()
+    QTest.qWait(550)
+    window._poll_events()
+    assert len(window.grid_view.images()) == 4
     QTest.mouseClick(panel.apply_button, Qt.MouseButton.LeftButton)
     window._poll_events()
     assert {im.file_name for im in window.grid_view.images()} == {"red-plane.png", "blue-plane.png"}
@@ -250,13 +557,11 @@ def test_remove_earlier_condition_restores_original_scope(window):
     assert window.current_chain_base_image_ids is None
 
 
-def test_switch_exclusion_mode_apply_then_undo(window):
+def test_switch_exclusion_mode_then_undo(window):
     plan = FilterPlan(exclude=(FilterGroup((RED, PLANE), "all"),))
     apply(window, plan)
     assert len(window.grid_view.images()) == 3
     window.filter_panel.set_group_mode("exclude", 0, "any")
-    assert len(window.grid_view.images()) == 3
-    QTest.mouseClick(window.filter_panel.apply_button, Qt.MouseButton.LeftButton)
     window._poll_events()
     assert [im.file_name for im in window.grid_view.images()] == ["blue-boat.png"]
     QTest.mouseClick(window.filter_panel.undo_button, Qt.MouseButton.LeftButton)
@@ -297,10 +602,9 @@ def test_frozen_scope_stays_explicit_and_empty_filters_restore_it(window):
 
 def test_condition_editor_does_not_run_search_and_keeps_threshold(window):
     with patch.object(window.search_service, "color_search", side_effect=AssertionError("unexpected search")):
-        dialog = FilterEditorDialog(condition=RED, label_for=window._filter_label, pick_values=window.filter_workflow.pick_values, parent=window)
-        dialog.strength_slider.setValue(73)
-        dialog.accept()
-        assert dialog.result_filter == replace(RED, score_threshold=73)
+        editor = FilterConditionEditor(condition=RED, label_for=window._filter_label, pick_values=window.filter_workflow.pick_values, parent=window)
+        editor.strength_slider.setValue(73)
+        assert editor.condition() == replace(RED, score_threshold=73)
 
 
 def test_metadata_exclusion_uses_same_group_engine(window):
@@ -330,6 +634,93 @@ def test_manual_exclusions_clear_only_on_apply_and_undo_restores(window):
     window._poll_events()
     assert len(window.grid_view.images()) == 1
     assert hidden in window.result_excluded_image_ids
+
+
+@pytest.mark.parametrize("mode", ["all", "any"])
+def test_context_folder_exclusion_only_subtracts_from_the_current_search_wall(window, mode):
+    w = window
+    outside, last, selected, first = sorted(w.search_service.images, key=lambda im: im.file_name)
+    parent = w.store.create_collection("黑白摄影")
+    child = w.store.create_collection("人像", parent)
+    other = w.store.create_collection("其他命中")
+    w.store.assign_images_to_collection([selected.id], child)
+    if mode == "all":
+        w.store.assign_images_to_collection([outside.id], parent)
+    w.store.assign_images_to_collection([first.id, last.id], other)
+    w._set_combo_to_data(w.sort_combo, "name")
+    w._set_combo_to_data(w.sort_order_combo, "asc")
+    query = SearchFilter("semantic", "古代", 50)
+    scene = SearchFilter("semantic", "三个人在船上", 0)
+    plan = FilterPlan(include=(FilterGroup((query, scene), mode),))
+
+    def semantic(term, **kwargs):
+        hits = [replace(im, score=score) for im, score in
+                ((first, .98), (selected, .9), (last, .8), (outside, .01 if term == query.value else .75))]
+        return SimpleNamespace(images=hits, searchable_count=4, candidate_limit=4)
+
+    def wall_ids():
+        return [im.id for im in w.grid_view.images()]
+
+    with patch.object(w.search_service, "semantic_search", side_effect=semantic) as search:
+        apply(w, plan)
+        views = w.workflow_upgrade.result_mode
+        if mode == "any":
+            w._set_combo_to_data(views, query.value)
+        assert wall_ids() == [first.id, selected.id, last.id]
+        target = views.currentData()
+        w.grid_view.select_image_id(selected.id)
+        menu = w._build_grid_context_menu(selected_images=[selected], context_image=selected)
+        action = next(a for a in menu.findChildren(QAction) if a.data() == f"exclude_collection:{parent}")
+        query_count = search.call_count
+        with patch.object(w, "_build_grid_context_menu", return_value=SimpleNamespace(exec=lambda _: action)):
+            w._show_grid_context_menu(selected, QPoint())
+        assert wall_ids() == [first.id, last.id]
+        assert w.current_result_mode == "search_chain"
+        assert w.filter_workflow.plan() == plan
+        assert w.sort_combo.currentData() == "relevance"
+        assert views.currentData() == target
+        assert w.result_excluded_collection_ids == {parent}
+        assert not w.store.list_search_excluded_collection_ids()
+        assert "显示 2 张" in w.filter_panel.result_label.text()
+        assert "影响 1 张" in w.statusBar().currentMessage()
+        if mode == "any":
+            assert views.currentText().endswith("2 张")
+            assert first.id in w.grid_view._badges_by_image_id
+
+        w._exclude_collection_from_results(other)
+        assert wall_ids() == []
+        assert "显示 0 张" in w.filter_panel.result_label.text()
+        w._remove_result_collection_exclusion(other)
+        assert wall_ids() == [first.id, last.id]
+        w._remove_result_collection_exclusion(parent)
+        assert wall_ids() == [first.id, selected.id, last.id]
+        assert search.call_count == query_count
+
+        w.grid_view.select_image_id(selected.id)
+        w._exclude_collection_from_results(parent)
+        w.filter_panel.undo_button.click()
+        w._poll_events()
+        assert wall_ids() == [first.id, selected.id, last.id]
+        assert views.currentData() == target
+        assert w.grid_view.selected_image_ids() == [selected.id]
+        assert not w.result_excluded_collection_ids
+
+
+def test_hiding_folder_preserves_visual_preference_order(window):
+    w = window
+    apply(w, FilterPlan(include=(FilterGroup((SearchFilter("semantic", "船", 0),)),)))
+    first, preferred, *tail = w.grid_view.images()
+    collection = w.store.create_collection("末两张")
+    w.store.assign_images_to_collection([im.id for im in tail], collection)
+    w.simple_search.context = w.simple_search.signature()
+    w.simple_search.scores = {preferred.id: .8}
+    w.workflow_upgrade.display_results()
+    original = [im.id for im in w.grid_view.images()]
+    assert original[:2] == [preferred.id, first.id]
+    w._exclude_collection_from_results(collection)
+    assert [im.id for im in w.grid_view.images()] == original[:2]
+    w._remove_result_collection_exclusion(collection)
+    assert [im.id for im in w.grid_view.images()] == original
 
 
 def test_empty_results_can_recover_by_removing_exclusion(window):
@@ -507,6 +898,49 @@ def test_live_strength_broadens_from_full_scope_without_search_and_undoes_one_dr
     assert len(window.grid_view.images()) == 1
 
 
+@pytest.mark.parametrize("side", ["include", "exclude"])
+def test_drag_keeps_slider_track_and_match_count_stable_between_updates(window, side):
+    japan = SearchFilter("semantic", "日本", 50)
+    boat = SearchFilter("semantic", "船", 0)
+    plan = FilterPlan(**{side: (FilterGroup((japan, boat)),)})
+    apply(window, plan)
+    panel = window.filter_panel
+    panel.toggle_conditions(side)
+    window.current_chain_result = replace(
+        window.current_chain_result, scope_count=27_156, condition_match_counts={japan: 2951, boat: 27_061}
+    )
+    window.filter_workflow.sync()
+    QApplication.processEvents()
+    slider = panel.strength_sliders[side, 0, 0]
+    count = panel.condition_count_labels[side, 0, 0]
+
+    def track():
+        return slider.mapToGlobal(QPoint()), slider.size()
+
+    before = track()
+    option = QStyleOptionSlider()
+    slider.initStyleOption(option)
+    handle = slider.style().subControlRect(QStyle.ComplexControl.CC_Slider, option,
+                                           QStyle.SubControl.SC_SliderHandle, slider)
+    QTest.mousePress(slider, Qt.MouseButton.LeftButton, pos=handle.center())
+    end = QPoint(slider.width() - 1, handle.center().y())
+    QTest.mouseMove(slider, end)
+    assert slider.isSliderDown() and slider.value() == 100
+    window.filter_workflow._strength_timer.stop()
+    QApplication.processEvents()
+    assert track() == before
+    assert count.isVisible() and count.text() == "匹配 2,951 张"
+    assert not panel.apply_button.isVisible()
+
+    window.filter_workflow.flush_strength()
+    QApplication.processEvents()
+    assert count.text() == "匹配 1 张"
+    assert track() == before
+    assert panel.strength_sliders[side, 0, 0] is slider
+    QTest.mouseRelease(slider, Qt.MouseButton.LeftButton, pos=end)
+    assert not slider.isSliderDown() and slider.value() == 100
+
+
 @pytest.mark.parametrize("mode, expected", [("all", (3, 2, 3)), ("any", (1, 0, 1))])
 def test_live_exclusion_strength_preserves_group_logic(window, mode, expected):
     apply(window, FilterPlan(exclude=(FilterGroup((RED, PLANE), mode),)))
@@ -537,7 +971,7 @@ def test_live_strength_keeps_other_cutoffs_and_new_draft_staged(window):
     slider.setValue(100)
     QTest.qWait(80)
     assert len(window.grid_view.images()) == 2
-    assert "正在准备更新" in window.filter_panel.status_label.text()
+    assert "条件未应用 · 上次结果" in window.filter_panel.status_label.text()
     QTest.mouseClick(window.filter_panel.apply_button, Qt.MouseButton.LeftButton)
     window._poll_events()
     assert len(window.grid_view.images()) == 1
@@ -562,7 +996,7 @@ def test_pending_live_adjustment_cannot_replay_after_scope_query_starts(window):
     assert len(window.grid_view.images()) == 1
 
 
-def test_filter_windows_keep_gallery_geometry_and_edit_both_sides(window):
+def test_inline_filter_disclosure_collapses_on_outside_click(window):
     window.resize(1400, 900)
     panel = window.filter_panel
     QTest.qWait(50)
@@ -578,29 +1012,26 @@ def test_filter_windows_keep_gallery_geometry_and_edit_both_sides(window):
         assert card.height() == card_heights[key]
         field = panel.quick_fields[key]
         slider = panel.quick_strength_sliders[key]
-        assert field.isVisible() and slider.isVisible()
+        assert field.isVisible() and not slider.isVisible()
         assert card.isAncestorOf(field) and card.isAncestorOf(slider)
-        assert not panel.section_windows[key].isVisible()
+        assert not panel.section_details[key].isVisible()
 
-    panel.section_buttons["include"].click()
+    panel.section_toggles["include"].click()
     QTest.qWait(50)
-    include = panel.section_windows["include"]
+    include = panel.section_details["include"]
     assert include.isVisible()
     assert include.isAncestorOf(panel.condition_rows["include", 1, 9])
     assert panel.section_scrolls["include"].verticalScrollBar().maximum() > 0
-    assert window.center_result_stack.size() == gallery_size
+    assert not include.isWindow()
+    assert window.center_result_stack.height() < gallery_size.height()
 
-    panel.section_buttons["exclude"].click()
+    panel.section_toggles["exclude"].click()
     QTest.qWait(50)
-    exclude = panel.section_windows["exclude"]
+    exclude = panel.section_details["exclude"]
     assert not include.isVisible() and exclude.isVisible()
     assert exclude.isAncestorOf(panel.condition_rows["exclude", 0, 0])
-    panel.section_footers["exclude"].findChild(QPushButton).click()
-    assert panel.draft.exclude == (FilterGroup((RED,)), FilterGroup())
-    panel.remove_condition("exclude", 0, 0)
-    assert "1 项" not in panel.section_buttons["exclude"].accessibleName()
-    assert not panel.section_footers["exclude"].isVisible()
-    QTest.keyClick(exclude, Qt.Key.Key_Escape)
+    QTest.mouseClick(panel.quick_fields["include"], Qt.MouseButton.LeftButton)
+    QTest.qWait(50)
     assert not exclude.isVisible()
     assert window.center_result_stack.size() == gallery_size
 
@@ -608,3 +1039,142 @@ def test_filter_windows_keep_gallery_geometry_and_edit_both_sides(window):
     QTest.qWait(50)
     assert window.current_result_mode == "search_chain"
     assert window.center_result_stack.size() == gallery_size
+
+
+@pytest.mark.parametrize("section", ["include", "exclude"])
+def test_card_add_button_and_quick_entry_follow_the_selected_group(window, section):
+    panel = window.filter_panel
+    title = "保留" if section == "include" else "排除"
+    panel.set_plan(FilterPlan(**{section: (FilterGroup((RED,)),)}), force=True)
+    card_add = panel.section_buttons[section]
+    card_add.click()
+    editor, index, _ = panel.condition_editors[section]
+    assert index == 0
+    editor.cancelled.emit()
+
+    assert not panel.group_mode_buttons
+    panel.add_group(section)
+    QApplication.processEvents()
+    assert panel.active_groups[section] == 1
+    assert card_add.text() == "添加到第 2 组…"
+    card_add.click()
+    assert panel.condition_editors[section][1] == 1
+    panel.condition_editors[section][0].cancelled.emit()
+    field = panel.quick_fields[section]
+    field.setText("日本")
+    field.returnPressed.emit()
+    window._poll_events()
+    groups = getattr(panel.applied, section)
+    assert groups[0].filters == (RED,) and groups[1].filters == (SearchFilter("semantic", "日本", 50),)
+    assert " 或 日本" in panel.section_toggles[section].accessibleName()
+    panel.section_toggles[section].click()
+    panel.group_selectors[section, 0].click()
+    field.setText("船")
+    field.returnPressed.emit()
+    window._poll_events()
+    assert getattr(panel.applied, section)[0].filters == (RED, SearchFilter("semantic", "船", 50))
+    assert " 且 船" in panel.section_toggles[section].accessibleName()
+    assert (section, 0, "all") in panel.group_mode_buttons
+    assert (section, 1, "all") not in panel.group_mode_buttons
+
+
+@pytest.mark.parametrize("section", ["include", "exclude"])
+def test_inline_group_choice_updates_results_and_retains_disclosure(window, section):
+    panel = window.filter_panel
+    apply(window, FilterPlan(**{section: (FilterGroup((RED, PLANE)),)}))
+    previous_ids = [im.id for im in window.grid_view.images()]
+    QTest.mouseClick(panel.section_toggles[section], Qt.MouseButton.LeftButton)
+    all_button, any_button = (panel.group_mode_buttons[section, 0, mode] for mode in ("all", "any"))
+    assert all_button.isChecked()
+    QTest.mouseClick(any_button, Qt.MouseButton.LeftButton)
+    QTest.qWait(25)
+    assert panel.section_details[section].isVisible()
+    assert any_button.isVisible() and any_button.isChecked() and not all_button.isChecked()
+    assert getattr(panel.draft, section)[0].match_mode == "any"
+    window._poll_events()
+    assert panel.section_details[section].isVisible()
+    assert getattr(panel.applied, section)[0].match_mode == "any"
+    assert [im.id for im in window.grid_view.images()] != previous_ids
+
+
+def test_match_mode_value_change_applies_without_a_mouse_click(window):
+    panel = window.filter_panel
+    apply(window, FilterPlan(include=(FilterGroup((RED, PLANE)),)))
+    panel.section_toggles["include"].click()
+    panel.group_mode_buttons["include", 0, "any"].setChecked(True)
+    window._poll_events()
+    assert panel.applied.include[0].match_mode == "any"
+    assert len(window.grid_view.images()) == 3
+
+
+@pytest.mark.parametrize("section", ["include", "exclude"])
+def test_live_mode_switch_is_not_blocked_by_an_empty_new_condition(window, section):
+    panel = window.filter_panel
+    apply(window, FilterPlan(**{section: (FilterGroup((RED, PLANE)),)}))
+    panel.section_buttons[section].click()
+    assert panel.condition_editors[section][0].text_input.text() == ""
+
+    QTest.mouseClick(panel.group_mode_buttons[section, 0, "any"], Qt.MouseButton.LeftButton)
+    window._poll_events()
+
+    assert getattr(window.current_chain_result.evaluated_plan, section)[0].match_mode == "any"
+    assert section not in panel.condition_editors
+    assert panel.section_details[section].isVisible()
+
+
+@pytest.mark.parametrize("from_wall", [False, True])
+def test_enter_applies_a_staged_mode_and_ignores_an_unrelated_blank_editor(window, from_wall):
+    panel = window.filter_panel
+    apply(window, FilterPlan(include=(FilterGroup((RED, PLANE)),)))
+    panel.put_condition("include", 0, SearchFilter("keyword", "boat"))
+    panel.section_toggles["include"].click()
+    button = panel.group_mode_buttons["include", 0, "any"]
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    assert [im.file_name for im in window.grid_view.images()] == ["red-plane.png"]
+
+    panel.section_buttons["exclude"].click()
+    target = window.grid_view if from_wall else button
+    if not from_wall:
+        panel.section_toggles["include"].click()
+    target.setFocus()
+    QTest.keyClick(target, Qt.Key.Key_Enter if from_wall else Qt.Key.Key_Return)
+    window._poll_events()
+
+    assert panel.applied.include[0].match_mode == "any"
+    assert not panel.condition_editors
+    assert not any(details.isVisible() for details in panel.section_details.values())
+    assert {im.file_name for im in window.grid_view.images()} == {"red-car.png", "red-plane.png", "blue-boat.png", "blue-plane.png"}
+
+
+def test_inline_edit_displays_each_condition_and_search_collapses_both_sides(window):
+    panel = window.filter_panel
+    panel.section_buttons["include"].click()
+    editor = panel.condition_editors["include"][0]
+    assert panel.section_boxes["include"].isAncestorOf(editor) and not editor.isWindow()
+    editor.kind_combo.setCurrentIndex(editor.kind_combo.findData("keyword"))
+    editor.text_input.setText("plane")
+    editor.confirm_button.click()
+    QApplication.processEvents()
+    assert panel.condition_rows["include", 0, 0].isVisible()
+
+    panel.section_buttons["include"].click()
+    editor = panel.condition_editors["include"][0]
+    editor.kind_combo.setCurrentIndex(editor.kind_combo.findData("orientation"))
+    editor.confirm_button.click()
+    QApplication.processEvents()
+    assert panel.condition_rows["include", 0, 1].isVisible()
+    assert panel.section_details["include"].isVisible()
+
+    QTest.mouseClick(panel.section_buttons["exclude"], Qt.MouseButton.LeftButton)
+    editor = panel.condition_editors["exclude"][0]
+    editor.kind_combo.setCurrentIndex(editor.kind_combo.findData("keyword"))
+    editor.text_input.setText("red")
+    QTest.qWait(550)
+    window._poll_events()
+    assert len(window.grid_view.images()) == 4
+    assert panel.apply_button.isVisible()
+
+    QTest.keyClick(editor.text_input, Qt.Key.Key_Return)
+    window._poll_events()
+    assert not any(details.isVisible() for details in panel.section_details.values())
+    assert [image.file_name for image in window.grid_view.images()] == ["blue-plane.png"]

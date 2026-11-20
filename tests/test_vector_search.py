@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
+from eidory.core.duplicate_detection import build_image_hash_cache_record
 from eidory.core.embedding_provider import EmbeddingProvider
 from eidory.core.metadata_store import MetadataStore
 from eidory.core.search_service import SearchService, adaptive_candidate_limit
@@ -152,17 +154,14 @@ class VectorSearchTest(unittest.TestCase):
 
             similar_results = service.similar_image_search(red_id)
             self.assertEqual(similar_results.searchable_count, 2)
-            self.assertEqual(similar_results.images[0].id, other_id)
-            self.assertEqual(similar_results.images[1].id, blue_id)
-            self.assertNotIn(red_id, [image.id for image in similar_results.images])
-            self.assertGreater(similar_results.images[0].score or 0, similar_results.images[1].score or 0)
+            self.assertEqual([image.id for image in similar_results.images], [other_id])
 
             similar_scoped_to_blue = service.similar_image_search(
                 red_id,
                 allowed_image_ids={blue_id},
             )
             self.assertEqual(similar_scoped_to_blue.searchable_count, 1)
-            self.assertEqual([image.id for image in similar_scoped_to_blue.images], [blue_id])
+            self.assertEqual(similar_scoped_to_blue.images, [])
 
             store.mark_embedding_failed(
                 image_id=red_id,
@@ -191,6 +190,79 @@ class VectorSearchTest(unittest.TestCase):
                 embedding_dim=provider.dim,
             )
             self.assertEqual(stats["pending"], 2)
+
+    def test_similar_image_search_uses_contours_before_limiting_results(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            store = MetadataStore(directory / "eidory.sqlite3")
+            store.initialize()
+            folder_id = store.add_folder(str(directory))
+            provider = FakeEmbeddingProvider()
+
+            def insert(name, box, color, vector):
+                path = directory / f"{name}.png"
+                pixels = Image.new("RGB", (96, 96), "black")
+                ImageDraw.Draw(pixels).ellipse(box, fill=color)
+                pixels.save(path)
+                image_id = self._insert_image(store, folder_id, path, 1)
+                store.upsert_embedding_success(
+                    image_id=image_id, model_name=provider.model_name,
+                    model_revision=provider.model_revision, vector=np.asarray(vector, dtype=np.float32),
+                )
+                return image_id
+
+            same_box = (10, 12, 55, 50)
+            reference = insert("reference", same_box, "white", [1, 0])
+            displaced = insert("displaced", (46, 55, 91, 93), "white", [.98, .2])
+            same_shape = insert("same-shape", same_box, "orange", [.9, .44])
+            insert("weak-match", (56, 6, 90, 26), "white", [.2, .98])
+            index = VectorIndex(store, model_name=provider.model_name,
+                                model_revision=provider.model_revision, embedding_dim=provider.dim)
+            service = SearchService(store=store, embedding_provider=provider, vector_index=index)
+
+            self.assertEqual([im.id for im in service.similar_image_search(reference, limit=1).images], [same_shape])
+            self.assertEqual([im.id for im in service.similar_image_search(reference).images], [same_shape, displaced])
+
+    def test_similar_image_search_finds_renamed_copies_and_unindexed_variants(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            store = MetadataStore(directory / "eidory.sqlite3")
+            store.initialize()
+            folder_id = store.add_folder(str(directory))
+            provider = FakeEmbeddingProvider()
+            first = directory / "reference.png"
+            exact = directory / "another-name.png"
+            near = directory / "small-version.jpg"
+            distractor = directory / "reference-unrelated.png"
+            pixels = Image.new("RGB", (192, 192), "white")
+            draw = ImageDraw.Draw(pixels)
+            draw.ellipse((10, 16, 135, 110), fill="navy")
+            draw.rectangle((19, 121, 172, 146), fill="orange")
+            pixels.save(first)
+            shutil.copyfile(first, exact)
+            pixels.resize((96, 96), Image.Resampling.LANCZOS).save(near, quality=93)
+            Image.new("RGB", (192, 192), "magenta").save(distractor)
+
+            def insert(path):
+                with Image.open(path) as image:
+                    width, height = image.size
+                stat = path.stat()
+                image_id, _ = store.upsert_image(folder_id=folder_id, file_path=str(path), file_size=stat.st_size,
+                                                 width=width, height=height, created_time_ns=None,
+                                                 modified_time_ns=stat.st_mtime_ns)
+                return image_id
+
+            reference_id, exact_id, near_id, distractor_id = map(insert, (first, exact, near, distractor))
+            for iid in (reference_id, exact_id):
+                store.upsert_image_hash_record(build_image_hash_cache_record(store.get_image(iid), prefer_thumbnail=False))
+            index = VectorIndex(store, model_name=provider.model_name,
+                                model_revision=provider.model_revision, embedding_dim=provider.dim)
+            service = SearchService(store=store, embedding_provider=provider, vector_index=index)
+            self.assertIsNone(service.image_embedding(reference_id))
+            result = service.similar_image_search(reference_id)
+            self.assertEqual([image.id for image in result.images], [exact_id, near_id])
+            self.assertEqual(result.images[0].score, 1)
+            self.assertEqual(service.similar_image_search(reference_id, allowed_image_ids={distractor_id}).images, [])
 
     def test_color_search_orders_by_selected_color_without_embedding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

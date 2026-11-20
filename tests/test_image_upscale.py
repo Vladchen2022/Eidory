@@ -53,6 +53,13 @@ def annotate(store, image):
         conn.execute("INSERT INTO creative_reference_decisions(node_id,image_id,status,purpose) VALUES(?,?,'primary','shape')", (node, image.id))
 
 
+def restore_recycled(replacement, image_id):
+    image = replacement.store.get_image(image_id)
+    entry = next(item for item in replacement.store.trash_images_for_display()
+                 if replacement.recycle.replacement_entry(item.id)['image_id'] == image_id)
+    return replacement.restore_from_recycle(entry.id, image_id, image.file_path, digest(image.file_path))
+
+
 def test_replace_scan_restore_preserves_every_annotation(upscale):
     repo, replacement, original, job = upscale
     store = repo.store
@@ -69,11 +76,18 @@ def test_replace_scan_restore_preserves_every_annotation(upscale):
     ImageScanner(store, Thumbnailer(repo.paths.thumbnail_dir)).scan_folder(str(Path(result.file_path).parent))
     store.initialize()
     assert annotations(store, result.id) == before
-    restored = replacement.restore(original.id)
+    archive, = store.trash_images_for_display()
+    assert digest(archive.file_path) == old_hash
+    assert store.latest_trash_batch() is None
+    with pytest.raises(ValueError, match='回收站'):
+        replacement.restore(original.id)
+    restored = restore_recycled(replacement, original.id)
     assert digest(restored.file_path) == old_hash
     assert (restored.width, restored.height) == (120, 80)
     assert annotations(store, restored.id) == before
     assert repo.get(job['id'])['state'] == 'restored'
+    assert not Path(archive.file_path).exists()
+    assert store.count_trash() == 0
     assert not replacement.latest(original.id)
 
 
@@ -85,7 +99,7 @@ def test_upscale_and_restore_rebind_preview_ink_without_changing_geometry(upscal
     notes.save(original.id, ink, (original.file_size, original.modified_time_ns))
     enlarged = replacement.replace(job)
     assert notes.load(original.id) == (ink, (enlarged.file_size, enlarged.modified_time_ns))
-    restored = replacement.restore(original.id)
+    restored = restore_recycled(replacement, original.id)
     assert notes.load(original.id) == (ink, (restored.file_size, restored.modified_time_ns))
 
 
@@ -115,12 +129,15 @@ def test_unrelated_external_edit_still_invalidates_semantics(upscale):
     repo, replacement, original, job = upscale
     annotate(repo.store, original)
     replacement.replace(job)
+    archive, = repo.store.trash_images_for_display()
+    approved = digest(original.file_path)
     Image.new('RGB', (110, 90), 'purple').save(original.file_path)
     ImageScanner(repo.store, Thumbnailer(repo.paths.thumbnail_dir)).scan_folder(str(Path(original.file_path).parent))
     with repo.store.connect(readonly=True) as conn:
         assert conn.execute('SELECT vector_blob FROM embeddings WHERE image_id=?', (original.id,)).fetchone()[0] is None
     with pytest.raises(ValueError, match='外部'):
-        replacement.restore(original.id)
+        replacement.restore_from_recycle(archive.id, original.id, original.file_path, approved)
+    assert repo.store.count_trash() == 1
 
 
 def test_reject_source_changed_while_generating(upscale):
@@ -158,7 +175,7 @@ def test_recover_process_crash_after_file_swap(upscale):
     assert repo.store.get_image(image.id).width == 240
     assert repo.get(job['id'])['state'] == 'applied'
     assert annotations(repo.store, image.id) == before
-    fresh.restore(image.id)
+    restore_recycled(fresh, image.id)
     assert digest(image.file_path) == job['source_digest']
 
 
@@ -170,6 +187,7 @@ def test_failed_swap_preserves_original_and_ready_result(upscale):
     assert digest(image.file_path) == job['source_digest']
     assert repo.get(job['id'])['state'] == 'ready'
     assert not replacement.latest(image.id)
+    assert repo.store.count_trash() == 0
 
 
 def test_cannot_replace_while_ai_analysis_is_writing(upscale):
@@ -219,7 +237,7 @@ def test_original_format_retained_with_transparency_and_orientation(library, tmp
         assert actual.getexif().get(274,1) == 1
         if fmt in {'PNG','WEBP','TIFF'}:
             assert actual.getchannel('A').getextrema() == (90,90)
-    replacement.restore(iid)
+    restore_recycled(replacement, iid)
     assert digest(source) == job['source_digest']
     restored = store.get_image(iid)
     info = source_info(source)
@@ -550,6 +568,54 @@ def test_adopting_custom_size_offers_valid_next_scale(window, app, upscale):
     assert c.panel.start.isEnabled()
     assert '960 × 640' in c.panel.dimensions.text()
     c.panel.close()
+
+
+def test_upscale_reopens_with_current_ai_edited_pixels(window, app, upscale):
+    from eidory.core.preview_ai import PreviewAIJobs
+
+    _, replacement, image, old_job = upscale
+    upscaled = replacement.replace(old_job)
+    controller = window.image_upscaler
+    controller.open(upscaled)
+    panel = controller.panel
+    assert panel.job is None and panel.history.currentIndex() == 0
+    assert panel.loader.pool.waitForDone(3000)
+    app.processEvents()
+    assert panel.view.before.pixelColor(100, 50).name() == '#87a36b'
+
+    edits = PreviewAIJobs(window.store, window.paths)
+    edit = edits.create(image.id, 'edit', '改成紫色', 'http://127.0.0.1:8188')
+    result = edits.root / 'test-edited.png'
+    Image.new('RGB', (240, 160), '#804080').save(result)
+    edit.update(state='ready', file_path=str(result), thumbnail_path=str(result.with_suffix('.webp')))
+    edits.save(edit)
+    edits.composite(edit)
+    current = edits.replace(edit['id'])
+    controller.media_changed(current)
+    assert panel.loader.pool.waitForDone(3000)
+    app.processEvents()
+    assert panel.view.before.pixelColor(100, 50).name() == '#804080'
+    panel.close()
+
+    controller.open(current)
+    panel = controller.panel
+    assert panel.job is None and panel.start.isEnabled()
+    assert panel.loader.pool.waitForDone(3000)
+    app.processEvents()
+    assert panel.view.before.pixelColor(100, 50).name() == '#804080'
+    panel.history.setCurrentIndex(panel.history.findData(old_job['id']))
+    assert panel.job['id'] == old_job['id']
+    assert panel.load_key[0] == controller.repo.get(old_job['id'])['applied_result_path']
+    panel.history.setCurrentIndex(0)
+    with patch.object(controller.repo, 'submit', side_effect=controller.repo.get):
+        panel.start.click()
+    new_job = panel.job
+    assert new_job['id'] != old_job['id']
+    assert new_job['source_digest'] == digest(current.file_path)
+    with Image.open(new_job['input_path']) as source:
+        assert source.size == (240, 160)
+        assert source.getpixel((100, 50)) == (128, 64, 128)
+    panel.close()
 
 
 @pytest.mark.parametrize('long_edge,mode,target', [(1024, '4 倍', 4096),

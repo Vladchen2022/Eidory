@@ -15,19 +15,51 @@ def test_toolbar_sort_keeps_target_subset_badges_and_selection(window, library):
     w.search_service.semantic_search = search
     apply(w, FilterPlan((FilterGroup((SearchFilter('semantic', 'red', 50), SearchFilter('semantic', 'blue', 50)), 'any'),)))
     ui = w.workflow_upgrade
+    assert w.sort_combo.currentText() == '相关度优先'
+    assert w.sort_order_combo.isHidden()
+    assert ui.result_mode.currentText() == '全部结果'
     ui.result_mode.setCurrentIndex(ui.result_mode.findData('red'))
     expected = {im.id for im in images if im.file_name.startswith('red')}
     assert {im.id for im in w.grid_view.images()} == expected
     selected = next(iter(expected))
     w.grid_view.select_image_ids([selected])
-    w.sort_order_combo.setCurrentIndex(1)
-    w._on_sort_changed()
+    w.sort_combo.setCurrentIndex(w.sort_combo.findData('pixels'))
+    w.sort_order_combo.setCurrentIndex(w.sort_order_combo.findData('asc'))
     assert ui.result_mode.currentData() == 'red'
     assert {im.id for im in w.grid_view.images()} == expected
     assert w.grid_view.selected_image_ids() == [selected]
     assert all('命中：red' in w.grid_view._badges_by_image_id[i] for i in expected)
-    ui.result_mode.setCurrentIndex(ui.result_mode.findData('__toolbar__'))
+    ui.result_mode.setCurrentIndex(ui.result_mode.findData(None))
     assert len(w.grid_view.images()) == 4
+    assert w.sort_combo.currentData() == 'pixels'
+    sizes = [im.width * im.height for im in w.grid_view.images()]
+    assert sizes == sorted(sizes)
+    w.sort_combo.setCurrentIndex(w.sort_combo.findData('relevance'))
+    assert w.sort_combo.currentText() == '相关度优先'
+    assert ui.result_mode.currentData() is None
+    assert w.sort_order_combo.isHidden()
+
+
+def test_saved_filter_restores_relevance_and_metadata_sort_choices(window):
+    w = window
+    apply(w, FilterPlan((FilterGroup((SearchFilter('semantic', 'red', 50),)),)))
+    assert w.sort_combo.currentData() == 'relevance'
+    ranked = w._current_view_payload()
+    w.sort_combo.setCurrentIndex(w.sort_combo.findData('name'))
+    w.sort_order_combo.setCurrentIndex(w.sort_order_combo.findData('asc'))
+    alphabetical = w._current_view_payload()
+
+    w._shuffle_current_grid_images()
+    assert w.sort_combo.currentData() == 'manual'
+    w._apply_view_payload(ranked)
+    w._poll_events()
+    assert w.sort_combo.currentData() == 'relevance'
+    w._apply_view_payload(alphabetical)
+    w._poll_events()
+    assert w.sort_combo.currentData() == 'name'
+    assert w.sort_order_combo.currentData() == 'asc'
+    names = [im.file_name for im in w.grid_view.images()]
+    assert names == sorted(names)
 
 
 def test_shared_reference_grade_is_scoped_in_collection_and_board(window, library):

@@ -5,9 +5,11 @@ from uuid import uuid4
 
 import numpy as np
 from PIL import Image
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtCore import QPoint
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox
 
 from eidory.core.metadata_store import MetadataStore
+from eidory.core.image_upscale import ImageReplacement, digest
 from eidory.core.recycle_bin import RecycleBin
 from eidory.config import AppPaths
 from eidory.ui.main_window import MainWindow
@@ -44,6 +46,7 @@ def test_put_back_preserves_id_metadata_and_deleted_folder(tmp_path):
     store.assign_images_to_collection([image.id], collection)
     store.add_tags_to_images([image.id], ["mine"])
     store.update_favorite(image.id, True)
+    store.add_temporary_favorites([image.id])
     store.update_note(image.id, "original note")
     store.upsert_embedding_success(
         image_id=image.id, model_name="fake", model_revision="v1",
@@ -79,7 +82,7 @@ def test_put_back_preserves_id_metadata_and_deleted_folder(tmp_path):
     assert result.image_ids == [image.id]
     assert reopened.count_trash() == 0
     restored = reopened.snapshot_images_for_restore([image.id])
-    for table in ["embeddings", "ai_vision_tags", "image_collections", "image_tags", "collections"]:
+    for table in ["embeddings", "ai_vision_tags", "image_collections", "image_tags", "collections", "temporary_favorites"]:
         assert restored[table] == expected[table]
     assert reopened.get_image(image.id).note == "original note"
     assert reopened.get_image(image.id).is_favorite
@@ -155,6 +158,60 @@ def test_recycle_wall_has_only_manage_actions(tmp_path):
         window.collection_tree.setCurrentItem(window.collection_tree.topLevelItem(0))
         assert not window._in_recycle_bin()
         assert not window.filter_panel.isHidden()
+    finally:
+        window.close()
+        deadline = time.monotonic() + 5
+        while not window._shutdown_ready and time.monotonic() < deadline:
+            app.processEvents()
+        assert window._shutdown_ready
+
+
+def test_replacing_original_from_recycle_bin_requires_confirmation(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    paths, store = library(tmp_path)
+    image = add_image(store, tmp_path / 'media', 'original.png')
+    original = Path(image.file_path).read_bytes()
+    candidate = tmp_path / 'result.png'
+    Image.new('RGB', (96, 72), 'green').save(candidate)
+    replacement = ImageReplacement(store, paths)
+    replacement._apply(image.id, candidate, digest(image.file_path), kind='ai_upscale')
+    approved = Path(image.file_path).read_bytes()
+    archived, = store.trash_images_for_display()
+    window = MainWindow(paths=paths, store=store)
+    warnings = []
+    monkeypatch.setattr(window, '_show_recycle_issues', lambda title, errors: warnings.extend(errors))
+    try:
+        window.show()
+        row = window.collection_tree.topLevelItem(window.collection_tree.topLevelItemCount() - 1)
+        window.collection_tree.setCurrentItem(row)
+        assert window._in_recycle_bin()
+        window.recycle_page.grid.select_image_ids([archived.id])
+        assert not window.recycle_page.restore_button.isEnabled()
+        assert not window.undo_removal_action.isEnabled()
+
+        class SelectingMenu(QMenu):
+            def exec(self, _position):
+                action = next(action for action in self.actions() if action.text() == '替换回原图…')
+                action.trigger()
+
+        monkeypatch.setattr('eidory.ui.recycle_bin.QMenu', SelectingMenu)
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.No) as confirmation:
+            window.recycle_page._show_context_menu(archived, QPoint())
+            assert confirmation.call_args.args[-1] == QMessageBox.StandardButton.No
+        assert Path(image.file_path).read_bytes() == approved
+        assert store.count_trash() == 1
+
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes):
+            window.recycle_page._show_context_menu(archived, QPoint())
+        deadline = time.monotonic() + 5
+        while window.recycle_page.grid.images() and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(.01)
+        assert warnings == []
+        assert window.recycle_page.grid.images() == []
+        assert Path(image.file_path).read_bytes() == original
+        assert not Path(archived.file_path).exists()
+        assert store.get_image(image.id).width == 48
     finally:
         window.close()
         deadline = time.monotonic() + 5

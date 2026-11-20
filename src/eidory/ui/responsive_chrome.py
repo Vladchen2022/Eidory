@@ -8,7 +8,7 @@ class ResponsiveChrome(QObject):
     def __init__(self, window):
         super().__init__(window)
         self._window = ref(window)
-        self.more = QPushButton('显示选项 ▾')
+        self.more = QPushButton('排序 ▾')
         self.menu = QMenu(self.more)
         self.more.setMenu(self.menu)
         self.menu.aboutToShow.connect(self.build_menu)
@@ -36,8 +36,8 @@ class ResponsiveChrome(QObject):
     def refresh(self):
         w = self.w
         narrow = w.root_splitter.widget(1).width() < 850
-        for widget in (w.sort_combo, w.sort_order_combo):
-            widget.setVisible(not narrow)
+        w.sort_combo.setVisible(not narrow)
+        w.sort_order_combo.setVisible(not narrow and not w.sort_order_combo.property('fixedOrder'))
         # The sort caption belongs to the same row, not the sidebar form.
         row = w.filter_panel.scope_row
         for i in range(row.count()):
@@ -45,15 +45,23 @@ class ResponsiveChrome(QObject):
             if isinstance(widget, QLabel) and widget.text() == '排序':
                 widget.setVisible(not narrow)
         self.more.setVisible(narrow)
+        self.update_sort_label()
         w.creative_project_combo.setMaximumWidth(210 if w.width() < 1250 else 340)
         w.creative_workspace.context_label.setToolTip(w.creative_workspace.context_label.text())
         w.thumbnail_size_slider.setMaximumWidth(100 if narrow else 180)
         w.thumbnail_size_label.setVisible(not narrow and w.grid_view.isVisible())
 
+    def update_sort_label(self):
+        w = self.w
+        order = '' if w.sort_order_combo.property('fixedOrder') else ' · ' + w.sort_order_combo.currentText()
+        self.more.setText(f'排序 · {w.sort_combo.currentText()}{order} ▾')
+
     def build_menu(self):
         self.menu.clear()
         self.submenus = []
         for title, combo in [('排序', self.w.sort_combo), ('顺序', self.w.sort_order_combo)]:
+            if combo is self.w.sort_order_combo and combo.property('fixedOrder'):
+                continue
             menu = QMenu(title, self.menu)
             self.menu.addMenu(menu)
             self.submenus.append(menu)

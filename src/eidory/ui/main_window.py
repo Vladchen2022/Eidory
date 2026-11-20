@@ -160,7 +160,7 @@ from eidory.core.media_types import (
     is_supported_video,
 )
 from eidory.core.media_tools import find_media_tool
-from eidory.core.metadata_store import MetadataStore
+from eidory.core.metadata_store import MetadataStore, TEMPORARY_FAVORITES_FILTER, TEMPORARY_IMPORT_COLLECTION_NAME
 from eidory.core.folder_recount import FolderRecount, recount_collection
 from eidory.core.reference_grouping import ReferenceGroup, cluster_reference_vectors
 from eidory.core.scanner import ImageScanner, ScanResult
@@ -182,7 +182,7 @@ from eidory.core.search_filters import (
     size_filter_label,
 )
 from eidory.core.search_service import SearchService
-from eidory.core.filter_engine import FilterEngine, matching_group_ids, threshold_matches
+from eidory.core.filter_engine import FilterEngine, matching_group_ids, same_filter_criteria, threshold_matches
 from eidory.core.thumbnailer import Thumbnailer
 from eidory.core.vector_index import VectorIndex
 from eidory.models import CreativeNodeItem, ImageItem
@@ -227,7 +227,7 @@ PROJECT_LIST_PINNED_ROLE = Qt.ItemDataRole.UserRole + 15
 PROJECT_LIST_SECTION_ID_ROLE = Qt.ItemDataRole.UserRole + 16
 PROJECT_LIST_SECTION_EXPANDED_ROLE = Qt.ItemDataRole.UserRole + 17
 PROJECT_LIST_SECTION_KIND = "section"
-PROJECT_LIST_PROJECT_KINDS = {"temporary", "quick", "creative", "search"}
+PROJECT_LIST_PROJECT_KINDS = {"temporary", "creative", "search"}
 FOLDER_SEARCH_EXCLUDED_DIRECT_ROLE = Qt.ItemDataRole.UserRole + 18
 FOLDER_SEARCH_EXCLUDED_MATCH_ROLE = Qt.ItemDataRole.UserRole + 19
 COLLECTION_SEARCH_EXCLUDED_DIRECT_ROLE = Qt.ItemDataRole.UserRole + 20
@@ -252,9 +252,9 @@ VIRTUAL_COLLECTION_FILTERS = (
     ("un_ai_scene_tagged", "未AI场景标签", "还没有可用 AI 场景视觉标签的图片。"),
     ("un_ai_character_tagged", "未AI角色标签", "还没有可用 AI 角色视觉标签的图片。"),
     ("uncategorized", "未分类", "没有放入任何 Eidory 文件夹的图片/视频。"),
+    (TEMPORARY_FAVORITES_FILTER, "暂时收藏", "右键可加入或移出图片链接。导入和归档到这里的图片也会自动加入。"),
 )
 RECYCLE_BIN_KEY = "recycle_bin"
-TEMPORARY_IMPORT_COLLECTION_NAME = "临时文件夹"
 RIGHT_TAB_DETAIL = 0
 RIGHT_TAB_AI = 1
 RIGHT_TAB_TAGS = 2
@@ -1082,138 +1082,103 @@ class TagPickerDialog(QDialog):
         self,
         tags_with_counts: Sequence[tuple[TagItem, int]],
         *,
+        apply_tag: Callable[[str], int],
+        applied_tags: set[str] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("选择标签")
-        self.resize(420, 520)
-        self._tags_with_counts = list(tags_with_counts)
-        self._created_tags: list[str] = []
-        self._checked_tags: set[str] = set()
-        self._refreshing_tag_list = False
+        self.setWindowTitle("添加标签")
+        self.resize(380, 380)
+        self._tags = {tag.tag_name: count for tag, count in tags_with_counts}
+        self._apply_tag = apply_tag
+        self._applied_tags = set(applied_tags or ())
 
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("搜索已有标签，或输入新标签名")
+        self.search_input.setPlaceholderText("输入标签名的一部分")
+        self.search_input.setAccessibleName("搜索已有标签")
         self.tag_list = QListWidget()
-        self.tag_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        self.create_button = QPushButton("新建并选中")
-        self.create_button.setEnabled(False)
-        self.status_label = QLabel("-")
+        self.tag_list.setAccessibleName("匹配的标签")
+        self.create_button = QPushButton("新建并添加")
+        self.status_label = QLabel()
         self.status_label.setWordWrap(True)
-        self.button_box = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        ok_button = self.button_box.button(QDialogButtonBox.StandardButton.Ok)
-        if ok_button is not None:
-            ok_button.setText("添加选中标签")
-        cancel_button = self.button_box.button(QDialogButtonBox.StandardButton.Cancel)
-        if cancel_button is not None:
-            cancel_button.setText("取消")
+        close_button = QPushButton("完成")
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(8)
-        help_label = QLabel("勾选已有标签；如果没有合适标签，输入名称后新建。")
-        help_label.setWordWrap(True)
-        layout.addWidget(help_label)
         layout.addWidget(self.search_input)
         layout.addWidget(self.tag_list, 1)
-        layout.addWidget(self.create_button)
+        footer = QHBoxLayout()
+        footer.addWidget(self.create_button)
+        footer.addStretch()
+        footer.addWidget(close_button)
+        layout.addLayout(footer)
         layout.addWidget(self.status_label)
-        layout.addWidget(self.button_box)
 
+        for button in (self.create_button, close_button):
+            button.setAutoDefault(False)
+        self.search_input.installEventFilter(self)
+        self.search_input.setFocus()
         self.search_input.textChanged.connect(self._refresh_tag_list)
-        self.tag_list.itemChanged.connect(self._on_tag_item_changed)
+        self.search_input.returnPressed.connect(self._apply_current)
+        self.tag_list.itemClicked.connect(self._apply_item)
+        self.tag_list.itemActivated.connect(self._apply_item)
         self.create_button.clicked.connect(self._create_current_tag)
-        self.button_box.accepted.connect(self.accept)
-        self.button_box.rejected.connect(self.reject)
+        close_button.clicked.connect(self.accept)
         self._refresh_tag_list()
 
-    def selected_tags(self) -> list[str]:
-        selected: list[str] = []
-        seen: set[str] = set()
-        for tag, _count in self._tags_with_counts:
-            tag_name = tag.tag_name
-            if tag_name in self._checked_tags and tag_name not in seen:
-                seen.add(tag_name)
-                selected.append(tag_name)
-        for tag_name in self._created_tags:
-            if tag_name in self._checked_tags and tag_name not in seen:
-                seen.add(tag_name)
-                selected.append(tag_name)
-        return selected
+    def eventFilter(self, watched, event):
+        if watched is self.search_input and event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            if key in (Qt.Key.Key_Down, Qt.Key.Key_Up) and self.tag_list.count():
+                step = 1 if key == Qt.Key.Key_Down else -1
+                row = self.tag_list.currentRow() + step
+                self.tag_list.setCurrentRow(max(0, min(row, self.tag_list.count() - 1)))
+                return True
+        return super().eventFilter(watched, event)
 
     def _refresh_tag_list(self) -> None:
-        query = self.search_input.text().strip()
-        needle = query.casefold()
-        checked = set(self._checked_tags)
-        self._refreshing_tag_list = True
+        query = " ".join(self.search_input.text().casefold().split())
         self.tag_list.clear()
-        try:
-            matched = 0
-            for tag, count in self._tags_with_counts:
-                tag_name = tag.tag_name
-                if needle and needle not in tag_name.casefold():
-                    continue
-                matched += 1
-                item = QListWidgetItem(f"{tag_name}    {count}")
-                item.setData(Qt.ItemDataRole.UserRole, tag_name)
-                item.setFlags(
-                    Qt.ItemFlag.ItemIsEnabled
-                    | Qt.ItemFlag.ItemIsSelectable
-                    | Qt.ItemFlag.ItemIsUserCheckable
-                )
-                item.setCheckState(Qt.CheckState.Checked if tag_name in checked else Qt.CheckState.Unchecked)
-                self.tag_list.addItem(item)
-            for tag_name in self._created_tags:
-                if needle and needle not in tag_name.casefold():
-                    continue
-                item = QListWidgetItem(f"{tag_name}    新建")
-                item.setData(Qt.ItemDataRole.UserRole, tag_name)
-                item.setFlags(
-                    Qt.ItemFlag.ItemIsEnabled
-                    | Qt.ItemFlag.ItemIsSelectable
-                    | Qt.ItemFlag.ItemIsUserCheckable
-                )
-                item.setCheckState(Qt.CheckState.Checked if tag_name in checked else Qt.CheckState.Unchecked)
-                self.tag_list.addItem(item)
-        finally:
-            self._refreshing_tag_list = False
-        normalized_query = " ".join(query.split())
-        existing_names = {tag.tag_name for tag, _count in self._tags_with_counts}
-        can_create = (
-            bool(normalized_query)
-            and normalized_query not in existing_names
-            and normalized_query not in self._created_tags
-        )
-        self.create_button.setEnabled(can_create)
+        matches = [name for name in self._tags if query in name.casefold()]
         if query:
-            self.status_label.setText(f"找到 {matched} 个已有标签" if matched else "没有匹配的已有标签")
-        else:
-            self.status_label.setText(f"已有标签 {len(self._tags_with_counts)} 个")
+            matches.sort(key=lambda name: (name.casefold() != query, not name.casefold().startswith(query)))
+        for name in matches:
+            count = self._tags[name]
+            suffix = " · 已添加" if name in self._applied_tags else ""
+            item = QListWidgetItem(f"{name}    {count}{suffix}")
+            item.setData(Qt.ItemDataRole.UserRole, name)
+            self.tag_list.addItem(item)
+        if matches:
+            self.tag_list.setCurrentRow(0)
+        self.create_button.setEnabled(bool(query) and all(name.casefold() != query for name in matches))
+        self.status_label.setText("点击或按回车添加" if matches else "没有匹配的已有标签")
 
-    def _on_tag_item_changed(self, item: QListWidgetItem) -> None:
-        if self._refreshing_tag_list:
-            return
-        tag_name = str(item.data(Qt.ItemDataRole.UserRole) or "").strip()
-        if not tag_name:
-            return
-        if item.checkState() == Qt.CheckState.Checked:
-            self._checked_tags.add(tag_name)
-        else:
-            self._checked_tags.discard(tag_name)
+    def _apply_current(self) -> None:
+        if item := self.tag_list.currentItem():
+            self._apply_item(item)
+
+    def _apply_item(self, item: QListWidgetItem) -> None:
+        self._add_tag(str(item.data(Qt.ItemDataRole.UserRole)))
 
     def _create_current_tag(self) -> None:
-        tag_name = " ".join(self.search_input.text().strip().split())
-        if not tag_name or tag_name in self._created_tags:
+        name = " ".join(self.search_input.text().split())
+        if name and self.create_button.isEnabled():
+            self._add_tag(name)
+
+    def _add_tag(self, name: str) -> None:
+        if name in self._applied_tags:
+            self.status_label.setText(f"已添加「{name}」")
             return
-        existing_names = {tag.tag_name for tag, _count in self._tags_with_counts}
-        if tag_name in existing_names:
+        try:
+            count = self._apply_tag(name)
+        except (ValueError, sqlite3.Error) as exc:
+            self.status_label.setText(f"添加失败 · {exc}")
             return
-        self._created_tags.append(tag_name)
-        self._checked_tags.add(tag_name)
-        self.search_input.clear()
+        self._tags[name] = self._tags.get(name, 0) + count
+        self._applied_tags.add(name)
         self._refresh_tag_list()
+        self.status_label.setText(f"已添加「{name}」")
+        self.search_input.setFocus()
+        self.search_input.selectAll()
 
 
 def _load_scaled_qt_image(image_path: str, max_width: int, max_height: int) -> QImage:
@@ -1553,7 +1518,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.project_sidebar_expanded_sections: dict[str, bool] = {
             "creative": False,
             "temporary": False,
-            "quick": False,
             "search": False,
         }
         self.current_virtual_filter: str | None = None
@@ -1809,6 +1773,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._trash_undo_context = None
         self.recycle_page.set_language(self.current_language)
         self.recycle_page.restoreRequested.connect(self._restore_recycle_images)
+        self.recycle_page.restoreReplacementRequested.connect(self._restore_replaced_original)
         self.recycle_page.deleteRequested.connect(self._purge_recycle_images)
         self.center_result_stack.currentChanged.connect(self._sync_recycle_view)
         self._refresh_removal_undo_action()
@@ -2417,7 +2382,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.temp_project_list.setItemDelegate(ProjectListItemDelegate(self.temp_project_list))
         self.temp_project_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.temp_project_list.setToolTip(
-            "统一管理语义探针项目、暂时收藏和创作节点项目；删除项目不会影响源文件。"
+            "统一管理语义探针项目、创作节点项目和搜索结果集；删除项目不会影响源文件。"
         )
 
         self.creative_project_combo = QComboBox()
@@ -2459,7 +2424,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.status_filter_combo = QComboBox()
         for label, value in [
             ("全部", "all"),
-            ("收藏", "favorite"),
+            ("旧收藏", "favorite"),
             ("未完成语义", "unindexed"),
             ("文件丢失", "missing"),
         ]:
@@ -2734,9 +2699,10 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         sort_filter_row.setContentsMargins(0, 0, 0, 0)
         sort_filter_row.setSpacing(6)
         self.sort_combo = QComboBox()
+        self.sort_combo.setAccessibleName("图片排序")
         for label, value in [
             ("默认排序", "default"),
-            ("相似度", "score"),
+            ("相似度分数", "score"),
             ("导入时间", "imported"),
             ("修改时间", "modified"),
             ("文件名", "name"),
@@ -3029,9 +2995,10 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             button.setToolTip("只记录这次语义搜索的反馈，不改变当前排序。")
             self.feedback_group.addButton(button)
             feedback_layout.addWidget(button)
-        self.favorite_checkbox = QCheckBox("收藏")
         self.tag_completion_model = QStringListModel(self)
         self.tags_display = QListWidget()
+        self.detail_add_tag_button = QPushButton("＋ 添加标签")
+        self.detail_add_tag_button.setAccessibleName("给当前图片添加标签")
         self.tags_display.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.tags_display.setViewMode(QListView.ViewMode.IconMode)
         self.tags_display.setFlow(QListView.Flow.LeftToRight)
@@ -3293,7 +3260,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         form.addRow("AI 标签", self.ai_vision_detail_label)
         form.addRow("相似度", self.score_label)
         form.addRow("匹配依据", self.match_reason_label)
-        form.addRow("", self.favorite_checkbox)
         form.addRow("创作节点", self.creative_selection_widget)
         form.addRow("批量标签", self.batch_tags_widget)
         self.creative_selection_widget.hide()
@@ -3313,7 +3279,11 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         image_detail_layout.setSpacing(6)
         image_detail_layout.addWidget(self.preview_stack)
         image_detail_layout.addLayout(form)
-        image_detail_layout.addWidget(QLabel("标签"))
+        detail_tag_row = QHBoxLayout()
+        detail_tag_row.addWidget(QLabel("标签"))
+        detail_tag_row.addStretch()
+        detail_tag_row.addWidget(self.detail_add_tag_button)
+        image_detail_layout.addLayout(detail_tag_row)
         image_detail_layout.addWidget(self.tags_display)
         image_detail_layout.addWidget(QLabel("备注"))
         image_detail_layout.addWidget(self.note_input)
@@ -3845,7 +3815,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.grid_view.replacementFileDropped.connect(self._open_hd_file_replacement)
         self.rename_file_button.clicked.connect(self._rename_current_file)
         self.file_name_input.returnPressed.connect(self._rename_current_file)
-        self.favorite_checkbox.toggled.connect(self._save_current_favorite)
         self.note_input.textChanged.connect(self._queue_note_auto_save)
         self.note_auto_save_timer.timeout.connect(self._save_pending_note)
         self.creative_node_note_input.textChanged.connect(self._queue_creative_node_auto_save)
@@ -3873,6 +3842,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.creative_selection_add_button.clicked.connect(self._save_selection_to_current_creative_node)
         self.creative_selection_remove_button.clicked.connect(self._remove_selection_from_current_creative_node)
         self.tag_panel_pick_button.clicked.connect(self._tag_panel_pick_tags)
+        self.detail_add_tag_button.clicked.connect(self._tag_panel_pick_tags)
         self.tag_panel_remove_button.clicked.connect(self._tag_panel_remove_selected_tag)
         self.tag_panel_clear_button.clicked.connect(self._tag_panel_clear_tags)
         self.creative_node_imagination_slider.valueChanged.connect(
@@ -3895,9 +3865,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.inspiration_term_list.itemChanged.connect(self._enforce_inspiration_selection_limit)
         self.inspiration_term_list.customContextMenuRequested.connect(self._show_inspiration_term_context_menu)
         self.inspiration_filter_list.itemChanged.connect(self._handle_inspiration_filter_changed)
-        self.save_temp_project_button.clicked.connect(
-            lambda _checked=False: self._save_selected_images_as_temporary_project(kind="semantic")
-        )
+        self.save_temp_project_button.clicked.connect(self._save_selected_images_as_temporary_project)
         self.feedback_relevant_button.clicked.connect(lambda: self._save_search_feedback("relevant"))
         self.feedback_irrelevant_button.clicked.connect(lambda: self._save_search_feedback("irrelevant"))
         self.feedback_ignored_button.clicked.connect(lambda: self._save_search_feedback("ignored"))
@@ -6510,37 +6478,27 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._find_similar_to_image(self._selected_grid_image())
 
     def _find_similar_to_image(self, image: ImageItem | None) -> None:
-        if self.reverse_exclusion_button.isChecked():
-            self.statusBar().showMessage("反向排除暂不支持相似图")
-            return
-        reason = self._similar_image_blocking_reason(image, check_vector=True)
+        reason = self._similar_image_blocking_reason(image)
         if reason is not None:
             self.statusBar().showMessage(reason)
             return
         assert image is not None
-        self._start_search_with_filter(SearchFilter("similar", image.id))
+        self.filter_workflow.remember(source_image_id=image.id)
+        self.simple_search.pending = None
+        self.simple_search.timer.stop()
+        self.filter_workflow.reset_library_scope()
+        self._clear_result_management_state()
+        self.workflow_upgrade.request_recommendation_sort()
+        condition = SearchFilter("similar", image.id, 0)
+        self.filter_workflow.apply(FilterPlan(include=(FilterGroup((condition,)),)), remember=False)
 
-    def _similar_image_blocking_reason(
-        self,
-        image: ImageItem | None,
-        *,
-        check_vector: bool,
-    ) -> str | None:
+    def _similar_image_blocking_reason(self, image: ImageItem | None) -> str | None:
         if image is None:
             return "请先选中一张图片"
         if image.file_ext not in SUPPORTED_IMAGE_EXTENSIONS:
             return "视频暂不支持相似图片搜索"
         if image.is_missing:
             return "源文件丢失，不能查找相似图片"
-        if image.embedding_status != "ready":
-            return "这张图片还没有完成语义索引，先在索引页开始索引"
-        if check_vector and self.store.embedding_vector_for_image(
-            image.id,
-            model_name=self.embedding_provider.model_name,
-            model_revision=self.embedding_provider.model_revision,
-            embedding_dim=self.embedding_provider.dim,
-        ) is None:
-            return "当前模型没有这张图片的语义向量，请重新索引"
         return None
 
     def _add_file_type_filter_from_controls(self) -> None:
@@ -7360,6 +7318,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         result: SearchChainResult,
         search_return: SearchReturnState | None = None,
     ) -> None:
+        previous_plan = self.current_chain_result.evaluated_plan
         result = self.filter_workflow.refresh_annotations_in_result(result)
         self.filter_workflow.capture_reference_scores(result)
         self.filter_panel.error = ""
@@ -7393,7 +7352,11 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self.creative_workspace.search_finished(search_return=search_return)
         if search_return is not None:
             self.grid_view.select_image_ids(search_return.selected_ids)
-            self.grid_view.restore_scroll_position(search_return.scroll)
+            self.grid_view.restore_scroll_position(search_return.scroll, reveal_if_hidden=search_return.source_image_id)
+            if search_return.source_image_id is not None:
+                self.grid_view.setFocus()
+        elif result.evaluated_plan is not None and not same_filter_criteria(previous_plan, result.evaluated_plan):
+            self.grid_view.verticalScrollBar().setValue(0)
 
     def _handle_inspiration_done(
         self,
@@ -7636,6 +7599,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         images: list[ImageItem],
     ) -> None:
         source_count = len(self.current_chain_images)
+        if len(filters) == 1 and filters[0].kind == "similar" and not source_count:
+            self._set_result_status("没有找到足够相似的图片", status_message="相似图片搜索完成")
+            return
         chain = self._format_filter_chain(filters)
         base_prefix = f"{self.current_chain_base_label} ｜ " if self.current_chain_base_label else ""
         suffix = self._result_management_status_suffix()
@@ -7717,14 +7683,14 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self._update_color_swatch()
 
     def _format_filter_chain(self, filters: tuple[SearchFilter, ...] | list[SearchFilter]) -> str:
-        return format_filter_chain(filters, image_label_for_id=self._image_label_for_id)
+        return format_filter_chain(filters)
 
     def _filter_label(self, search_filter: SearchFilter) -> str:
         if search_filter.kind == "collection":
             return f"文件夹：{self._collection_filter_label(search_filter)}"
         if search_filter.kind == "tag":
             return f"标签：{self._tag_filter_label(search_filter)}"
-        return filter_label(search_filter, image_label_for_id=self._image_label_for_id)
+        return filter_label(search_filter)
 
     def _collection_filter_value(self, collection_ids: list[int] | set[int]) -> str:
         return ",".join(str(collection_id) for collection_id in sorted(set(collection_ids)))
@@ -7806,10 +7772,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         for collection_id in collection_ids:
             image_ids.update(self.store.image_ids_for_collection(collection_id))
         return image_ids
-
-    def _image_label_for_id(self, image_id: int) -> str:
-        image = self.store.get_image(int(image_id))
-        return image.file_name if image is not None else f"#{image_id}"
 
     @staticmethod
     def _file_type_filter_label(value: str) -> str:
@@ -8239,14 +8201,17 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._save_pending_note()
         if self.workspace_chrome._has_project_context:
             self.workspace_chrome.open_library()
-        self.filter_workflow.remember(folder_jump=True)
+        self.filter_workflow.remember(restore_position=True)
         self.filter_workflow.reset_library_scope()
-        previous = self.collection_tree.blockSignals(True)
-        self.collection_tree.setCurrentItem(item)
-        self.collection_tree.blockSignals(previous)
-        self.current_virtual_filter = "uncategorized" if collection_id is None else None
-        self._expand_folder_tree_parents(item)
-        self.collection_tree.scrollToItem(item)
+        if item.data(0, COLLECTION_VIRTUAL_FILTER_ROLE) == TEMPORARY_FAVORITES_FILTER:
+            with QSignalBlocker(self.folder_tree):
+                self._apply_folder_from_payload(str(Path(image.file_path).parent))
+        else:
+            with QSignalBlocker(self.collection_tree):
+                self.collection_tree.setCurrentItem(item)
+            self.current_virtual_filter = "uncategorized" if collection_id is None else None
+            self._expand_folder_tree_parents(item)
+            self.collection_tree.scrollToItem(item)
         self.search_input.clear()
         self._reload_images(reveal_image_id=image.id)
         self.grid_view.setFocus()
@@ -8407,8 +8372,12 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._refresh_filter_chain_ui()
         if self.search_filters or self.current_result_mode == "search_chain":
             self._apply_search_chain_filters()
-            images = self.current_chain_filtered_images
-            self.grid_view.set_images(images)
+            if self.current_result_mode == "search_chain":
+                # Reuse the active search view, including its target, badges and ranking.
+                self.workflow_upgrade.search_finished()
+            else:
+                self.grid_view.set_images(self.current_chain_filtered_images)
+            images = self.grid_view.images()
             self._set_search_chain_result_status(tuple(self.search_filters), images)
             self._update_search_chain_diagnostics(tuple(self.search_filters), images)
             return
@@ -8511,6 +8480,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         return " ｜ ".join(parts)
 
     def _current_scope_count_for_status(self, *, total: int, missing: int) -> int:
+        if self._selected_virtual_filter() == TEMPORARY_FAVORITES_FILTER:
+            return self.store.count_images_for_virtual_filter(TEMPORARY_FAVORITES_FILTER)
         collection_id = self._selected_collection_id()
         if collection_id is not None:
             return self._collection_image_counts_for_status().get(collection_id, 0)
@@ -8572,6 +8543,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             return
         random.shuffle(images)
         self._set_manual_result_order(images)
+        self.workflow_upgrade.sync_sort_controls()
         self.grid_view.set_images(
             images,
             badges_by_image_id=self._current_grid_badges_by_image_id(),
@@ -8635,6 +8607,21 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             return []
         return self.grid_view.selected_images()
 
+    def _edit_temporary_favorites(self, images: Sequence[ImageItem], *, remove: bool = False) -> None:
+        image_ids = [image.id for image in images]
+        if not image_ids:
+            return
+        if remove:
+            count = self.store.remove_temporary_favorites(image_ids)
+            if count and self._selected_virtual_filter() == TEMPORARY_FAVORITES_FILTER:
+                self._refresh_current_results_for_filters()
+            message = f"已从暂时收藏移除 {count} 项"
+        else:
+            count = self.store.add_temporary_favorites(image_ids)
+            message = f"已加入暂时收藏 {count} 项" if count else "没有新增暂时收藏"
+        self._refresh_temporary_favorites_count()
+        self.statusBar().showMessage(message, 6000)
+
     def _refresh_temp_project_save_button(self, count: int | None = None) -> None:
         if not hasattr(self, "save_temp_project_button"):
             return
@@ -8663,8 +8650,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
     @staticmethod
     def _temporary_project_ui_kind(project) -> str:
         kind = getattr(project, "kind", "semantic") if project is not None else "semantic"
-        if kind == "quick":
-            return "quick"
         if kind == "search":
             return "search"
         return "temporary"
@@ -8686,13 +8671,12 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             return None
         return project.kind
 
-    def _save_selected_images_as_temporary_project(self, *, kind: str = "semantic") -> None:
+    def _save_selected_images_as_temporary_project(self) -> None:
         images = self._selected_grid_images()
         if not images:
             self.statusBar().showMessage("没有选中图片")
             return
-        clean_kind = "quick" if kind == "quick" else "semantic"
-        if clean_kind == "semantic" and self.current_result_mode == "inspiration" and self.semantic_workspace_id:
+        if self.current_result_mode == "inspiration" and self.semantic_workspace_id:
             workspace = self.store.get_temporary_project(self.semantic_workspace_id)
             if workspace is not None:
                 labels, queries = self._temporary_project_intents_for_images(images)
@@ -8702,7 +8686,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                 self.workspace_chrome.refresh()
                 self.statusBar().showMessage(f"已加入「{workspace.name}」{added} 张")
                 return
-        label = "暂时收藏" if clean_kind == "quick" else "语义探针项目"
+        label = "语义探针项目"
         if len(images) > 1 and not self._confirm_batch_operation(
             f"保存为{label}",
             f"把选中图片保存为一个{label}",
@@ -8726,7 +8710,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         project_id = self.store.create_temporary_project(
             clean_name,
             [image.id for image in images],
-            kind=clean_kind,
         )
         intent_labels, intent_queries = self._temporary_project_intents_for_images(images)
         if intent_labels or intent_queries:
@@ -8736,19 +8719,17 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                 intent_labels=intent_labels,
                 intent_queries=intent_queries,
             )
-        select_kind = "quick" if clean_kind == "quick" else "temporary"
-        self._expand_project_sidebar_section(select_kind)
-        self._refresh_temporary_projects(select_project_id=project_id, select_kind=select_kind)
+        self._expand_project_sidebar_section("temporary")
+        self._refresh_temporary_projects(select_project_id=project_id)
         project = self.store.get_temporary_project(project_id)
         project_name = project.name if project is not None else clean_name
         self._record_operation_history(f"新建{label}“{project_name}”：{len(images)} 张")
         self.statusBar().showMessage(f"已保存 {len(images)} 张到{label}“{project_name}”")
-        if clean_kind == "semantic":
-            self._suggest_temporary_project_details(
-                project_id=project_id,
-                images=images,
-                can_rename=clean_name == default_name,
-            )
+        self._suggest_temporary_project_details(
+            project_id=project_id,
+            images=images,
+            can_rename=clean_name == default_name,
+        )
 
     def _save_current_visible_results_as_search_result_set(self) -> None:
         if not self._can_save_search_results():
@@ -8834,12 +8815,17 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         if not valid_ids:
             self.statusBar().showMessage("所选文件夹已不存在")
             return
-        before = len(self.result_excluded_collection_ids)
+        added = len(set(valid_ids) - self.result_excluded_collection_ids)
+        if not added:
+            self.statusBar().showMessage("所选文件夹已从当前结果排除")
+            return
+        if self.current_result_mode == "search_chain":
+            self.filter_workflow.remember(restore_position=True)
+        before = self.grid_view.rowCount()
         self.result_excluded_collection_ids.update(valid_ids)
         self._rebuild_result_excluded_collection_image_ids()
         self._refresh_visible_results_after_result_management_change()
-        added = len(self.result_excluded_collection_ids) - before
-        affected = len(self._image_ids_for_collections(valid_ids))
+        affected = before - self.grid_view.rowCount()
         label = (
             self._collection_path_text(valid_ids[0])
             if len(valid_ids) == 1
@@ -8851,7 +8837,11 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._record_operation_history(f"从当前结果排除文件夹“{label}”，影响 {affected} 张")
 
     def _remove_result_collection_exclusion(self, collection_id: int) -> None:
-        self.result_excluded_collection_ids.discard(collection_id)
+        if collection_id not in self.result_excluded_collection_ids:
+            return
+        if self.current_result_mode == "search_chain":
+            self.filter_workflow.remember(restore_position=True)
+        self.result_excluded_collection_ids.remove(collection_id)
         self._rebuild_result_excluded_collection_image_ids()
         self._refresh_visible_results_after_result_management_change()
 
@@ -8861,10 +8851,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._refresh_visible_results_after_result_management_change()
 
     def _rebuild_result_excluded_collection_image_ids(self) -> None:
-        excluded: set[int] = set()
-        for collection_id in self.result_excluded_collection_ids:
-            excluded.update(self.store.image_ids_for_collection(collection_id))
-        self.result_excluded_collection_image_ids = excluded
+        self.result_excluded_collection_image_ids = self.store.image_ids_for_collections(
+            sorted(self.result_excluded_collection_ids)
+        )
 
     def _add_selection_to_temporary_project(self, project_id: int) -> None:
         images = self._selected_grid_images()
@@ -9201,13 +9190,14 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             return Path(current.file_name).stem[:24]
         return f"暂存 {len(images)} 张"
 
-    def _open_image_preview(self, image: ImageItem | None = None) -> None:
+    def _open_image_preview(self, image: ImageItem | None = None, *, images: list[ImageItem] | None = None) -> None:
         start_image = image or self._selected_grid_image()
         if start_image is None:
             self.statusBar().showMessage("没有选中图片")
             return
         self._stop_video_preview()
-        images = self._preview_images_for(start_image)
+        if images is None:
+            images = self._preview_images_for(start_image)
         if not images:
             return
         start_index = next(
@@ -9233,7 +9223,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         dialog.generateRequested.connect(lambda image, preview=dialog: self.preview_ai.open(image, 'generate', preview=preview))
         dialog.editRequested.connect(lambda image, preview=dialog: self.preview_ai.open(image, 'edit', preview=preview))
         dialog.collectRequested.connect(lambda image, preview=dialog: self._collect_from_preview(preview, image))
-        dialog.favoriteChanged.connect(self._handle_preview_favorite_changed)
         dialog.annotationMembershipChanged.connect(self.filter_workflow.annotation_membership_changed)
         dialog.feedbackSaved.connect(self._handle_preview_feedback_saved)
         dialog.recycle_image = lambda image: self._move_images_to_recycle(
@@ -9322,13 +9311,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self.grid_view.select_image_id(image.id)
         self.selected_image = image
         self._queue_selection_detail_state([image])
-
-    def _handle_preview_favorite_changed(self, image: ImageItem) -> None:
-        if image.id in {item.id for item in self._selected_grid_images()}:
-            self.selected_image = image
-            self._show_image_details(image)
-        if self._selected_status_filter() == "favorite" and not image.is_favorite:
-            self._refresh_current_results_for_filters()
 
     def _handle_preview_feedback_saved(self, image: ImageItem, _label: str) -> None:
         if image.id in {item.id for item in self._selected_grid_images()}:
@@ -9517,18 +9499,16 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self._enter_image_collection(context_image)
         elif command == "copy_path":
             self._copy_selected_path()
-        elif command == "favorite":
-            self._batch_set_favorite(True)
-        elif command == "unfavorite":
-            self._batch_set_favorite(False)
         elif command == "add_tags":
-            self._batch_add_tags()
+            self._tag_panel_pick_tags()
         elif command == "clear_tags":
             self._batch_clear_tags()
         elif command == "save_temp":
-            self._save_selected_images_as_temporary_project(kind="semantic")
-        elif command == "save_quick_project":
-            self._save_selected_images_as_temporary_project(kind="quick")
+            self._save_selected_images_as_temporary_project()
+        elif command == "add_to_temporary_favorites":
+            self._edit_temporary_favorites(selected_images)
+        elif command == "remove_from_temporary_favorites":
+            self._edit_temporary_favorites(selected_images, remove=True)
         elif command == "save_to_creative_node":
             self._save_selection_to_current_creative_node()
         elif isinstance(command, str) and command.startswith("save_to_previous_creative_node:"):
@@ -9546,11 +9526,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self._delete_selected_source_files()
         elif isinstance(command, str) and command.startswith("temporary_project:"):
             self._add_selection_to_temporary_project(int(command.split(":", 1)[1]))
-        elif isinstance(command, str) and command.startswith("quick_project:"):
-            self._add_selection_to_temporary_project(int(command.split(":", 1)[1]))
         elif command == "remove_from_temp":
-            self._remove_selection_from_current_temporary_project()
-        elif command == "remove_from_quick_project":
             self._remove_selection_from_current_temporary_project()
         elif command == "add_to_collection":
             self._add_selection_to_collection_dialog()
@@ -9574,7 +9550,13 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         if current is None or current.is_missing or current.file_path != image.file_path:
             self.statusBar().showMessage('目标图片已移动或不可用，请重新选择。', 5000)
             return
-        WebHDSearchDialog(self, current, candidate_file=candidate_file, open_google=open_google).open()
+        dialog = WebHDSearchDialog(self, current, candidate_file=candidate_file, open_google=open_google)
+        if candidate_file:
+            dialog.open()
+        else:
+            # Keep the comparison as a separate window so files can be dragged
+            # from Finder or the browser after switching back to Eidory.
+            dialog.show()
 
     def _open_hd_file_replacement(self, image: ImageItem, candidate_file: str) -> None:
         self._open_web_hd_search(image, candidate_file=candidate_file)
@@ -9632,14 +9614,13 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                 and Path(context_image.file_path).suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}):
             action = add_action(menu, "search_web_hd", "搜索高清图片（Google）…")
             action.setToolTip("通过临时链接自动用当前图片在浏览器里搜图")
-            previous = self.image_upscaler.replacements.latest(context_image.id)
-            if previous and previous.get('kind') == 'web_hd':
+            if self.image_upscaler.replacements.restorable_web_hd(context_image.id):
                 add_action(menu, "restore_web_hd", "撤销高清替换…")
         actions["preview"].setEnabled(has_single_context)
         actions["compare_selection"].setEnabled(len(selected_images) >= 2)
         actions["find_similar"].setEnabled(
             has_single_context
-            and self._similar_image_blocking_reason(context_image, check_vector=False) is None
+            and self._similar_image_blocking_reason(context_image) is None
         )
 
         menu.addSeparator()
@@ -9654,11 +9635,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         file_menu.addSeparator()
         add_action(file_menu, "delete_source", "移除图片…")
 
-        marker_menu = menu.addMenu("收藏与标签")
-        add_action(marker_menu, "favorite", f"收藏选中 {len(selected_images)} 张")
-        add_action(marker_menu, "unfavorite", "取消收藏")
-        marker_menu.addSeparator()
-        add_action(marker_menu, "add_tags", "批量添加标签")
+        marker_menu = menu.addMenu("标签")
+        add_action(marker_menu, "add_tags", "添加标签…")
         add_action(marker_menu, "clear_tags", "清除选中图片标签")
 
         semantic_menu = menu.addMenu("语义探针项目")
@@ -9696,18 +9674,10 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                     action = add_action(creative_menu, f"save_to_previous_creative_node:{node.id}", f"存入「{target}」")
                     action.setToolTip(self._creative_node_path_text_from_nodes(node.id, self.store.list_creative_nodes(project.id)))
 
-        quick_menu = menu.addMenu("暂时收藏")
-        add_action(quick_menu, "save_quick_project", "新建暂时收藏")
-        quick_project_menu = quick_menu.addMenu("加入已有暂时收藏")
-        quick_project_actions: dict[object, int] = {}
-        for project in self.store.list_temporary_projects(kind="quick"):
-            project_action = quick_project_menu.addAction(f"{project.name} ({project.image_count})")
-            project_action.setData(f"quick_project:{project.id}")
-            quick_project_actions[project_action] = project.id
-        if not quick_project_actions:
-            empty_action = quick_project_menu.addAction("没有可用暂时收藏")
-            empty_action.setEnabled(False)
-        add_action(quick_menu, "remove_from_quick_project", "从当前暂时收藏移除")
+        if self._selected_virtual_filter() == TEMPORARY_FAVORITES_FILTER:
+            add_action(menu, "remove_from_temporary_favorites", "从暂时收藏移除").setEnabled(bool(selected_images))
+        else:
+            add_action(menu, "add_to_temporary_favorites", "加入暂时收藏").setEnabled(bool(selected_images))
 
         collection_menu = menu.addMenu("文件夹归类")
         add_action(collection_menu, "add_to_collection", "添加到文件夹")
@@ -9743,8 +9713,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             semantic_menu,
             temp_project_menu,
             *([creative_menu] if creative_menu is not None else []),
-            quick_menu,
-            quick_project_menu,
             collection_menu,
             result_menu,
             exclude_collection_menu,
@@ -9758,14 +9726,10 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         for key in [
             "export_selection",
             "delete_source",
-            "favorite",
-            "unfavorite",
             "add_tags",
             "clear_tags",
             "save_temp",
-            "save_quick_project",
             "remove_from_temp",
-            "remove_from_quick_project",
             "add_to_collection",
             "move_to_collection",
             "remove_from_collection",
@@ -9774,17 +9738,11 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             actions[key].setEnabled(has_selection)
         actions["export_selection"].setEnabled(has_selection and self._export_controls_enabled is not False)
         temp_project_menu.setEnabled(has_selection and bool(temp_project_actions))
-        quick_project_menu.setEnabled(has_selection and bool(quick_project_actions))
         current_temp_kind = self._current_temporary_project_kind()
         actions["remove_from_temp"].setEnabled(
             has_selection
             and self.current_result_mode == "temp_project"
             and current_temp_kind == "semantic"
-        )
-        actions["remove_from_quick_project"].setEnabled(
-            has_selection
-            and self.current_result_mode == "temp_project"
-            and current_temp_kind == "quick"
         )
         has_current_collection = self._selected_collection_id() is not None
         actions["move_to_collection"].setEnabled(has_selection and has_current_collection)
@@ -9797,7 +9755,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         file_menu.setEnabled(has_single_context or has_selection)
         marker_menu.setEnabled(has_selection)
         semantic_menu.setEnabled(has_selection)
-        quick_menu.setEnabled(has_selection)
         collection_menu.setEnabled(has_selection)
         result_menu.setEnabled(has_result_context and (has_selection or has_visible_results))
         return menu
@@ -10104,7 +10061,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
     def _build_collection_context_menu(self, item: QTreeWidgetItem | None) -> tuple[QMenu, dict[str, object]]:
         collection_id = item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
         has_collection = collection_id is not None
-        is_virtual = item is not None and item.data(0, COLLECTION_VIRTUAL_FILTER_ROLE) is not None
+        virtual_filter = item.data(0, COLLECTION_VIRTUAL_FILTER_ROLE) if item is not None else None
+        is_virtual = virtual_filter is not None
         direct_excluded, matched_exclusion_id = (
             self._collection_search_exclusion_state(int(collection_id))
             if has_collection and not is_virtual
@@ -10122,14 +10080,15 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             "import_flat": menu.addAction("导入图片"),
             "import_tree": menu.addAction("导入文件夹"),
         }
-        for key in ["new_child", "rename", "delete", "add_selected", "import_flat"]:
-            actions[key].setEnabled(has_collection)
+        for key in ["new_child", "rename", "delete", "add_selected"]:
+            actions[key].setEnabled(has_collection and not is_virtual)
+        actions["import_flat"].setEnabled(has_collection)
         actions["exclude_from_search"].setEnabled(has_collection and not is_virtual and matched_exclusion_id is None)
         actions["include_in_search"].setEnabled(has_collection and not is_virtual and direct_excluded)
         if matched_exclusion_id is not None and not direct_excluded:
             actions["exclude_from_search"].setText("已被上级文件夹排除")
             actions["exclude_from_search"].setEnabled(False)
-        actions["import_tree"].setEnabled(not is_virtual)
+        actions["import_tree"].setEnabled(not is_virtual or virtual_filter == TEMPORARY_FAVORITES_FILTER)
         menu.addSeparator()
         actions["recount"] = menu.addAction("刷新文件夹数量")
         actions["recount"].setToolTip("核对本文件夹及子文件夹已收录的文件，更新可用数量")
@@ -10370,8 +10329,12 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
 
     def _on_collection_selection_changed(self) -> None:
         item = self.collection_tree.currentItem()
-        if item is not None and item.data(0, COLLECTION_VIRTUAL_FILTER_ROLE) == RECYCLE_BIN_KEY:
+        virtual_filter = item.data(0, COLLECTION_VIRTUAL_FILTER_ROLE) if item is not None else None
+        if virtual_filter == RECYCLE_BIN_KEY:
             self._show_recycle_bin()
+            return
+        if virtual_filter == TEMPORARY_FAVORITES_FILTER and not self._applying_view_payload:
+            self._show_temporary_favorites()
             return
         if hasattr(self, "filter_workflow") and not self._applying_view_payload:
             previous = self.folder_tree.blockSignals(True)
@@ -10401,6 +10364,23 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         else:
             self._tag_assignment_dirty = True
         self._refresh_temp_project_save_button()
+
+    def _show_temporary_favorites(self, *, reveal_image_id: int | None = None) -> None:
+        if self.workspace_chrome._has_project_context:
+            self.workspace_chrome.open_library()
+        self.filter_workflow.reset_library_scope()
+        with QSignalBlocker(self.collection_tree):
+            self.collection_tree.setCurrentItem(self._temporary_favorites_item)
+        self.current_virtual_filter = TEMPORARY_FAVORITES_FILTER
+        self.filter_workflow.set_plan(FilterPlan())
+        if self._detail_tab_is_visible():
+            self._show_collection_details(None)
+            self._detail_panel_dirty = False
+        else:
+            self._detail_panel_dirty = True
+        self._reload_images(reveal_image_id=reveal_image_id)
+        self.grid_view.setFocus()
+        self.workspace_chrome.refresh()
 
     def _on_tag_list_selection_changed(self) -> None:
         selected_virtual_filter = self._selected_tag_virtual_filter()
@@ -10509,7 +10489,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
     def _set_detail_controls_enabled(self, enabled: bool) -> None:
         for widget in [
             self.file_name_input,
-            self.favorite_checkbox,
+            self.detail_add_tag_button,
             self.note_input,
             self.rename_file_button,
             self.delete_source_button,
@@ -10547,7 +10527,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         count = len(images)
         total_size = sum(image.file_size for image in images)
         ready_count = sum(1 for image in images if image.embedding_status == "ready")
-        favorite_count = sum(1 for image in images if image.is_favorite)
 
         self._stop_video_preview()
         self.image_detail_widget.show()
@@ -10565,12 +10544,12 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.ai_vision_detail_label.setText("-")
         self.score_label.setText("-")
         self.match_reason_label.setText(f"多选：{count} 张")
-        self.favorite_checkbox.setChecked(favorite_count == count)
-        self._set_tags_display([], "多选标签请到“标签”页编辑。")
+        self._set_tags_display([], "可为所选图片一起添加标签。")
         self.note_input.clear()
         self._suppress_detail_auto_save = False
         self._refresh_feedback_buttons(None)
         self._set_detail_controls_enabled(False)
+        self.detail_add_tag_button.setEnabled(True)
         self.delete_source_button.setEnabled(True)
         if self.current_result_mode == "creative_node":
             self._set_tags_display([], "创作节点结果：使用下方按钮存入或移出当前节点。")
@@ -10617,7 +10596,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         else:
             self.score_label.setText("-" if image.score is None else f"{image.score:.4f}")
         self.match_reason_label.setText(self._match_reason_text(image))
-        self.favorite_checkbox.setChecked(image.is_favorite)
         tags = self._image_tags_cache.get(image.id)
         if tags is None:
             self._set_tags_display([], "标签载入中...")
@@ -10858,13 +10836,18 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             label = self._virtual_filter_label(virtual_filter)
             count = self.store.count_images_for_virtual_filter(virtual_filter)
             self.collection_detail_name_label.setText(label)
-            self.collection_detail_path_label.setText(f"聚类 / {label}")
+            self.collection_detail_path_label.setText(
+                label if virtual_filter == TEMPORARY_FAVORITES_FILTER else f"聚类 / {label}"
+            )
             self.collection_detail_count_label.setText(f"{count} 个")
-            self.collection_detail_import_dir_label.setText("-")
+            import_collection_id = self._selected_import_collection_id() if virtual_filter == TEMPORARY_FAVORITES_FILTER else None
+            self.collection_detail_import_dir_label.setText(
+                str(self._collection_import_directory(import_collection_id)) if import_collection_id is not None else "-"
+            )
             self.collection_detail_help_label.setText(
                 f"{self._virtual_filter_help(virtual_filter)}选择图片后，这里会切换为图片详情。"
             )
-            self.open_collection_import_dir_button.setEnabled(False)
+            self.open_collection_import_dir_button.setEnabled(import_collection_id is not None)
             self.ai_vision_detail_label.setText("-")
             self.match_reason_label.setText("-")
             return
@@ -11417,18 +11400,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                 self.selected_image = refreshed
         self.statusBar().showMessage("备注已自动保存")
 
-    def _save_current_favorite(self, checked: bool) -> None:
-        if self._suppress_detail_auto_save or self.selected_image is None:
-            return
-        image_id = self.selected_image.id
-        self.store.update_favorite(image_id, checked)
-        self._refresh_virtual_collection_counts()
-        self._refresh_current_results_for_filters()
-        refreshed = self.store.get_image(image_id)
-        if refreshed is not None:
-            self.selected_image = refreshed
-        self.statusBar().showMessage("收藏已自动保存")
-
     def _rename_selected_image_if_needed(self, image: ImageItem) -> ImageItem | None:
         desired = self.file_name_input.text().strip()
         if not desired or desired == image.file_name:
@@ -11491,7 +11462,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.statusBar().showMessage(f"已清除 {removed} 个标签关联")
 
     def _create_collection_from_button(self) -> None:
-        self._create_collection(parent_id=self._selected_collection_id())
+        self._create_collection(parent_id=self._selected_import_collection_id())
 
     def _create_collection(self, parent_id: int | None) -> None:
         text, ok = QInputDialog.getText(
@@ -11577,6 +11548,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         collection_id: int,
         image_ids: list[int],
     ) -> None:
+        if collection_id == self._temporary_import_collection_id():
+            self._edit_temporary_favorites(self.store.images_by_ids(image_ids))
+            return
         collection_name = self._collection_name(collection_id) or "文件夹"
         inserted = self.store.assign_images_to_collection(image_ids, collection_id)
         self._refresh_collections(select_collection_id=collection_id)
@@ -11625,7 +11599,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         )
 
     def _import_dropped_files_to_selected_collection(self, paths: list[str]) -> None:
-        collection_id = self._selected_collection_id()
+        collection_id = self._selected_import_collection_id()
         if collection_id is None:
             file_paths, folder_paths = self._split_local_import_paths(paths)
             if file_paths:
@@ -11649,7 +11623,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._import_dropped_files_to_collection(collection_id, paths)
 
     def _import_drop_payload_to_selected_collection(self, payload: dict[str, object]) -> None:
-        collection_id = self._selected_collection_id()
+        collection_id = self._selected_import_collection_id()
         raw_paths = payload.get("local_paths", [])
         if isinstance(raw_paths, list) and raw_paths:
             file_paths, folder_paths = self._split_local_import_paths([str(path) for path in raw_paths])
@@ -12096,7 +12070,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         return urls
 
     def _open_selected_collection_import_dir(self) -> None:
-        collection_id = self._selected_collection_id()
+        collection_id = self._selected_import_collection_id()
         if collection_id is None:
             self.statusBar().showMessage("请先选择具体文件夹")
             return
@@ -12405,40 +12379,33 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             f"已合并“{source_name}”到“{target_tag.tag_name}”，处理 {moved} 个关联"
         )
 
-    def _batch_set_favorite(self, is_favorite: bool) -> None:
-        images = self._selected_grid_images()
-        image_ids = [image.id for image in images]
-        if not image_ids:
-            self.statusBar().showMessage("没有选中图片")
-            return
-        if len(images) > 1 and not self._confirm_batch_operation(
-            "批量收藏",
-            "收藏选中图片" if is_favorite else "取消收藏选中图片",
-            images,
-        ):
-            return
-        count = self.store.update_favorites(image_ids, is_favorite)
-        self._refresh_current_results_for_filters()
-        action = "收藏" if is_favorite else "取消收藏"
-        self._record_operation_history(f"{action} {count} 张")
-        self.statusBar().showMessage(f"已{action} {count} 张")
-
     def _tag_panel_pick_tags(self) -> None:
         images = self._selected_grid_images()
         if not images:
             self.statusBar().showMessage("没有选中图片")
             return
-        dialog = TagPickerDialog(self.store.list_tags_with_counts(), parent=self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        tags = dialog.selected_tags()
-        if not tags:
-            self.statusBar().showMessage("没有选择标签")
-            return
-        inserted = self.store.add_tags_to_images([image.id for image in images], tags)
-        self._refresh_after_tag_assignment(images)
-        self._record_operation_history(f"选择标签 {tags} 到 {len(images)} 张，新增关联 {inserted}")
-        self.statusBar().showMessage(f"已添加 {inserted} 个标签关联")
+        image_ids = [image.id for image in images]
+        applied = {
+            name for name, count in self.store.tag_counts_for_images(image_ids).items()
+            if count == len(image_ids)
+        }
+        added: list[str] = []
+
+        def apply_tag(name: str) -> int:
+            count = self.store.add_tags_to_images(image_ids, [name])
+            if count:
+                added.append(name)
+                self._record_operation_history(f"添加标签「{name}」到 {count} 张")
+            return count
+
+        dialog = TagPickerDialog(
+            self.store.list_tags_with_counts(recent_first=True),
+            apply_tag=apply_tag, applied_tags=applied, parent=self,
+        )
+        dialog.exec()
+        if added:
+            self._refresh_after_tag_assignment(images)
+            self.statusBar().showMessage(f"已添加标签：{'、'.join(added)}", 6000)
 
     def _tag_panel_remove_selected_tag(self) -> None:
         images = self._selected_grid_images()
@@ -12483,10 +12450,17 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.statusBar().showMessage(f"已清除 {removed} 个标签关联")
 
     def _refresh_after_tag_assignment(self, previous_selection: list[ImageItem]) -> None:
+        uses_tags = (
+            self._selected_virtual_filter() == "untagged"
+            or bool(self._selected_tag_ids())
+            or (self.current_result_mode == "keyword" and bool(self.current_keyword_query))
+            or any(rule.kind in {"tag", "keyword"} for rule in (*self.search_filters, *self.result_exclusion_filters))
+        )
         self._clear_selection_detail_caches([image.id for image in previous_selection])
         self._refresh_tags()
         self._refresh_virtual_collection_counts()
-        self._refresh_current_results_for_filters()
+        if uses_tags:
+            self._refresh_current_results_for_filters()
         refreshed = self.grid_view.selected_images() or self.store.images_by_ids(
             [image.id for image in previous_selection]
         )
@@ -12560,35 +12534,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._record_operation_history(f"移除标签 {tag_name}：{removed} 个关联")
         self.statusBar().showMessage(f"已移除 {removed} 个标签关联：{tag_name}")
 
-    def _batch_add_tags(self) -> None:
-        images = self._selected_grid_images()
-        if not images:
-            self.statusBar().showMessage("没有选中图片")
-            return
-        text, ok = QInputDialog.getText(
-            self,
-            "批量添加标签",
-            "输入要追加的标签，用逗号或换行分隔：",
-        )
-        if not ok:
-            return
-        tags = self._parse_tag_input(text)
-        if not tags:
-            self.statusBar().showMessage("没有输入标签")
-            return
-        if not self._confirm_batch_operation(
-            "批量添加标签",
-            f"添加标签：{', '.join(tags)}",
-            images,
-        ):
-            return
-        inserted = self.store.add_tags_to_images([image.id for image in images], tags)
-        self._refresh_tags()
-        self._refresh_virtual_collection_counts()
-        self._refresh_current_results_for_filters()
-        self._record_operation_history(f"添加标签 {tags} 到 {len(images)} 张，新增关联 {inserted}")
-        self.statusBar().showMessage(f"已添加 {inserted} 个标签关联")
-
     def _batch_clear_tags(self) -> None:
         images = self._selected_grid_images()
         if not images:
@@ -12604,9 +12549,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         if answer != QMessageBox.StandardButton.Yes:
             return
         removed = self.store.clear_tags_for_images([image.id for image in images])
-        self._refresh_tags()
-        self._refresh_virtual_collection_counts()
-        self._refresh_current_results_for_filters()
+        self._refresh_after_tag_assignment(images)
         self._record_operation_history(f"清除 {len(images)} 张图片标签，移除关联 {removed}")
         self.statusBar().showMessage(f"已清除 {removed} 个标签关联")
 
@@ -12829,7 +12772,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self._refresh_removal_undo_action()
 
     def _refresh_removal_undo_action(self) -> None:
-        self.undo_removal_action.setEnabled(self._last_removal_undo is not None or self.store.count_trash() > 0)
+        self.undo_removal_action.setEnabled(
+            self._last_removal_undo is not None or self.store.count_trash(include_replacements=False) > 0
+        )
 
     def _show_recycle_issues(self, action: str, errors: list[str]) -> None:
         detail = "\n".join(errors[:6])
@@ -12847,6 +12792,48 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.statusBar().showMessage(f"已放回原处 {len(result.image_ids)} 项")
         if result.errors:
             self._show_recycle_issues("放回原处", result.errors)
+
+    def _restore_replaced_original(self, entry_id: int) -> None:
+        if not self._in_recycle_bin() or self._database_maintenance_active:
+            return
+        from eidory.core.image_upscale import digest
+
+        entry = self.recycle_bin.replacement_entry(entry_id)
+        image = self.store.get_image(entry['image_id']) if entry is not None else None
+        if image is None or image.is_missing:
+            self._show_recycle_issues('替换回原图', ['找不到图库中的当前版本。'])
+            return
+        try:
+            source = Path(image.file_path)
+            stat = self.recycle_bin._source_stat(source)
+            if (stat.st_size, stat.st_mtime_ns) != (image.file_size, image.modified_time_ns):
+                raise ValueError('当前文件已在外部变化，请刷新图库后重试。')
+            current_digest = digest(source)
+        except (OSError, ValueError) as error:
+            self._show_recycle_issues('替换回原图', [str(error)])
+            return
+        archived = json.loads(entry['image_json'])
+        answer = QMessageBox.question(
+            self, '替换回原图',
+            f'要用回收站里的原图（{archived["width"]} × {archived["height"]}）替换“{image.file_name}”的当前版本吗？\n\n'
+            f'{image.file_path}\n\n确认后，原图将放回此处并从回收站移除，当前版本将被覆盖。',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        def worker():
+            try:
+                restored = self.image_upscaler.replacements.restore_from_recycle(
+                    entry_id, image.id, image.file_path, current_digest
+                )
+            except Exception as error:
+                self.events.put(('replaced_original_restored', (None, str(error))))
+            else:
+                self.events.put(('replaced_original_restored', (restored, '')))
+
+        if not self._start_background_task(worker, name='restore-replaced-original'):
+            self.statusBar().showMessage('当前正在维护图库，请稍后再试。')
 
     def _purge_recycle_images(self, image_ids: list[int]) -> None:
         if not image_ids or not self._in_recycle_bin():
@@ -14095,6 +14082,13 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                 else:
                     self.image_upscaler.media_changed(image)
                     self.statusBar().showMessage('已恢复高清替换之前的原图。', 6000)
+            elif kind == 'replaced_original_restored':
+                image, error = payload
+                if error:
+                    self._show_recycle_issues('替换回原图', [error])
+                else:
+                    self.preview_ai.media_changed(image, status='原图已放回原处。')
+                    self.statusBar().showMessage('原图已放回原处。', 6000)
             elif kind == "path_remap_done":
                 self._handle_path_remap_done(payload)
             elif kind == "performance_done":
@@ -14440,6 +14434,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         collection_id: int | None,
         imported_image_ids: list[int],
     ) -> None:
+        if collection_id is not None and collection_id == self._temporary_import_collection_id():
+            self._show_temporary_favorites(reveal_image_id=next(iter(imported_image_ids), None))
+            return
         imported_images = self.store.images_by_ids(imported_image_ids)
         imported_id_set = {image.id for image in imported_images}
         remaining_images = [
@@ -14548,11 +14545,18 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._collection_image_counts_status_cache = None
         self._result_status_counts_cache = None
         self._image_collection_paths_cache.clear()
+        collections_with_counts = self.store.list_collections_with_counts()
+        storage_id = next((
+            collection.id for collection, _count in collections_with_counts
+            if collection.parent_id is None and collection.name == TEMPORARY_IMPORT_COLLECTION_NAME
+        ), None)
         current = select_collection_id
         current_virtual_filter = self.current_virtual_filter
         if current is not None:
-            current_virtual_filter = None
-            self.current_virtual_filter = None
+            current_virtual_filter = TEMPORARY_FAVORITES_FILTER if current == storage_id else None
+            self.current_virtual_filter = current_virtual_filter
+            if current_virtual_filter is not None:
+                current = None
         elif preserve_selection:
             current = self._selected_collection_id()
         expanded_ids = self._expanded_collection_ids(self.collection_tree)
@@ -14571,7 +14575,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         if current is None and current_virtual_filter is None:
             selected_item = all_item
 
-        collections_with_counts = self.store.list_collections_with_counts()
         children_by_parent: dict[int | None, list[tuple[object, int]]] = {}
         for collection, count in collections_with_counts:
             children_by_parent.setdefault(collection.parent_id, []).append((collection, count))
@@ -14583,7 +14586,10 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             depth: int,
             inherited_exclusion_id: int | None = None,
         ) -> None:
+            nonlocal selected_item
             for collection, count in children_by_parent.get(parent_id, []):
+                if collection.id == storage_id:
+                    continue
                 direct_excluded = collection.id in excluded_collection_ids
                 matched_exclusion_id = collection.id if direct_excluded else inherited_exclusion_id
                 item = self._make_collection_tree_item(
@@ -14600,12 +14606,10 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                     parent_item.addChild(item)
                 item.setExpanded(collection.id in expanded_ids)
                 if current == collection.id:
-                    nonlocal_selected[0] = item
+                    selected_item = item
                 add_children(item, collection.id, depth + 1, matched_exclusion_id)
 
-        nonlocal_selected: list[QTreeWidgetItem | None] = [selected_item]
         add_children(None, None, 0)
-        selected_item = nonlocal_selected[0]
 
         counts = self.store.virtual_image_filter_counts()
         uncategorized_item = self._make_virtual_collection_tree_item(
@@ -14615,6 +14619,15 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.collection_tree.addTopLevelItem(uncategorized_item)
         if current_virtual_filter == "uncategorized":
             selected_item = uncategorized_item
+        self._temporary_favorites_item = self._make_virtual_collection_tree_item(TEMPORARY_FAVORITES_FILTER, 0)
+        self._temporary_favorites_item.setData(0, Qt.ItemDataRole.UserRole, storage_id)
+        self._temporary_favorites_item.setData(0, Qt.ItemDataRole.UserRole + 1, "暂时收藏")
+        self.collection_tree.addTopLevelItem(self._temporary_favorites_item)
+        if storage_id is not None:
+            add_children(self._temporary_favorites_item, storage_id, 1)
+            self._temporary_favorites_item.setExpanded(storage_id in expanded_ids)
+        if current_virtual_filter == TEMPORARY_FAVORITES_FILTER:
+            selected_item = self._temporary_favorites_item
         trash_item = self._make_virtual_collection_tree_item(RECYCLE_BIN_KEY, self.store.count_trash())
         self.collection_tree.addTopLevelItem(trash_item)
         if self._in_recycle_bin() and select_collection_id is None:
@@ -14680,11 +14693,13 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             return
         previous = self.collection_tree.blockSignals(True)
         try:
+            self._refresh_temporary_favorites_count()
             for index in range(self.collection_tree.topLevelItemCount()):
                 item = self.collection_tree.topLevelItem(index)
                 virtual_filter = item.data(0, COLLECTION_VIRTUAL_FILTER_ROLE)
                 if virtual_filter and virtual_filter != RECYCLE_BIN_KEY:
-                    item.setText(1, str(counts.get(str(virtual_filter), 0)))
+                    if virtual_filter != TEMPORARY_FAVORITES_FILTER:
+                        item.setText(1, str(counts.get(str(virtual_filter), 0)))
                     if self.current_virtual_filter == str(virtual_filter):
                         self.collection_tree.setCurrentItem(item)
                     elif self.collection_tree.currentItem() is item:
@@ -14692,6 +14707,12 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                         self.collection_tree.setCurrentItem(None)
         finally:
             self.collection_tree.blockSignals(previous)
+
+    def _refresh_temporary_favorites_count(self) -> None:
+        if not hasattr(self, "_temporary_favorites_item"):
+            return
+        count = self.store.count_images_for_virtual_filter(TEMPORARY_FAVORITES_FILTER)
+        self._temporary_favorites_item.setText(1, str(count))
 
     def _refresh_tag_virtual_filter_entry(self, counts: Mapping[str, int]) -> None:
         if not hasattr(self, "tag_list"):
@@ -17722,8 +17743,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self._refresh_file_watcher()
 
     def _select_project_board_drop_collection(self, source_label: str) -> int | None:
-        self._ensure_temporary_import_collection()
-        default_collection_id = self._temporary_import_collection_id() or self._selected_collection_id()
+        storage_id = self._ensure_temporary_import_collection()
+        default_collection_id = storage_id or self._selected_collection_id()
         rows = self.store.list_collections_with_counts()
         if not rows:
             self.statusBar().showMessage("还没有可导入的 Eidory 文件夹")
@@ -17754,7 +17775,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             nonlocal selected_item
             for collection_id in children_by_parent.get(parent_id, []):
                 collection = collection_by_id[collection_id]
-                item = QTreeWidgetItem([collection.name, str(counts.get(collection_id, 0))])
+                name = "暂时收藏" if collection_id == storage_id else collection.name
+                item = QTreeWidgetItem([name, str(counts.get(collection_id, 0))])
                 item.setData(0, Qt.ItemDataRole.UserRole, collection.id)
                 if parent_item is None:
                     tree.addTopLevelItem(item)
@@ -18043,14 +18065,13 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         if not hasattr(self, "temp_project_list"):
             return
         semantic_projects = self.store.list_temporary_projects(kind="semantic")
-        quick_projects = self.store.list_temporary_projects(kind="quick")
         search_projects = self.store.list_temporary_projects(kind="search")
         creative_projects = self.store.list_creative_projects()
         current_item = self.temp_project_list.currentItem()
         if select_kind is None and current_item is not None:
             current_kind = current_item.data(PROJECT_LIST_KIND_ROLE)
             current_id = current_item.data(PROJECT_LIST_ID_ROLE)
-            if current_kind in {"temporary", "quick", "search", "creative"} and current_id is not None:
+            if current_kind in PROJECT_LIST_PROJECT_KINDS and current_id is not None:
                 select_kind = str(current_kind)
                 select_id = int(current_id)
         selected_item: QListWidgetItem | None = None
@@ -18132,9 +18153,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         add_section("语义探针项目", "temporary")
         if section_expanded("temporary"):
             add_temporary_items(semantic_projects, kind_role="temporary", tooltip_label="语义探针项目")
-        add_section("暂时收藏", "quick")
-        if section_expanded("quick"):
-            add_temporary_items(quick_projects, kind_role="quick", tooltip_label="暂时收藏")
         add_section("搜索结果集", "search")
         if section_expanded("search"):
             add_temporary_items(search_projects, kind_role="search", tooltip_label="搜索结果集")
@@ -18188,7 +18206,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             changed = self.store.reorder_creative_projects(creative_order) or changed
         temporary_kind_map = {
             "temporary": "semantic",
-            "quick": "quick",
             "search": "search",
         }
         for ui_kind, store_kind in temporary_kind_map.items():
@@ -18258,6 +18275,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         if project is None:
             self._refresh_temporary_projects()
             self.statusBar().showMessage("该项目已不存在")
+            return
+        if project.kind == "quick":
+            self._show_temporary_favorites()
             return
         if self.current_creative_project_id is not None:
             self._load_creative_project(None)
@@ -18350,6 +18370,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         if project.kind == "search":
             self._load_temporary_project(project_id)
             return
+        if project.kind == "quick":
+            self._show_temporary_favorites()
+            return
         label = self._temporary_project_label(project)
         self._save_current_board_layout_if_needed()
         self._load_temporary_project(project_id, update_grid=False)
@@ -18394,16 +18417,12 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         if item is None:
             menu = QMenu(self)
             clear_semantic_action = menu.addAction("清空语义探针项目")
-            clear_quick_action = menu.addAction("清空暂时收藏")
             clear_search_action = menu.addAction("清空搜索结果集")
             clear_semantic_action.setEnabled(bool(self.store.list_temporary_projects(kind="semantic")))
-            clear_quick_action.setEnabled(bool(self.store.list_temporary_projects(kind="quick")))
             clear_search_action.setEnabled(bool(self.store.list_temporary_projects(kind="search")))
             action = menu.exec(self.temp_project_list.viewport().mapToGlobal(position))
             if action == clear_semantic_action:
                 self._clear_all_temporary_projects(kind="semantic")
-            elif action == clear_quick_action:
-                self._clear_all_temporary_projects(kind="quick")
             elif action == clear_search_action:
                 self._clear_all_temporary_projects(kind="search")
             return
@@ -18933,10 +18952,15 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
 
     def _selected_collection_id(self) -> int | None:
         item = self.collection_tree.currentItem()
-        if item is None:
+        if item is None or item.data(0, COLLECTION_VIRTUAL_FILTER_ROLE):
             return None
         collection_id = item.data(0, Qt.ItemDataRole.UserRole)
         return int(collection_id) if collection_id is not None else None
+
+    def _selected_import_collection_id(self) -> int | None:
+        if self._selected_virtual_filter() == TEMPORARY_FAVORITES_FILTER:
+            return self._temporary_import_collection_id()
+        return self._selected_collection_id()
 
     def _selected_virtual_filter(self) -> str | None:
         valid_filters = {key for key, _label, _help_text in VIRTUAL_COLLECTION_FILTERS}
@@ -18992,6 +19016,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
 
     def _collection_path_text(self, collection_id: int) -> str:
         parts = self._collection_path_parts(collection_id)
+        if parts and parts[0] == TEMPORARY_IMPORT_COLLECTION_NAME:
+            parts[0] = "暂时收藏"
         return " / ".join(parts) if parts else "-"
 
     def _collection_import_directory(self, collection_id: int) -> Path:
@@ -19350,6 +19376,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
     def _collection_name(self, collection_id: int) -> str | None:
         for collection in self.store.list_collections():
             if collection.id == collection_id:
+                if collection.parent_id is None and collection.name == TEMPORARY_IMPORT_COLLECTION_NAME:
+                    return "暂时收藏"
                 return collection.name
         return None
 
@@ -19365,7 +19393,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                 return cached
             collection = by_id[collection_id]
             if collection.parent_id is None or collection.parent_id not in by_id:
-                path = collection.name
+                path = "暂时收藏" if collection.name == TEMPORARY_IMPORT_COLLECTION_NAME else collection.name
             else:
                 path = f"{path_for(collection.parent_id)} / {collection.name}"
             path_cache[collection_id] = path
@@ -19374,6 +19402,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         return [
             (f"{path_for(collection.id)} ({count_by_id[collection.id]})", collection.id)
             for collection, _count in collections_with_counts
+            if collection.parent_id is not None or collection.name != TEMPORARY_IMPORT_COLLECTION_NAME
         ]
 
     def _selected_status_filter(self) -> str | None:
@@ -19453,6 +19482,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             ],
             "sort_key": self.current_sort_key,
             "sort_order": "desc" if self.current_sort_desc else "asc",
+            "result_toolbar_sort": self.workflow_upgrade._toolbar_sort_requested,
             "score_threshold": self.score_threshold_slider.value(),
         }
 
@@ -19501,6 +19531,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.semantic_search_revision += 1
         self.search_button.setEnabled(True)
         try:
+            self._clear_manual_result_order()
             self._clear_result_management_state()
             self.filter_workflow.scope = dict(restored_scope)
             self._apply_collection_from_payload(
@@ -19548,6 +19579,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self._applying_view_payload = False
         self.current_sort_key = str(self.sort_combo.currentData() or "default")
         self.current_sort_desc = self.sort_order_combo.currentData() != "asc"
+        self.workflow_upgrade._toolbar_sort_requested = bool(payload.get("result_toolbar_sort", False))
         self.score_threshold_label.setText(
             self._format_score_threshold_label(self.score_threshold_slider.value())
         )
@@ -19559,10 +19591,12 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.store.set_setting("ui.score_threshold", str(self.score_threshold_slider.value()))
         self._sync_legacy_search_state_from_filters()
         self._refresh_filter_chain_ui()
-        if self.search_filters or self.result_exclusion_filters or self.result_excluded_image_ids or self.result_excluded_collection_ids or self.filter_workflow.base_context() is not None or self.current_chain_base_image_ids is not None:
+        if search_return is not None and search_return.loaded_count:
+            self._reload_images(search_return=search_return)
+        elif self.search_filters or self.result_exclusion_filters or self.result_excluded_image_ids or self.result_excluded_collection_ids or self.filter_workflow.base_context() is not None or self.current_chain_base_image_ids is not None:
             self._execute_search_chain(operation_mode="recompute", search_return=search_return)
         else:
-            self._reload_images()
+            self._reload_images(search_return=search_return)
 
     def _apply_folder_from_payload(self, raw_prefix: object) -> None:
         prefix = str(raw_prefix) if raw_prefix else None
@@ -19678,8 +19712,15 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         return " / ".join(parts) if parts else "新视图"
 
     def _on_sort_changed(self) -> None:
+        key = str(self.sort_combo.currentData() or "default")
+        if key == "manual":
+            return
+        if key == "relevance":
+            self.workflow_upgrade.request_recommendation_sort()
+            self.workflow_upgrade.display_results()
+            return
         self._clear_manual_result_order()
-        self.current_sort_key = str(self.sort_combo.currentData() or "default")
+        self.current_sort_key = key
         self.current_sort_desc = self.sort_order_combo.currentData() != "asc"
         self.store.set_setting("ui.sort_key", self.current_sort_key)
         self.store.set_setting("ui.sort_order", "desc" if self.current_sort_desc else "asc")

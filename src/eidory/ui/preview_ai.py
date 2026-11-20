@@ -11,14 +11,14 @@ from weakref import ref
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QTimer, Signal, QSignalBlocker
 from PySide6.QtGui import QColor, QImage, QPainter, QShortcut, QKeySequence
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QGroupBox,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QGridLayout, QGroupBox,
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSlider, QSpinBox,
     QSplitter, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from eidory.core.comfy_reference import ACTIVE_STATES, STATE_LABELS, connection_message
 from eidory.core.edit_tone import tone_options, TonePreview
 from eidory.core.image_loader import open_local_image, srgb_pixels
-from eidory.core.image_upscale import ImageReplacement, digest
+from eidory.core.image_upscale import digest
 from eidory.core.media_types import is_supported_image
 from eidory.core.preview_ai import MAX_CREATION_REFERENCES, PreviewAIJobs, raster_mask, reference_crop
 from eidory.ui.creation_references import CreationReferences
@@ -26,9 +26,10 @@ from eidory.ui.image_upscale import WipeComparison
 from eidory.ui.wrapping_layout import WrappingLayout
 from eidory.ui.tone_preview import LatestTonePreview
 
-LABELS = dict(STATE_LABELS, applied='已替换原图，可恢复', restored='已恢复原图',
+LABELS = dict(STATE_LABELS, applied='已替换，原图已移入回收站', restored='此前已恢复原图',
               waiting='等待处理', board='已加入看板 · 待归档')
 DEFAULT_EDIT_PROMPT = '去掉涂选区域的文字，补全原来的背景。'
+DEFAULT_WHOLE_EDIT_PROMPT = '去掉图片中的文字，补全原来的背景。'
 
 
 def read_image(path):
@@ -242,7 +243,7 @@ class PreviewAIPanel(QDialog):
         form.addWidget(title)
         self.prompt = QPlainTextEdit()
         self.prompt.setAccessibleName(title.text())
-        self.prompt.setPlaceholderText(DEFAULT_EDIT_PROMPT if mode == 'edit' else '描述主体、环境、构图、光线和画面风格。')
+        self.prompt.setPlaceholderText(DEFAULT_WHOLE_EDIT_PROMPT if mode == 'edit' else '描述主体、环境、构图、光线和画面风格。')
         self.prompt.setMinimumHeight(140)
         form.addWidget(self.prompt, 1)
         self.canvas = MaskCanvas()
@@ -257,30 +258,37 @@ class PreviewAIPanel(QDialog):
             result_layout.setContentsMargins(0, 0, 0, 0)
             result_layout.addWidget(self.comparison, 1)
             self.comparison.setMinimumHeight(200)
-            self.tone_group = QGroupBox('结果明度 / 纯度 · 仅调整涂选区域，不重跑 AI')
-            tone_form = QFormLayout(self.tone_group)
-            tone_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-            tone_form.setVerticalSpacing(4)
-            tone_form.setContentsMargins(8, 6, 8, 6)
+            self.tone_group = QGroupBox('结果色调 · 涂选区域')
+            tone_grid = QGridLayout(self.tone_group)
+            tone_grid.setVerticalSpacing(4)
+            tone_grid.setContentsMargins(8, 6, 8, 6)
+            tone_grid.setColumnStretch(1, 1)
+            tone_grid.setColumnMinimumWidth(3, 16)
+            tone_grid.setColumnStretch(5, 1)
             self.tone_match = QCheckBox('自动匹配原图亮度')
             self.tone_match.toggled.connect(self.tone_changed)
+            tone_grid.addWidget(self.tone_match, 0, 0, 1, 3)
             self.tone_sliders, self.tone_spins = {}, {}
-            for key, label, low, high, value in [('strength', '匹配强度', 0, 100, 100),
-                    ('lightness', '明度', -50, 50, 0), ('saturation', '纯度（饱和度）', 0, 200, 100)]:
-                row = QWidget()
-                row_layout = QHBoxLayout(row)
-                row_layout.setContentsMargins(0, 0, 0, 0)
+            defaults = tone_options()
+            controls = [('strength', '匹配强度', 0, 100), ('lightness', '明度', -50, 50),
+                        ('contrast', '对比度', 0, 200), ('saturation', '饱和度', 0, 200),
+                        ('hue', '色相', -180, 180)]
+            for index, (key, label, low, high) in enumerate(controls, start=1):
+                row, side = divmod(index, 2)
+                column = side * 4
                 slider = QSlider(Qt.Orientation.Horizontal)
-                slider.setMinimumWidth(160)
+                slider.setMinimumWidth(96)
                 spin = QSpinBox()
                 slider.setRange(low, high)
                 spin.setRange(low, high)
-                slider.setValue(value)
+                slider.setValue(defaults[key])
                 slider.setTracking(True)
                 slider.sliderPressed.connect(self.tone_drag_started)
                 slider.sliderReleased.connect(self.tone_drag_finished)
-                spin.setValue(value)
-                if key != 'lightness':
+                spin.setValue(defaults[key])
+                if key == 'hue':
+                    spin.setSuffix('°')
+                elif key in ('strength', 'contrast', 'saturation'):
                     spin.setSuffix('%')
                 spin.setMinimumWidth(78)
                 slider.setAccessibleName(label)
@@ -288,32 +296,36 @@ class PreviewAIPanel(QDialog):
                 slider.valueChanged.connect(spin.setValue)
                 spin.valueChanged.connect(slider.setValue)
                 spin.valueChanged.connect(self.tone_changed)
-                if key == 'strength':
-                    row_layout.addWidget(QLabel('强度'))
-                row_layout.addWidget(slider, 1)
-                row_layout.addWidget(spin)
+                tone_grid.addWidget(QLabel(label), row, column)
+                tone_grid.addWidget(slider, row, column + 1)
+                tone_grid.addWidget(spin, row, column + 2)
                 self.tone_sliders[key], self.tone_spins[key] = slider, spin
-                tone_form.addRow(self.tone_match if key == 'strength' else label, row)
             self.tone_match.setToolTip('从未涂选背景估计明度偏差；不会把修改后的物体颜色强制匹配回原图。')
             self.tone_sliders['lightness'].setToolTip('0 不额外调整；向右变亮，向左变暗。')
+            contrast_hint = '100% 保留原始对比度。向右拉开深浅差距，向左缩小深浅差距。'
+            self.tone_sliders['contrast'].setToolTip(contrast_hint)
+            self.tone_spins['contrast'].setToolTip(contrast_hint)
             self.tone_sliders['saturation'].setToolTip('100% 保留原始纯度，0% 去色；不会改动未涂选区域。')
+            hue_hint = '0° 保留 AI 原始色相。向左或向右转动色相，也可输入角度微调。'
+            self.tone_sliders['hue'].setToolTip(hue_hint)
+            self.tone_spins['hue'].setToolTip(hue_hint)
             tone_actions = QHBoxLayout()
             self.tone_reset = QPushButton('还原 AI 原始色调')
             self.tone_reset.clicked.connect(self.reset_tone)
-            self.tone_reset.setToolTip('关闭自动匹配，明度归零、纯度恢复 100%；不丢弃 AI 编辑内容。')
+            self.tone_reset.setToolTip('关闭自动匹配，明度和色相归零，对比度和纯度恢复 100%，保留 AI 编辑内容。')
             self.tone_apply = QPushButton('应用调整')
             self.tone_apply.clicked.connect(lambda: self.c.adjust_tone(self))
             tone_actions.addWidget(self.tone_reset)
             tone_actions.addWidget(self.tone_apply)
-            tone_form.addRow(tone_actions)
+            tone_grid.addLayout(tone_actions, 3, 0, 1, 7)
             self.tone_info = QLabel()
             self.tone_info.setWordWrap(True)
             self.tone_info.setTextFormat(Qt.TextFormat.PlainText)
             self.tone_info.setMaximumHeight(36)
-            tone_form.addRow(self.tone_info)
+            tone_grid.addWidget(self.tone_info, 4, 0, 1, 7)
             result_layout.addWidget(self.tone_group)
             self.tabs.addTab(result_page, '结果对比')
-            hint = QLabel('红色区域允许修改；未涂选区域保留原图。\n滚轮缩放 · 按住空格拖动图片')
+            hint = QLabel('空蒙版编辑整张图。涂选后只修改红色区域。\n滚轮缩放 · 按住空格拖动图片')
             hint.setWordWrap(True)
             form.addWidget(hint)
             tools = QHBoxLayout()
@@ -435,9 +447,6 @@ class PreviewAIPanel(QDialog):
         self.save.clicked.connect(controller.adopt)
         self.discard = QPushButton('放弃结果')
         self.discard.clicked.connect(controller.discard)
-        self.restore = QPushButton('恢复替换前原图')
-        self.restore.setVisible(mode == 'edit')
-        self.restore.clicked.connect(controller.restore)
         from eidory.ui.review_actions import describe_review_actions
         describe_review_actions(self.save, self.replace, self.discard, copy_is_generated=mode != 'edit')
         if mode == 'reference':
@@ -445,7 +454,7 @@ class PreviewAIPanel(QDialog):
             self.reuse = QPushButton('复用参考图')
             self.reuse.clicked.connect(self.reuse_references)
             footer.addWidget(self.reuse)
-        for button in (self.save, self.replace, self.discard, self.restore):
+        for button in (self.save, self.replace, self.discard):
             footer.addWidget(button)
         root.addLayout(footer)
         self.progress = QProgressBar()
@@ -456,7 +465,7 @@ class PreviewAIPanel(QDialog):
         self.progress.setSizePolicy(progress_policy)
         root.addWidget(self.progress)
         self.status = QLabel({
-            'edit': '涂选区域后按回车开始编辑。留空时使用默认去字指令。',
+            'edit': '按回车开始编辑。要求留空时使用默认去字指令。',
             'generate': '填写画面描述。参考素材可选，生成结果可保存到图库。',
             'reference': '填写新画面描述，按需要标明每张参考图的用途。',
         }[mode])
@@ -522,7 +531,15 @@ class PreviewAIPanel(QDialog):
     def mask_changed(self):
         self.undo.setEnabled(bool(self.canvas.strokes))
         self.redo.setEnabled(bool(self.canvas.redo_strokes))
+        self.sync_edit_scope()
         self.queue_draft()
+
+    def default_edit_prompt(self):
+        return DEFAULT_EDIT_PROMPT if self.canvas.strokes else DEFAULT_WHOLE_EDIT_PROMPT
+
+    def sync_edit_scope(self):
+        self.prompt.setPlaceholderText(self.default_edit_prompt())
+        self.feather.setEnabled(bool(self.canvas.strokes))
 
     def draft_path(self):
         if self.mode == 'reference' and self.reference_draft_key:
@@ -683,7 +700,6 @@ class PreviewAIPanel(QDialog):
         self.replace.setEnabled(ready and not busy and not unsettled and self.mode=='edit')
         self.discard.setEnabled(bool(job and job['state'] in {'ready', 'discarded'}) and not busy and not unsettled)
         self.discard.setText('撤销放弃' if job and job['state']=='discarded' else '放弃结果')
-        self.restore.setEnabled(bool(self.image_id and self.c.replacements.latest(self.image_id)) and not busy and not unsettled)
         self.progress.setVisible(bool(active or busy))
         if self.mode == 'generate':
             paused = bool(job and job['state'] == 'paused')
@@ -711,7 +727,11 @@ class PreviewAIPanel(QDialog):
         if self.mode=='edit':
             self.undo.setEnabled(bool(self.canvas.strokes))
             self.redo.setEnabled(bool(self.canvas.redo_strokes))
+            self.sync_edit_scope()
             self.sync_tone(job)
+            whole_image = bool(job and job.get('whole_image'))
+            self.tone_group.setTitle('结果色调 · 整张图' if whole_image else '结果色调 · 涂选区域')
+            self.tone_match.setEnabled(not whole_image)
             self.tone_sliders['strength'].setEnabled(self.tone_match.isChecked())
             self.tone_spins['strength'].setEnabled(self.tone_match.isChecked())
             raw_available = bool(job and job.get('file_path') and Path(job['file_path']).with_suffix('.raw.png').is_file())
@@ -744,7 +764,10 @@ class PreviewAIPanel(QDialog):
             self.tone_sliders[key].setValue(options[key])
         del blockers
         report = job.get('tone_report') or {}
-        message = report.get('reason') or (f"自动匹配明度补偿 {report.get('offset', 0)*options['strength']/100:+.1f}" if options['match'] else '保留 AI 原始明度，可手动微调。')
+        if job.get('whole_image'):
+            message = '整图编辑可手动微调色调。'
+        else:
+            message = report.get('reason') or (f"自动匹配明度补偿 {report.get('offset', 0)*options['strength']/100:+.1f}" if options['match'] else '可手动微调色调。')
         self.tone_info.setText('正在应用最新调整…' if job.get('tone_pending') else message)
 
     def tone_changed(self, *_):
@@ -752,7 +775,7 @@ class PreviewAIPanel(QDialog):
             return
         self.tone_dirty = True
         # This hot path performs no SQL, file reads or full-resolution work.
-        for button in (self.save, self.replace, self.discard, self.restore, self.start, self.history):
+        for button in (self.save, self.replace, self.discard, self.start, self.history):
             button.setEnabled(False)
         self.tone_apply.setEnabled(True)
         self.tone_sliders['strength'].setEnabled(self.tone_match.isChecked())
@@ -777,7 +800,9 @@ class PreviewAIPanel(QDialog):
         widgets = [self.tone_match, *self.tone_spins.values(), *self.tone_sliders.values()]
         blockers = [QSignalBlocker(widget) for widget in widgets]
         self.tone_match.setChecked(False)
-        for key, value in [('strength', 100), ('lightness', 0), ('saturation', 100)]:
+        defaults = tone_options()
+        for key in self.tone_spins:
+            value = defaults[key]
             self.tone_spins[key].setValue(value)
             self.tone_sliders[key].setValue(value)
         del blockers
@@ -801,7 +826,6 @@ class PreviewAI(QObject):
         self._window = ref(window)
         self.repo = PreviewAIJobs(window.store, window.paths)
         self.reference_queue_paused = any(j['state'] == 'waiting' for j in self.repo.all(mode='reference'))
-        self.replacements = ImageReplacement(window.store, window.paths)
         self.panel, self.working = None, False
         self.board_write_pending = False
         self.board_exit_prompt_active = False
@@ -1012,8 +1036,11 @@ class PreviewAI(QObject):
             return
         panel.load_key = key
         current = panel.image.file_path if panel.image and panel.mode=='edit' else None
-        source = (job.get('input_path') if job and panel.mode=='edit' else None) or current
-        result = job.get('file_path') if job and job['state'] in {'ready','applied','adopted','restored','board'} else None
+        source = (job.get('input_path') if job and panel.mode=='edit' and job['state'] != 'applied' else None) or current
+        if job and job['state'] == 'applied' and job.get('applied_result_path') and panel.mode == 'edit':
+            result = job['applied_result_path']
+        else:
+            result = job.get('file_path') if job and job['state'] in {'ready','applied','adopted','restored','board'} else None
         cached = panel.tone_cache if panel.tone_cache_job == panel.job_id else None
         prepare = bool(job and job['mode']=='edit' and job['state']=='ready' and job.get('composited')
                        and Path(job['file_path']).with_suffix('.raw.png').is_file())
@@ -1059,12 +1086,7 @@ class PreviewAI(QObject):
             return
         prompt, mode, image_id = panel.prompt.toPlainText(), panel.mode, panel.image_id
         if mode == 'edit':
-            if not panel.canvas.strokes:
-                panel.status.setText('请先在图片上涂选要修改的区域。')
-                panel.tabs.setCurrentWidget(panel.canvas)
-                panel.canvas.setFocus()
-                return
-            prompt = prompt.strip() or DEFAULT_EDIT_PROMPT
+            prompt = prompt.strip() or panel.default_edit_prompt()
         url = self.w.store.get_setting('comfy.url', 'http://127.0.0.1:8188')
         if mode == 'reference':
             board = panel.board or (self.repo.resolve_board(selected) if selected else None)
@@ -1222,12 +1244,7 @@ class PreviewAI(QObject):
         if job:
             self.run(lambda: self.repo.replace(job['id']), self.media_changed)
 
-    def restore(self):
-        image_id = self.panel.image_id if self.panel else None
-        if image_id:
-            self.run(lambda: self.replacements.restore(image_id), self.media_changed)
-
-    def media_changed(self, image):
+    def media_changed(self, image, *, status='图片已更新。原图已移入回收站。'):
         self.w.vector_index.invalidate()
         self.w.image_upscaler.media_changed(image)
         self.w._refresh_embedding_stats()
@@ -1236,7 +1253,7 @@ class PreviewAI(QObject):
                 self.panel.image = image
                 self.panel.canvas.clear()
                 self.panel.load_key = None
-            self.panel.status.setText('图片已更新。手动标签和项目关联保留；恢复原图可还原原文件与索引。')
+            self.panel.status.setText(status)
         self.refresh()
 
     def adopt(self):
@@ -1270,10 +1287,9 @@ class PreviewAI(QObject):
                 title = self.w._creative_node_path_text(node.id)
                 label = f'创作节点 · {title}  (#{node.id})'
                 boards[label] = dict(kind='creative', project_id=project.id, node_id=node.id)
-        for project in self.w.store.list_temporary_projects():
-            if project.kind != 'search':
-                boards[f'{self.w._temporary_project_label(project)} · {project.name}  (#{project.id})'] = (
-                    dict(kind='temporary', project_id=project.id))
+        for project in self.w.store.list_temporary_projects(kind='semantic'):
+            boards[f'{self.w._temporary_project_label(project)} · {project.name}  (#{project.id})'] = (
+                dict(kind='temporary', project_id=project.id))
         if not boards:
             QMessageBox.information(parent, '选择保存看板', '请先新建一个项目看板，再加入这张图片。')
             return None
@@ -1317,7 +1333,7 @@ class PreviewAI(QObject):
             names = dict.fromkeys(item['board_title'] for item in pending if item['board_title'])
             if names:
                 dialog.setDetailedText('\n'.join(names))
-            temporary = dialog.addButton('存到临时文件夹', QMessageBox.ButtonRole.AcceptRole)
+            temporary = dialog.addButton('存到暂时收藏', QMessageBox.ButtonRole.AcceptRole)
             choose = dialog.addButton('选择其他文件夹…', QMessageBox.ButtonRole.ActionRole)
             keep = dialog.addButton('保留在看板并退出', QMessageBox.ButtonRole.DestructiveRole)
             cancel = dialog.addButton('取消退出', QMessageBox.ButtonRole.RejectRole)
@@ -1331,7 +1347,7 @@ class PreviewAI(QObject):
             if clicked is temporary:
                 collection_id = self.w._ensure_temporary_import_collection()
                 if collection_id is None:
-                    raise ValueError('无法创建图库中的临时文件夹。')
+                    raise ValueError('无法创建暂时收藏的保存位置。')
                 directory = self.w._collection_import_directory(collection_id)
             elif clicked is choose:
                 directory = QFileDialog.getExistingDirectory(self.w, '选择看板图片归档文件夹', str(Path.home()/'Pictures'))

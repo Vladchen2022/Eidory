@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import replace
 from collections.abc import Sequence
 from math import ceil, isfinite
+from pathlib import Path
+from unicodedata import normalize
 
 import numpy as np
 
@@ -133,18 +135,36 @@ def same_filter_criteria(first: FilterPlan | None, second: FilterPlan) -> bool:
     return first is not None and criteria(first) == criteria(second)
 
 
+def joint_semantic_query(group: FilterGroup, quick_include: SearchFilter | None = None) -> str | None:
+    if group.match_mode != 'all':
+        return None
+    conditions = (*group.filters, quick_include)
+    terms = {str(f.value).strip() for f in conditions if f is not None and f.kind == 'semantic'} - {''}
+    if len(terms) < 2:
+        return None
+    return '同一画面中同时出现' + '和'.join(sorted(terms, key=lambda term: (len(term), term)))
+
+
 def matching_plan_ids(plan, matches, base_ids):
+    """Only the independent condition memberships decide which images qualify."""
     includes = [group for group in plan.include if group.filters]
-    positive = set().union(*(matching_group_ids(g, matches) for g in includes)) if includes else set(base_ids)
+    positive = set() if includes else set(base_ids)
+    all_keep = set()
+    for group in includes:
+        ids = matching_group_ids(group, matches)
+        positive.update(ids)
+        if group.match_mode == 'all':
+            all_keep.update(ids)
     if plan.quick_include:
         positive &= matches[plan.quick_include]
-    excluded = set().union(*(matching_group_ids(g, matches) for g in plan.exclude))
+        all_keep &= matches[plan.quick_include]
+    excluded = set().union(*(matching_group_ids(group, matches) for group in plan.exclude))
     if plan.quick_exclude:
         excluded |= matches[plan.quick_exclude]
-    return positive, excluded & positive
+    return positive, excluded & positive, frozenset(all_keep)
 
 
-def evaluate_plan_matches(plan, raw_matches, matches, base_ids, reference):
+def evaluate_plan_matches(plan, raw_matches, matches, base_ids, reference, joint_scores=None):
     if not plan.reference:
         return (*matching_plan_ids(plan, matches, base_ids), {})
     # Every editable rule shares the unfiltered candidate set, so OR groups
@@ -158,6 +178,27 @@ def evaluate_plan_matches(plan, raw_matches, matches, base_ids, reference):
         refined[condition] = tuple(selected)
     refined_ids = {condition: {im.id for im in hits} for condition, hits in refined.items()}
     return (*matching_plan_ids(plan, refined_ids, candidates), refined)
+
+
+def _exact_name_matches(images, conditions):
+    def name_key(value):
+        return normalize('NFC', value.casefold())
+
+    terms = {name_key(str(condition.value).strip()) for condition in conditions if condition.kind == 'semantic'}
+    if not terms:
+        return ()
+    matches = []
+    for image in images:
+        name = name_key(image.file_name)
+        if name in terms or Path(name).stem in terms:
+            matches.append(image)
+    return tuple(sorted(matches, key=lambda im: (name_key(im.file_name), name_key(im.file_path), im.id)))
+
+
+def _condition_match_counts(matches, reference, refined):
+    counts = {condition: len(hits) for condition, hits in reference.items()}
+    counts.update({condition: len(hits) for condition, hits in (refined or matches).items()})
+    return counts
 
 
 def rethreshold_result(result: SearchChainResult, plan: FilterPlan) -> SearchChainResult:
@@ -175,11 +216,12 @@ def rethreshold_result(result: SearchChainResult, plan: FilterPlan) -> SearchCha
             raise ValueError("Changing keyword strength requires a new candidate search")
         reference_raw = dict(zip(plan.reference, reference_raw.values()))
         reference = _reference_matches(plan, reference_raw)
-    positive_ids, excluded_ids, refined = evaluate_plan_matches(
+    positive_ids, excluded_ids, all_keep_ids, refined = evaluate_plan_matches(
         plan, raw_matches, matches, {im.id for im in result.ranked_scope_images}, reference)
     updated = replace(result, images=[im for im in result.ranked_scope_images if im.id in positive_ids],
                    excluded_image_ids=frozenset(excluded_ids), filter_matches={**reference_raw, **raw_matches}, evaluated_plan=plan,
-                   reference_matches=reference, refinement_matches=refined, reference_raw_matches=reference_raw)
+                   reference_matches=reference, refinement_matches=refined, reference_raw_matches=reference_raw,
+                   all_keep_image_ids=all_keep_ids, condition_match_counts=_condition_match_counts(matches, reference, refined))
     return replace(updated, images=rank_phrase_results(updated.images, updated)) if reference else updated
 
 
@@ -292,13 +334,23 @@ class FilterEngine:
         for condition in (*plan.refinement_include, *plan.negative_filters):
             collect(condition)
 
-        positive_ids, excluded_ids, refined = evaluate_plan_matches(plan, raw_matches, matches, base_ids, reference)
+        positive_ids, excluded_ids, all_keep_ids, refined = evaluate_plan_matches(
+            plan, raw_matches, matches, base_ids, reference)
+        joint_scores = {}
         ranked = original_base
         # Exclusion scores never replace positive ranking. Metadata-only filters
         # retain the base order, including an explicitly frozen result set.
         if not plan.reference:
             scored = [f for f in plan.positive_filters if f.kind in {'semantic', 'similar', 'color'}]
-            if len(set(scored)) > 1:
+            include_groups = [group for group in plan.include if group.filters]
+            query = joint_semantic_query(include_groups[0], plan.quick_include) if len(include_groups) == 1 else None
+            if query and base_ids:
+                found = self.search_service.semantic_search(query, allowed_image_ids=base_ids)
+                joint_scores[query] = tuple(im for im in found.images if im.id in base_ids)
+                jointly_ranked = sorted(joint_scores[query], key=lambda im: (-(im.score or 0), im.id))
+                ranked_ids = {im.id for im in jointly_ranked}
+                ranked = [*jointly_ranked, *(im for im in base if im.id not in ranked_ids)]
+            elif len(set(scored)) > 1:
                 ranked = balanced_rank(base, scored, raw_matches)
             elif scored:
                 ranked_matches = raw_matches[scored[0]]
@@ -316,6 +368,10 @@ class FilterEngine:
             reference_matches=reference,
             refinement_matches=refined,
             reference_raw_matches=reference_raw,
+            joint_semantic_scores=joint_scores,
+            all_keep_image_ids=all_keep_ids,
+            exact_name_matches=_exact_name_matches(base, plan.refinement_include),
+            condition_match_counts=_condition_match_counts(matches, reference, refined),
             **stats,
         )
         return replace(result, images=rank_phrase_results(result.images, result)) if reference else result

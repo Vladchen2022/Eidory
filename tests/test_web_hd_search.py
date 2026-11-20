@@ -167,7 +167,7 @@ def _wait(app, condition):
     assert condition()
 
 
-def test_wall_context_opens_browser_without_key_or_manual_upload(window, app, library, monkeypatch):
+def test_wall_context_keeps_comparison_open_after_launching_lens(window, app, library, tmp_path, monkeypatch):
     _, store, images = library
     original = next(image for image in images if image.file_name == 'red-plane.png')
     menu = window._build_grid_context_menu(selected_images=[original], context_image=original)
@@ -184,6 +184,8 @@ def test_wall_context_opens_browser_without_key_or_manual_upload(window, app, li
     opened = Mock(return_value=True)
     monkeypatch.setattr('eidory.ui.web_hd_search.start_browser_image_search', start)
     monkeypatch.setattr('eidory.ui.web_hd_search.QDesktopServices.openUrl', opened)
+    monkeypatch.setattr(window, '_start_background_task',
+                        type(window)._start_background_task.__get__(window))
     point = window.grid_view._rects[0].center()
     def select_hd_action():
         popup = QApplication.activePopupWidget()
@@ -200,6 +202,37 @@ def test_wall_context_opens_browser_without_key_or_manual_upload(window, app, li
     with Image.open(io.BytesIO(start.call_args.args[0])) as preview:
         assert preview.size == (120, 80) and not preview.getexif()
     assert window._web_hd_browser_search is search
+
+    dialog = window.findChild(WebHDSearchDialog)
+    assert dialog.isVisible() and not dialog.isModal()
+    assert not dialog.cloud_search_button.isVisible()
+    assert 'Exact matches' in dialog.status.text()
+    assert '120 × 80' in dialog.original_label.text()
+    smaller = tmp_path / 'thumbnail.png'
+    Image.new('RGB', (60, 40), 'red').save(smaller)
+    dialog.after.candidateDropped.emit(QUrl.fromLocalFile(str(smaller)))
+    _wait(app, lambda: '候选尺寸不足' in dialog.status.text())
+    assert '候选 60 × 40，原图 120 × 80' in dialog.status.text()
+    assert not dialog.replace_button.isEnabled()
+
+    candidate = tmp_path / 'original-size.png'
+    Image.new('RGB', (360, 240), 'red').save(candidate)
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(candidate))])
+    viewport = dialog.after.viewport()
+    point = viewport.rect().center()
+    enter = QDragEnterEvent(point, Qt.DropAction.CopyAction, mime,
+                            Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    app.sendEvent(viewport, enter)
+    assert enter.isAccepted()
+    drop = QDropEvent(QPointF(point), Qt.DropAction.CopyAction, mime,
+                      Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    app.sendEvent(viewport, drop)
+    assert drop.isAccepted()
+    _wait(app, dialog.replace_button.isEnabled)
+    assert '360 × 240' in dialog.choices.currentText()
+    assert store.get_image(original.id).width == 120
+    dialog.reject()
 
 
 def test_wall_drop_targets_the_hovered_thumbnail_and_keeps_import_separate(window, app, library, tmp_path, monkeypatch):

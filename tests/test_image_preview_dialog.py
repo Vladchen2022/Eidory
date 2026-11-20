@@ -70,7 +70,7 @@ class ImagePreviewDialogTest(unittest.TestCase):
 
             self.assertFalse(pixmap.isNull())
 
-    def test_preview_writes_favorite_and_search_feedback(self) -> None:
+    def test_preview_writes_search_feedback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             image_path = root / "image.jpg"
@@ -98,11 +98,9 @@ class ImagePreviewDialogTest(unittest.TestCase):
                 model_revision="test",
                 embedding_dim=2,
             )
-            dialog._save_favorite(True)
             dialog._save_feedback("relevant")
             dialog.close()
 
-            self.assertTrue(store.get_image(image_id).is_favorite)
             self.assertEqual(
                 store.get_search_feedback(
                     query="蓝色图片",

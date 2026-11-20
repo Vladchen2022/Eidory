@@ -72,7 +72,11 @@ DEFAULT_AI_VISION_COLLECTION_PATHS = (
     ("ML-07 黑白摄影",),
 )
 
+TEMPORARY_FAVORITES_FILTER = "temporary_favorites"
+TEMPORARY_IMPORT_COLLECTION_NAME = "临时文件夹"
+
 VIRTUAL_IMAGE_FILTERS = {
+    TEMPORARY_FAVORITES_FILTER,
     "untagged",
     "un_ai_tagged",
     "un_ai_scene_tagged",
@@ -113,6 +117,63 @@ class MetadataStore:
             self._prepare_existing_schema_for_schema_script(conn)
             conn.executescript(schema_path.read_text(encoding="utf-8"))
             self._ensure_schema_migrations(conn)
+            self._migrate_temporary_favorites(conn)
+            self._merge_temporary_import_collection(conn)
+
+    @staticmethod
+    def _merge_temporary_import_collection(conn: sqlite3.Connection) -> None:
+        migrated = conn.execute(
+            """
+            INSERT OR IGNORE INTO app_settings(key, value, updated_at)
+            VALUES ('migration.temporary_import_favorites', '1', ?)
+            """,
+            (utc_now_iso(),),
+        )
+        if migrated.rowcount:
+            conn.execute(
+                """
+                WITH RECURSIVE storage(id) AS (
+                    SELECT id FROM collections WHERE parent_id IS NULL AND name = ?
+                    UNION ALL
+                    SELECT c.id FROM collections c JOIN storage s ON c.parent_id = s.id
+                )
+                INSERT OR IGNORE INTO temporary_favorites(image_id)
+                SELECT links.image_id FROM image_collections links
+                JOIN storage ON storage.id = links.collection_id
+                """,
+                (TEMPORARY_IMPORT_COLLECTION_NAME,),
+            )
+
+    @staticmethod
+    def _migrate_temporary_favorites(conn: sqlite3.Connection) -> None:
+        migrated = conn.execute(
+            """
+            INSERT OR IGNORE INTO app_settings(key, value, updated_at)
+            VALUES ('migration.temporary_favorites', '1', ?)
+            """,
+            (utc_now_iso(),),
+        )
+        if not migrated.rowcount:
+            return
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO temporary_favorites(image_id)
+            SELECT links.image_id FROM temporary_project_images links
+            JOIN temporary_projects projects ON projects.id = links.project_id
+            WHERE projects.kind = 'quick'
+            """
+        )
+        # Skipping already-migrated flags honors removals from the old groups.
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO temporary_favorites(image_id)
+            SELECT id
+            FROM images WHERE is_favorite = 1
+              AND NOT EXISTS (
+                  SELECT 1 FROM app_settings WHERE key = 'migration.favorites_to_quick_project'
+              )
+            """
+        )
 
     @staticmethod
     def _prepare_existing_schema_for_schema_script(conn: sqlite3.Connection) -> None:
@@ -1587,23 +1648,45 @@ class MetadataStore:
         clean_ids = self._clean_ids(image_ids)
         if not clean_ids:
             return 0
-        now = utc_now_iso()
-        inserted = 0
         with self.connect() as conn:
             collection = conn.execute(
                 "SELECT id FROM collections WHERE id = ?", (collection_id,)
             ).fetchone()
             if collection is None:
                 raise ValueError("collection not found")
-            for image_id in clean_ids:
-                cur = conn.execute(
-                    """
-                    INSERT OR IGNORE INTO image_collections(image_id, collection_id, created_at)
-                    VALUES (?, ?, ?)
-                    """,
-                    (image_id, collection_id, now),
+            return self._assign_collection_images(conn, clean_ids, collection_id, utc_now_iso())
+
+    @staticmethod
+    def _assign_collection_images(
+        conn: sqlite3.Connection, image_ids: Sequence[int], collection_id: int, now: str,
+    ) -> int:
+        temporary_storage = conn.execute(
+            """
+            WITH RECURSIVE ancestors(id, parent_id, name) AS (
+                SELECT id, parent_id, name FROM collections WHERE id = ?
+                UNION ALL
+                SELECT c.id, c.parent_id, c.name FROM collections c
+                JOIN ancestors a ON a.parent_id = c.id
+            )
+            SELECT 1 FROM ancestors WHERE parent_id IS NULL AND name = ?
+            """,
+            (collection_id, TEMPORARY_IMPORT_COLLECTION_NAME),
+        ).fetchone() is not None
+        inserted = 0
+        for image_id in image_ids:
+            result = conn.execute(
+                """
+                INSERT OR IGNORE INTO image_collections(image_id, collection_id, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (image_id, collection_id, now),
+            )
+            inserted += result.rowcount
+            if result.rowcount and temporary_storage:
+                conn.execute(
+                    "INSERT OR IGNORE INTO temporary_favorites(image_id) VALUES (?)",
+                    (image_id,),
                 )
-                inserted += int(cur.rowcount)
         return inserted
 
     def remove_images_from_collection_subtree(
@@ -1674,16 +1757,7 @@ class MetadataStore:
             if target is None or source is None:
                 raise ValueError("collection not found")
 
-            inserted = 0
-            for image_id in clean_ids:
-                cur = conn.execute(
-                    """
-                    INSERT OR IGNORE INTO image_collections(image_id, collection_id, created_at)
-                    VALUES (?, ?, ?)
-                    """,
-                    (image_id, target_collection_id, now),
-                )
-                inserted += int(cur.rowcount)
+            inserted = self._assign_collection_images(conn, clean_ids, target_collection_id, now)
 
             subtree_ids = self._collection_subtree_ids(conn, source_collection_id)
             remove_collection_ids = sorted(set(subtree_ids) - {target_collection_id})
@@ -2271,7 +2345,7 @@ class MetadataStore:
         excluded_folder_path_prefixes: Sequence[str] | None = None,
         excluded_collection_ids: Sequence[int] | None = None,
     ) -> list[ImageItem]:
-        clauses: list[str] = ["images.board_only = 0"]
+        clauses: list[str] = [] if virtual_filter == TEMPORARY_FAVORITES_FILTER else ["images.board_only = 0"]
         params: list[object] = []
         if image_id is not None:
             clauses.append("images.id = ?")
@@ -2390,16 +2464,25 @@ class MetadataStore:
     def image_position_in_collection(
         self, image_id: int, collection_id: int | None, *,
         sort_key: str = "default", sort_desc: bool = True,
+        folder_path_prefix: str | None = None, virtual_filter: str | None = None,
     ) -> int | None:
         """Find a navigation target without decoding every image record in the folder.
 
         None denotes the software's uncategorized folder.
         """
-        clauses = ["images.is_missing = 0", "images.board_only = 0"]
+        clauses = ["images.is_missing = 0"]
+        if virtual_filter != TEMPORARY_FAVORITES_FILTER:
+            clauses.append("images.board_only = 0")
         params: list[object] = []
-        if collection_id is None:
-            clauses.append("NOT EXISTS (SELECT 1 FROM image_collections ic WHERE ic.image_id = images.id)")
-        else:
+        if folder_path_prefix:
+            clauses.append("images.file_path LIKE ? ESCAPE '\\'")
+            params.append(self._folder_path_like(folder_path_prefix))
+        if virtual_filter:
+            clause, virtual_params = self._virtual_image_filter_clause("images.id", "images.file_ext", virtual_filter)
+            if clause:
+                clauses.append(clause)
+                params.extend(virtual_params)
+        if collection_id is not None:
             ids = self.collection_descendant_ids(collection_id)
             if not ids:
                 return None
@@ -2409,6 +2492,8 @@ class MetadataStore:
                 f"WHERE ic.image_id = images.id AND ic.collection_id IN ({placeholders}))"
             )
             params.extend(ids)
+        elif not (folder_path_prefix or virtual_filter):
+            clauses.append("NOT EXISTS (SELECT 1 FROM image_collections ic WHERE ic.image_id = images.id)")
         with self.connect(readonly=True) as conn:
             row = conn.execute(
                 f"""SELECT position FROM (
@@ -2535,6 +2620,8 @@ class MetadataStore:
             return None, []
         if virtual_filter not in VIRTUAL_IMAGE_FILTERS:
             raise ValueError(f"unknown virtual image filter: {virtual_filter}")
+        if virtual_filter == TEMPORARY_FAVORITES_FILTER:
+            return f"{image_id_expr} IN (SELECT image_id FROM temporary_favorites)", []
         if virtual_filter == "untagged":
             return (
                 f"""
@@ -2658,7 +2745,9 @@ class MetadataStore:
             "images.file_ext",
             virtual_filter,
         )
-        clauses = ["images.is_missing = 0", "images.board_only = 0"]
+        clauses = ["images.is_missing = 0"]
+        if virtual_filter != TEMPORARY_FAVORITES_FILTER:
+            clauses.append("images.board_only = 0")
         params: list[object] = []
         if virtual_clause:
             clauses.append(virtual_clause)
@@ -2673,6 +2762,33 @@ class MetadataStore:
                 params,
             ).fetchone()
         return int(row["c"])
+
+    def add_temporary_favorites(self, image_ids: Sequence[int]) -> int:
+        added = 0
+        with self.connect() as conn:
+            for chunk in self._chunks(self._clean_ids(image_ids), self._sqlite_chunk_size):
+                placeholders = ",".join("?" for _ in chunk)
+                result = conn.execute(
+                    f"""
+                    INSERT OR IGNORE INTO temporary_favorites(image_id)
+                    SELECT id FROM images WHERE id IN ({placeholders})
+                    AND is_missing = 0 AND board_only = 0
+                    """,
+                    chunk,
+                )
+                added += result.rowcount
+        return added
+
+    def remove_temporary_favorites(self, image_ids: Sequence[int]) -> int:
+        removed = 0
+        with self.connect() as conn:
+            for chunk in self._chunks(self._clean_ids(image_ids), self._sqlite_chunk_size):
+                placeholders = ",".join("?" for _ in chunk)
+                removed += conn.execute(
+                    f"DELETE FROM temporary_favorites WHERE image_id IN ({placeholders})",
+                    chunk,
+                ).rowcount
+        return removed
 
     def virtual_image_filter_counts(self) -> dict[str, int]:
         clauses, params = [], []
@@ -2697,7 +2813,9 @@ class MetadataStore:
             "images.file_ext",
             virtual_filter,
         )
-        clauses = ["images.is_missing = 0", "images.board_only = 0"]
+        clauses = ["images.is_missing = 0"]
+        if virtual_filter != TEMPORARY_FAVORITES_FILTER:
+            clauses.append("images.board_only = 0")
         params: list[object] = []
         if virtual_clause:
             clauses.append(virtual_clause)
@@ -3277,7 +3395,7 @@ class MetadataStore:
                 )
             ]
 
-    def list_tags_with_counts(self) -> list[tuple[TagItem, int]]:
+    def list_tags_with_counts(self, *, recent_first: bool = False) -> list[tuple[TagItem, int]]:
         with self.connect() as conn:
             rows = conn.execute(
                 """
@@ -3286,8 +3404,10 @@ class MetadataStore:
                 LEFT JOIN tag_groups g ON g.id = t.group_id
                 LEFT JOIN image_tags it ON it.tag_id = t.id
                 GROUP BY t.id
-                ORDER BY g.sort_order, g.name COLLATE NOCASE, t.tag_name COLLATE NOCASE
-                """
+                ORDER BY CASE WHEN ? THEN MAX(it.created_at) END DESC,
+                         g.sort_order, g.name COLLATE NOCASE, t.tag_name COLLATE NOCASE
+                """,
+                (recent_first,),
             ).fetchall()
         return [(self._tag_from_row(row), int(row["image_count"])) for row in rows]
 
@@ -3580,19 +3700,26 @@ class MetadataStore:
         self._delete_empty_folders(conn)
         return moved
 
-    def count_trash(self) -> int:
+    def count_trash(self, *, include_replacements: bool = True) -> int:
         with self.connect(readonly=True) as conn:
-            return int(conn.execute("SELECT COUNT(*) FROM library_trash").fetchone()[0])
+            count = conn.execute("SELECT COUNT(*) FROM library_trash").fetchone()[0]
+            if include_replacements:
+                count += conn.execute("SELECT COUNT(*) FROM replacement_trash").fetchone()[0]
+            return count
 
     def trash_images_for_display(self) -> list[ImageItem]:
         with self.connect(readonly=True) as conn:
             rows = conn.execute(
-                """SELECT stored_path, json_extract(snapshot_json, '$.images[0]') AS image
-                   FROM library_trash ORDER BY deleted_at DESC, image_id DESC"""
+                """SELECT image_id AS id, stored_path, json_extract(snapshot_json, '$.images[0]') AS image,
+                          deleted_at FROM library_trash
+                   UNION ALL
+                   SELECT -id, stored_path, image_json, deleted_at FROM replacement_trash
+                   ORDER BY deleted_at DESC, id DESC"""
             ).fetchall()
         result = []
         for row in rows:
             data = json.loads(row["image"])
+            data["id"] = row["id"]
             if row["stored_path"]:
                 data["file_path"] = row["stored_path"]
                 data["is_missing"] = False
@@ -3708,7 +3835,7 @@ class MetadataStore:
                     clean_ids,
                 ),
                 **{table: rows(conn, f"SELECT * FROM {table} WHERE image_id IN ({placeholders})", clean_ids)
-                   for table in ("creative_node_images", "creative_reference_decisions",
+                   for table in ("temporary_favorites", "creative_node_images", "creative_reference_decisions",
                                  "creative_reference_notes", "ai_vision_tags", "image_hashes", "image_preview_annotations")},
             }
 
@@ -3798,11 +3925,18 @@ class MetadataStore:
                 ).fetchone()
             ])
             insert_rows(conn, "search_feedback", table_rows("search_feedback"))
-            insert_rows(conn, "temporary_project_images", [
-                row for row in table_rows("temporary_project_images") if conn.execute(
-                    "SELECT 1 FROM temporary_projects WHERE id=?", (row["project_id"],)
+            project_links = []
+            favorite_links = table_rows("temporary_favorites")
+            for link in table_rows("temporary_project_images"):
+                project = conn.execute(
+                    "SELECT kind FROM temporary_projects WHERE id=?", (link["project_id"],)
                 ).fetchone()
-            ])
+                if project is not None:
+                    project_links.append(link)
+                    if project["kind"] == "quick" and "temporary_favorites" not in snapshot:
+                        favorite_links.append({"image_id": link["image_id"]})
+            insert_rows(conn, "temporary_project_images", project_links)
+            insert_rows(conn, "temporary_favorites", favorite_links)
             for table in ("creative_node_images", "creative_reference_decisions", "creative_reference_notes", "ai_vision_tags", "image_hashes", "image_preview_annotations"):
                 saved_rows = table_rows(table)
                 if table.startswith("creative_"):

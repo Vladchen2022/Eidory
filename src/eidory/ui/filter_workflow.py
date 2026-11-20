@@ -5,7 +5,7 @@ from math import isfinite
 from weakref import ref, WeakMethod
 
 from PySide6.QtCore import QObject, Qt, QTimer
-from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QMenu, QMessageBox, QVBoxLayout
+from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QMenu, QMessageBox, QPushButton, QVBoxLayout
 
 from eidory.core.search_filters import FilterGroup, FilterPlan, SearchFilter, SCORED_FILTER_KINDS, search_filter_to_payload
 from eidory.core.filter_engine import refresh_annotation_matches, rethreshold_result, same_filter_criteria
@@ -31,6 +31,8 @@ class SearchReturnState:
     result_mode: str | None
     toolbar_sort: bool
     manual_order: tuple[int, ...]
+    loaded_count: int = 0
+    source_image_id: int | None = None
 
 
 class FilterWorkflow(QObject):
@@ -53,14 +55,19 @@ class FilterWorkflow(QObject):
             pick_values=_weak_callback(self.pick_values),
         )
         self.panel.applyRequested.connect(self.apply)
+        self.panel.matchModeChanged.connect(lambda plan: self.apply(plan, keep_panel=True))
         self.panel.scopeRequested.connect(self.choose_scope)
         self.panel.undoRequested.connect(self.undo)
         self.panel.inspectExcludedRequested.connect(self.inspect_excluded)
         self.panel.strengthChanged.connect(self.adjust_strength)
-        self.panel.quickStrengthChanged.connect(self.adjust_strength)
         self.panel.strengthFinished.connect(self.finish_strength)
         self.panel.result_label.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse)
         self.panel.result_label.linkActivated.connect(self.open_index_panel)
+        self.filename_button = QPushButton()
+        self.filename_button.setToolTip("预览当前搜索范围内与保留词同名的文件")
+        self.filename_button.clicked.connect(self.open_filename_matches)
+        self.filename_button.hide()
+        self.panel.result_row.insertWidget(1, self.filename_button)
         self._pending_strength = None
         self._strength_revision = None
         self._strength_history_saved = False
@@ -135,7 +142,8 @@ class FilterWorkflow(QObject):
             self.quick_exclude = None
         return FilterPlan(self.include_groups, self.exclude_groups, self.quick_include, self.quick_exclude, self.reference_filters)
 
-    def set_plan(self, plan):
+    def set_plan(self, plan, *, keep_panel=False):
+        plan = plan.with_grouped_quick_filters()
         self.cancel_strength()
         w = self.window
         if self.reference_filters != plan.reference:
@@ -148,7 +156,10 @@ class FilterWorkflow(QObject):
         w.result_exclusion_filter_matches.clear()
         w.active_filter_index = w._last_score_filter_index()
         w._sync_legacy_search_state_from_filters()
-        self.panel.set_plan(plan, force=True)
+        if keep_panel:
+            self.panel.accept_live_plan(plan)
+        else:
+            self.panel.set_plan(plan, force=True)
 
     def capture_reference_scores(self, result):
         if self.reference_scores is None and result.reference_matches:
@@ -190,7 +201,6 @@ class FilterWorkflow(QObject):
     def _can_adjust_strength(self, plan):
         w = self.window
         result = w.current_chain_result
-        self.panel.result_label.setProperty("eidoryThemeRichText", None)
         return (w.current_result_mode == "search_chain" and w.search_button.isEnabled()
                 and not self.panel.error and not self.panel.clear_context_on_apply
                 and result.ranked_scope_images is not None and result.evaluated_plan == self.plan()
@@ -258,21 +268,29 @@ class FilterWorkflow(QObject):
         self._refresh_undo_button()
 
     def _refresh_undo_button(self):
-        returning = bool(self.history and self.history[-1][1] is not None)
-        self.panel.undo_button.setText('返回搜索结果' if returning else '撤销')
+        position = self.history[-1][1] if self.history else None
+        label = '撤销'
+        if position is not None:
+            label = '返回原图' if position.source_image_id is not None else '返回搜索结果'
+        self.panel.undo_button.setText(label)
         self.panel.undo_button.setEnabled(bool(self.history))
 
-    def remember(self, *, folder_jump=False):
+    def remember(self, *, restore_position=False, source_image_id=None):
         self._sync_history_scope()
         if not self.restoring:
             w = self.window
             position = None
-            if folder_jump and w.current_result_mode == 'search_chain':
+            if source_image_id is not None or (restore_position and w.current_result_mode == 'search_chain'):
                 wall = w.grid_view
                 results = w.workflow_upgrade
-                position = SearchReturnState(wall.verticalScrollBar().value(), tuple(wall.selected_image_ids()),
-                                             results.result_mode.currentData(), results._toolbar_sort_requested,
-                                             tuple(w.manual_result_order_ids or ()))
+                selected = (source_image_id,) if source_image_id is not None else tuple(wall.selected_image_ids())
+                position = SearchReturnState(
+                    wall.verticalScrollBar().value(), selected,
+                    results.result_mode.currentData(), results._toolbar_sort_requested,
+                    tuple(w.manual_result_order_ids or ()),
+                    loaded_count=wall.rowCount() if w.current_result_mode == 'library' else 0,
+                    source_image_id=source_image_id,
+                )
             self.history.append((w._current_view_payload(), position))
             self.history = self.history[-30:]
             self._refresh_undo_button()
@@ -299,7 +317,7 @@ class FilterWorkflow(QObject):
                     label = f"基于创作节点：{node.title}"
             self.scope = {"kind": "snapshot", "image_ids": [im.id for im in images], "label": label}
 
-    def apply(self, plan: FilterPlan, *, remember=True):
+    def apply(self, plan: FilterPlan, *, remember=True, keep_panel=False):
         w = self.window
         if remember:
             self.remember()
@@ -311,7 +329,7 @@ class FilterWorkflow(QObject):
             w._set_combo_to_data(w.status_filter_combo, "all")
             w.status_filter_combo.blockSignals(previous)
             w._save_status_filter()
-        self.set_plan(plan)
+        self.set_plan(plan, keep_panel=keep_panel)
         w._show_gallery_view()
         w._clear_manual_result_order()
         w._execute_search_chain(operation_mode="recompute")
@@ -394,30 +412,44 @@ class FilterWorkflow(QObject):
         unfinished = self.panel._busy or bool(self.panel.error)
         w.sort_combo.setEnabled(not unfinished)
         w.sort_order_combo.setEnabled(not unfinished)
+        if hasattr(w, "workflow_upgrade"):
+            w.workflow_upgrade.sync_sort_controls()
         count = len(w.grid_view.images())
         excluded = w._result_exclusion_filter_image_ids() | w.result_excluded_image_ids | w.result_excluded_collection_image_ids
         available_excluded = [im for im in w.current_chain_images if im.id in excluded]
         self.panel.set_inspect_count(len(available_excluded))
         result = w.current_chain_result
-        if w.current_result_mode == "search_chain" and result.filters_applied:
+        filtered = w.current_result_mode == "search_chain" and result.filters_applied
+        current = filtered and not unfinished and result.evaluated_plan == plan
+        self.panel.set_condition_match_counts(result.condition_match_counts if current else {}, scope_count=result.scope_count)
+        self.filename_button.setVisible(bool(current and result.exact_name_matches))
+        if current and result.exact_name_matches:
+            self.filename_button.setText(f"同名文件 {len(result.exact_name_matches)} 张 · 查看")
+        self.panel.result_label.setProperty("eidoryThemeRichText", None)
+        if filtered:
             reference = bool(result.reference_matches)
             scope_count = len({im.id for hits in result.reference_matches.values() for im in hits}) if reference else result.scope_count
             scope_label = '首轮候选' if reference else '纳入'
             details = f"{scope_label} {scope_count} 张  ·  保留命中 {len(result.images)} 张  ·  排除 {len(available_excluded)} 张  ·  显示 {count} 张"
             total = len(w.current_chain_filtered_images)
-            self.panel.result_label.setText(f"首轮 {scope_count:,} 张 · 细筛后 {total:,} 张" if reference
-                                            else f"纳入 {scope_count:,} 张 · 命中 {total:,} 张 · 已加载 {count:,} 张")
+            summary = f"首轮 {scope_count:,} 张 · 细筛后 {total:,} 张" if reference else f"范围 {scope_count:,} 张 · 保留 {len(result.images):,} 张"
+            if plan.negative_filters or available_excluded:
+                summary += f" · 排除 {len(available_excluded):,} 张"
+            if count != len(result.images) or plan.negative_filters or count != total:
+                summary += f" · 显示 {count:,} 张"
+            self.panel.result_label.setText(summary)
             if self.panel._busy or self.panel.error or result.evaluated_plan != plan:
                 self.panel.result_label.setText("上次结果 · " + self.panel.result_label.text())
-            coverage = []
+            elif len(plan.positive_filters) == 1 and plan.positive_filters[0].kind == "similar" and not result.images:
+                self.panel.result_label.setText("没有找到重复或足够相似的图片")
             kinds = {f.kind for f in (*plan.positive_filters, *plan.negative_filters)}
-            for kind, name in (("semantic", "语义"), ("similar", "相似图")):
-                indexed = getattr(result, kind + "_searchable_count")
-                if not reference and kind in kinds and indexed < result.scope_count:
-                    coverage.append(f"{name}索引覆盖 {indexed}/{result.scope_count} 张")
-            if coverage:
-                details += "\n" + "；".join(coverage) + "，未索引图片不命中这些条件"
-                set_theme_rich_text(self.panel.result_label, self.panel.result_label.text() + ' · <a href="index" style="color:@link@">有图片尚未索引，查看处理</a>')
+            if not reference and "semantic" in kinds and result.semantic_searchable_count < result.scope_count:
+                unknown = result.scope_count - result.semantic_searchable_count
+                details += f"\n语义索引覆盖 {result.semantic_searchable_count}/{result.scope_count} 张。缺少可用索引的图片无法判断画面内容。"
+                if any(f.kind == "semantic" for f in plan.negative_filters):
+                    details += "这些图片仍可能出现在排除后的结果中。"
+                set_theme_rich_text(self.panel.result_label, self.panel.result_label.text()
+                                    + f' · <a href="index" style="color:@link@">{unknown:,} 张无法判断语义</a>')
             self.panel.result_label.setToolTip(details)
         else:
             if w.current_result_mode == "library":
@@ -430,6 +462,13 @@ class FilterWorkflow(QObject):
 
         if hasattr(w, "simple_search"):
             w.simple_search.refresh()
+
+    def open_filename_matches(self):
+        w = self.window
+        result = w.current_chain_result
+        if w.current_result_mode == "search_chain" and result.exact_name_matches:
+            matches = list(result.exact_name_matches)
+            w._open_image_preview(matches[0], images=matches)
 
     def choose_scope(self):
         self.finish_strength()
@@ -460,7 +499,7 @@ class FilterWorkflow(QObject):
         w = self.window
         self.remember()
         # Preserve the rule draft while changing its explicitly displayed scope.
-        draft = self.panel.draft
+        draft = self.panel.plan_with_quick_entries()
         w.collection_tree.blockSignals(True)
         w.collection_tree.setCurrentItem(w.collection_tree.topLevelItem(0))
         w.collection_tree.blockSignals(False)
@@ -493,7 +532,7 @@ class FilterWorkflow(QObject):
         if not ids:
             return
         self.remember()
-        draft = self.panel.draft
+        draft = self.panel.plan_with_quick_entries()
         self.reference_scores = None
         self.scope = {"kind": "collections", "collection_ids": list(ids)}
         w.collection_tree.blockSignals(True)
@@ -543,7 +582,7 @@ class FilterWorkflow(QObject):
             return SearchFilter(kind, w._tag_filter_value(*result)) if result and result[0] else None
         if kind == "similar":
             image = w._selected_grid_image()
-            reason = w._similar_image_blocking_reason(image, check_vector=True)
+            reason = w._similar_image_blocking_reason(image)
             if reason:
                 QMessageBox.information(self.panel, "相似图条件", reason)
                 return None

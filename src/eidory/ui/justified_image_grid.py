@@ -81,7 +81,7 @@ class JustifiedImageGridView(QAbstractScrollArea):
         self._resize_layout_timer.setSingleShot(True)
         self._resize_layout_timer.setInterval(RESIZE_LAYOUT_DELAY_MS)
         self._resize_layout_timer.timeout.connect(self._run_scheduled_layout_rebuild)
-        self._pending_scroll_restore: tuple[int, int] | None = None
+        self._pending_scroll_restore: tuple[int, int, int | None] | None = None
         self._scroll_restore_timer = QTimer(self)
         self._scroll_restore_timer.setSingleShot(True)
         self._scroll_restore_timer.setInterval(RESIZE_LAYOUT_DELAY_MS)
@@ -299,9 +299,9 @@ class JustifiedImageGridView(QAbstractScrollArea):
         if self._scroll_restore_timer.isActive():
             self._scroll_restore_timer.start()
 
-    def restore_scroll_position(self, value: int) -> None:
+    def restore_scroll_position(self, value: int, *, reveal_if_hidden: int | None = None) -> None:
         """Restore after the result controls and viewport finish resizing."""
-        self._pending_scroll_restore = (self.content_revision, value)
+        self._pending_scroll_restore = (self.content_revision, value, reveal_if_hidden)
         self._scroll_restore_timer.start()
 
     def _finish_scroll_restore(self) -> None:
@@ -311,6 +311,12 @@ class JustifiedImageGridView(QAbstractScrollArea):
         if self.viewport().width() != self._layout_viewport_width:
             self._rebuild_layout()
         self.verticalScrollBar().setValue(pending[1])
+        index = self._indexes_by_image_id.get(pending[2])
+        if index is not None and index < len(self._rects):
+            top = self.verticalScrollBar().value()
+            rect = self._rects[index]
+            if rect.bottom() < top or rect.top() >= top + self.viewport().height():
+                self._ensure_index_visible(index)
 
     def _handle_scroll_value_changed(self, _value: int) -> None:
         if abs(_value - getattr(self, '_load_viewport_y', 0)) >= max(1, self.viewport().height() // 2):

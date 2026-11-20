@@ -132,7 +132,7 @@ def database_counts(path):
         counts = {t: conn.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0] for t in
                   ('images', 'embeddings', 'collections', 'creative_projects', 'creative_nodes',
                    'ai_vision_tags', 'ai_vision_profile_results', 'image_upscale_jobs', 'image_replacements',
-                   'library_trash') if t in tables}
+                   'library_trash', 'replacement_trash') if t in tables}
         counts['ready_vectors'] = conn.execute("SELECT COUNT(*) FROM embeddings WHERE status='ready' AND vector_blob IS NOT NULL").fetchone()[0]
         return counts
 

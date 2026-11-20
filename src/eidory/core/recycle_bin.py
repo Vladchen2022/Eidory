@@ -35,6 +35,28 @@ class RecycleBin:
     def _signature(value):
         return value.st_size, value.st_mtime_ns
 
+    def replacement_path(self, stored_path: str) -> Path:
+        path = Path(stored_path)
+        root = (self.directory / 'replaced').resolve()
+        if path.is_symlink() or not path.resolve().is_relative_to(root):
+            raise ValueError('被替换原图的回收路径无效。')
+        return path
+
+    def replacement_entry(self, entry_id: int, *, connection=None):
+        if entry_id >= 0:
+            return None
+        if connection is None:
+            with self.store.connect(readonly=True) as conn:
+                return self.replacement_entry(entry_id, connection=conn)
+        return connection.execute('''SELECT t.*, r.image_id, r.payload FROM replacement_trash t
+            JOIN image_replacements r ON r.id=t.replacement_id WHERE t.id=?''', (-entry_id,)).fetchone()
+
+    @staticmethod
+    def add_replacement(record, image, conn):
+        conn.execute('''INSERT INTO replacement_trash (replacement_id,stored_path,image_json,deleted_at)
+            VALUES (?,?,?,?)''', (record['id'], record['recycle_path'], json.dumps(image, ensure_ascii=False),
+                                  record['created_at']))
+
     def move(self, images, *, move_source: bool, batch_id: str) -> RecycleResult:
         result = RecycleResult()
         if not move_source:
@@ -143,6 +165,21 @@ class RecycleBin:
     def purge(self, image_ids) -> RecycleResult:
         result = RecycleResult()
         for image_id in dict.fromkeys(image_ids):
+            if image_id < 0:
+                try:
+                    with self.store.connect() as conn:
+                        conn.execute('BEGIN IMMEDIATE')
+                        entry = self.replacement_entry(image_id, connection=conn)
+                        if entry is None:
+                            continue
+                        path = self.replacement_path(entry['stored_path'])
+                        path.unlink(missing_ok=True)
+                        self._remove_empty_directory(path.parent)
+                        conn.execute('DELETE FROM replacement_trash WHERE id=?', (-image_id,))
+                    result.image_ids.append(image_id)
+                except (OSError, ValueError, sqlite3.Error) as error:
+                    result.errors.append(str(error))
+                continue
             record = None
             try:
                 with self.store.connect() as conn:

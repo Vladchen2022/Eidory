@@ -369,7 +369,7 @@ def test_library_context_menu_collects_into_previous_board_node(window, app):
 
     assert w.current_creative_project_id is None and w.current_creative_node_id is None
     assert w.center_result_stack.currentWidget() is w.grid_view
-    assert w.filter_workflow.plan() == plan
+    assert w.filter_workflow.plan() == plan.with_grouped_quick_filters()
     assert w.store.creative_node_image_ids(other.id) == []
     assert w.store.creative_node_image_ids(location.id) == [image.id for image in images]
     w.grid_view.setFocus()

@@ -9,6 +9,7 @@ from eidory.ui.justified_image_grid import JustifiedImageGridView
 
 class RecycleBinPage(QWidget):
     restoreRequested = Signal(object)
+    restoreReplacementRequested = Signal(int)
     deleteRequested = Signal(object)
 
     def __init__(self, thumbnail_size: int):
@@ -53,15 +54,18 @@ class RecycleBinPage(QWidget):
     def set_images(self, images) -> None:
         selected = self.grid.selected_image_ids()
         self._ids = tuple(image.id for image in images)
-        self.grid.set_images(images, selected_image_ids=selected)
+        label = 'Before AI replacement' if self._english else 'AI 替换前'
+        badges = {image.id: [label] for image in images if image.id < 0}
+        self.grid.set_images(images, selected_image_ids=selected, badges_by_image_id=badges)
         self.grid.setVisible(bool(images))
         self.empty_label.setVisible(not images)
         self._update_buttons()
 
     def _update_buttons(self, *_args) -> None:
-        selected = len(self.grid.selected_image_ids())
+        selected_ids = self.grid.selected_image_ids()
+        selected = len(selected_ids)
         total = len(self._ids)
-        self.restore_button.setEnabled(selected > 0)
+        self.restore_button.setEnabled(bool(selected_ids) and all(image_id > 0 for image_id in selected_ids))
         self.delete_button.setEnabled(selected > 0)
         self.empty_button.setEnabled(total > 0)
         self.count_label.setText(
@@ -71,7 +75,7 @@ class RecycleBinPage(QWidget):
 
     def _restore_selected(self) -> None:
         ids = self.grid.selected_image_ids()
-        if ids:
+        if ids and all(image_id > 0 for image_id in ids):
             self.restoreRequested.emit(ids)
 
     def _delete_selected(self) -> None:
@@ -83,6 +87,10 @@ class RecycleBinPage(QWidget):
         if image is None:
             return
         menu = QMenu(self)
-        menu.addAction(self.restore_button.text(), self._restore_selected)
+        if image.id < 0:
+            menu.addAction('Replace with Original…' if self._english else '替换回原图…',
+                           lambda: self.restoreReplacementRequested.emit(image.id))
+        elif self.restore_button.isEnabled():
+            menu.addAction(self.restore_button.text(), self._restore_selected)
         menu.addAction(self.delete_button.text(), self._delete_selected)
         menu.exec(position)

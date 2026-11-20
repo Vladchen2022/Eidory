@@ -1,4 +1,4 @@
-"""Local, non-accumulating lightness/chroma adjustment for masked AI edits."""
+"""Local, non-accumulating color adjustment for masked AI edits."""
 from __future__ import annotations
 
 import math
@@ -11,19 +11,41 @@ from PIL import Image
 
 def tone_options(value=None, *, new=False):
     # Legacy candidates retain their original rendering until explicitly changed.
-    result = dict(match=new, strength=100, lightness=0, saturation=100)
+    result = dict(match=new, strength=100, lightness=0, contrast=100, saturation=100, hue=0)
     result.update(value or {})
     if not isinstance(result['match'], bool):
         raise ValueError('自动亮度匹配参数无效。')
-    for key, low, high in [('strength', 0, 100), ('lightness', -50, 50), ('saturation', 0, 200)]:
+    for key, low, high in [('strength', 0, 100), ('lightness', -50, 50), ('contrast', 0, 200),
+                           ('saturation', 0, 200), ('hue', -180, 180)]:
         value = result[key]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
-            raise ValueError('明度、纯度或匹配强度超出支持范围。')
-    return {key: result[key] for key in ('match', 'strength', 'lightness', 'saturation')}
+            raise ValueError('色调参数超出支持范围。')
+    return {key: result[key] for key in ('match', 'strength', 'lightness', 'contrast', 'saturation', 'hue')}
 
 
 def _lab(image):
     return cv2.cvtColor(np.asarray(image.convert('RGB'), dtype=np.float32)/255, cv2.COLOR_RGB2LAB)
+
+
+def _adjusted_rgb(lab, offset, contrast, saturation, hue):
+    lightness = lab[:, :, 0]
+    if contrast != 1:
+        # Stretch or compress the separation between shadows and highlights.
+        lightness -= 50
+        lightness *= contrast
+        lightness += 50
+    np.clip(lightness + offset, 0, 100, out=lightness)
+    if hue and saturation:
+        angle = math.radians(hue)
+        cosine = math.cos(angle) * saturation
+        sine = math.sin(angle) * saturation
+        # Rotate a*/b* around the neutral axis while leaving L* independent.
+        rotation = np.array([[1, 0, 0], [0, cosine, -sine], [0, sine, cosine]], dtype=np.float32)
+        cv2.transform(lab, rotation, dst=lab)
+    else:
+        lab[:, :, 1:] *= saturation
+    rgb = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
+    return Image.fromarray(np.rint(np.clip(rgb, 0, 1)*255).astype('uint8'))
 
 
 def estimate_lightness(original, edited, hard_mask):
@@ -37,6 +59,9 @@ def estimate_lightness(original, edited, hard_mask):
     reference = original.resize(dimensions, Image.Resampling.LANCZOS)
     target = edited.resize(dimensions, Image.Resampling.LANCZOS)
     mask = np.asarray(hard_mask.convert('L').resize(dimensions, Image.Resampling.NEAREST)) > 0
+    if mask.all():
+        return dict(offset=0., samples=0, limited=False,
+                    reason='整张图都参与编辑，可手动调整明度。')
     ref_l, target_l = _lab(reference)[:, :, 0], _lab(target)[:, :, 0]
     # White paper/walls are useful references for removing a gray patch. Their
     # known target appearance is white even if the original highlight clipped.
@@ -64,17 +89,19 @@ def estimate_lightness(original, edited, hard_mask):
 def adjust_edit(edited, original, hard_mask, blend_mask, options, background_report=None):
     """Return an adjusted model output; the caller composites only painted pixels.
 
-    L* changes perceptual lightness; scaling Lab a/b changes chroma while keeping
-    its hue angle. Bounded strips avoid full-size float buffers for large sources.
+    Lab L* sets lightness, scaling a*/b* sets chroma, and rotation sets hue.
+    Bounded strips avoid full-size float buffers for large sources.
     """
     options = tone_options(options)
     report = dict(offset=0., samples=0, limited=False, reason='')
     if options['match'] and options['strength']:
         report = background_report or estimate_lightness(original, edited, hard_mask)
     offset = report['offset']*options['strength']/100 + options['lightness']
+    contrast = options['contrast']/100
     saturation = options['saturation']/100
+    hue = options['hue']
     output = edited.convert('RGB').copy()
-    if abs(offset) < 1e-5 and saturation == 1:
+    if abs(offset) < 1e-5 and contrast == saturation == 1 and hue == 0:
         return output, report
     bbox = blend_mask.getbbox()
     if not bbox:
@@ -83,12 +110,8 @@ def adjust_edit(edited, original, hard_mask, blend_mask, options, background_rep
     strip = max(1, min(256, 2_000_000//max(1, x1-x0)))
     for y in range(y0, y1, strip):
         rect = (x0, y, x1, min(y1, y+strip))
-        lab = _lab(edited.crop(rect))
-        lab[:, :, 0] = np.clip(lab[:, :, 0]+offset, 0, 100)
-        lab[:, :, 1:] *= saturation
-        rgb = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
-        pixels = np.rint(np.clip(rgb, 0, 1)*255).astype('uint8')
-        output.paste(Image.fromarray(pixels), rect[:2])
+        adjusted = _adjusted_rgb(_lab(edited.crop(rect)), offset, contrast, saturation, hue)
+        output.paste(adjusted, rect[:2])
     return output, report
 
 
@@ -157,15 +180,13 @@ class TonePreview:
         offset = options['lightness']
         if options['match']:
             offset += self.analysis['report']['offset']*options['strength']/100
+        contrast = options['contrast']/100
         saturation = options['saturation']/100
-        if abs(offset) < 1e-5 and saturation == 1:
+        hue = options['hue']
+        if abs(offset) < 1e-5 and contrast == saturation == 1 and hue == 0:
             adjusted = self.raw
         else:
-            lab = self.lab.copy()
-            lab[:, :, 0] = np.clip(lab[:, :, 0]+offset, 0, 100)
-            lab[:, :, 1:] *= saturation
-            rgb = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
-            adjusted = Image.fromarray(np.rint(np.clip(rgb, 0, 1)*255).astype('uint8'))
+            adjusted = _adjusted_rgb(self.lab.copy(), offset, contrast, saturation, hue)
         patch = Image.composite(adjusted, self.reference, self.blend)
         patch.putalpha(self.alpha)
         output.paste(patch, self.bbox[:2])

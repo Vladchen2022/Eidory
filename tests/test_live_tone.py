@@ -18,11 +18,16 @@ from eidory.ui.tone_preview import LatestTonePreview
 def test_cached_preview_matches_full_resolution_processing(library):
     repo,job,_=tone_job(library,color=(180,100,80))
     cache=TonePreview.from_job(job)
-    for options in [tone_options(),tone_options(dict(lightness=10,saturation=70)),tone_options(new=True)]:
+    with Image.open(job['mask_path']) as hard:
+        unselected = np.asarray(hard.convert('L')) == 0
+    original_pixels = np.asarray(cache.original)[unselected]
+    for options in [tone_options(),tone_options(dict(lightness=10,saturation=70,hue=48,contrast=130)),tone_options(new=True)]:
         repo.queue_tone(job['id'],options);result=repo.render_tone(job['id'],cache.analysis)
         expected=np.array(Image.open(result['file_path']).convert('RGBA'))
         preview=np.array(cache.render(options))
         assert np.max(np.abs(expected.astype(int)-preview.astype(int)))<=1
+        assert np.array_equal(expected[unselected], original_pixels)
+        assert np.array_equal(preview[unselected], original_pixels)
 
 
 def test_preview_frames_reuse_lab_and_analysis_without_file_io(library):
@@ -87,22 +92,22 @@ def test_switching_page_or_closing_discards_old_preview_frames(app):
 
 
 def test_drag_changes_preview_before_release_without_saving_files(window,library,app):
-    repo,job,image=tone_job(library)
+    repo,job,image=tone_job(library,color=(180,100,80))
     window.preview_ai.open(image,'edit',job_id=job['id']);app.processEvents()
     panel=window.preview_ai.panel
     sha=digest(job['file_path'])
-    slider=panel.tone_sliders['lightness']
+    slider=panel.tone_sliders['contrast']
     with patch.object(panel,'refresh_controls',side_effect=AssertionError('heavy refresh on mouse move')), \
          patch.object(window.preview_ai.repo,'queue_tone') as queue:
-        slider.setSliderDown(True);slider.setValue(10)
+        slider.setSliderDown(True);slider.setValue(110)
         QTest.qWait(35);app.processEvents()
         first=panel.comparison.after_preview.copy()
-        slider.setValue(20);QTest.qWait(35);app.processEvents()
+        slider.setValue(135);QTest.qWait(35);app.processEvents()
         assert not first.isNull() and first!=panel.comparison.after_preview
         assert digest(job['file_path'])==sha
         queue.assert_not_called()
     slider.setSliderDown(False);QTest.qWait(100);app.processEvents()
-    assert repo.get(job['id'])['tone']['lightness']==20
+    assert repo.get(job['id'])['tone']['contrast']==135
     assert panel.comparison.after_preview.isNull()
     assert panel.save.isEnabled()
     panel.close()

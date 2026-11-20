@@ -184,8 +184,8 @@ def find_duplicate_groups(
             left, right = signatures[member.image.id], signatures[match_id]
             if left is None or right is None:
                 continue
-            structural, color_error = comparison_scores(left, right)
-            if structural < 0.90 or color_error > 0.12:
+            structural = _near_duplicate_structure(left, right)
+            if structural is None:
                 continue
             distance = hamming_distance(member.dhash, other.dhash)
             groups.append(DuplicateGroup(
@@ -199,6 +199,62 @@ def find_duplicate_groups(
     groups.sort(key=lambda group: (0 if group.kind == "exact" else 1, -len(group.members), group.reason,
                                    tuple(m.image.id for m in group.members)))
     return groups
+
+
+def reference_duplicate_scores(
+    reference: ImageItem,
+    candidates: Iterable[ImageItem],
+    hash_records: Mapping[int, ImageHashCacheRecord],
+    *,
+    cancelled: Callable[[], bool],
+) -> dict[int, float]:
+    def cached(image: ImageItem) -> ImageHashCacheRecord | None:
+        record = hash_records.get(image.id)
+        if record is None:
+            return None
+        return _valid_hash_record_for_image(image, hash_records, prefer_thumbnail=record.hash_source != image.file_path)
+
+    source = cached(reference) or build_image_hash_cache_record(reference)
+    if source is None:
+        return {}
+    reference_pixels = _comparison_signature(reference)
+    scores: dict[int, float] = {}
+    for image in candidates:
+        if cancelled():
+            break
+        if not _compatible_aspect_ratio(reference, image):
+            continue
+        record = cached(image)
+        if record is not None:
+            if record.file_sha256 == source.file_sha256:
+                scores[image.id] = 1.0
+                continue
+            candidate_hash = record.dhash
+        else:
+            # Reuse the cached thumbnail for files added since the last scan.
+            path = _hash_source_for_image(image)
+            if path is None:
+                continue
+            try:
+                if image.file_size == source.file_size and _file_sha256(Path(image.file_path)) == source.file_sha256:
+                    scores[image.id] = 1.0
+                    continue
+                candidate_hash = image_dhash(path)
+            except (OSError, ValueError):
+                continue
+        if reference_pixels is None or hamming_distance(source.dhash, candidate_hash) > 8:
+            continue
+        candidate_pixels = _comparison_signature(image)
+        if candidate_pixels is not None:
+            structural = _near_duplicate_structure(reference_pixels, candidate_pixels)
+            if structural is not None:
+                scores[image.id] = .94 + .05 * structural
+    return scores
+
+
+def _near_duplicate_structure(left: np.ndarray, right: np.ndarray) -> float | None:
+    structural, color_error = comparison_scores(left, right)
+    return structural if structural >= .90 and color_error <= .12 else None
 
 
 def _compatible_aspect_ratio(left: ImageItem, right: ImageItem) -> bool:

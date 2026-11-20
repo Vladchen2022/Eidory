@@ -40,11 +40,15 @@ def presenter(images, key='width', desc=False, target=None, semantic=False, requ
                         _current_creative_node=lambda: None, _sort_value=MainWindow._sort_value)
     w._sort_images = partial(MainWindow._sort_images, w)
     w._apply_manual_result_order = partial(MainWindow._apply_manual_result_order, w)
+    w.simple_search.scores = {}
     w.simple_search.sort.side_effect = lambda rows: list(reversed(rows))
     upgrade = SimpleNamespace(w=w, _toolbar_sort_requested=requested,
                               result_mode=SimpleNamespace(currentData=lambda: target, setToolTip=Mock()),
                               match_ids={'target': {im.id for im in images}} if semantic else {},
-                              match_badges={}, decorate_references=Mock())
+                              match_badges={}, decorate_references=Mock(), view_label=Mock(),
+                              sync_sort_controls=Mock())
+    upgrade.has_relevance_order = partial(WorkflowUpgrade.has_relevance_order, upgrade)
+    upgrade.effective_sort_key = partial(WorkflowUpgrade.effective_sort_key, upgrade)
     return upgrade
 
 
@@ -102,7 +106,7 @@ def test_recommendation_and_feedback_remain_available(images):
 
 
 def test_toolbar_order_ignores_old_preference_ranking(images):
-    upgrade = presenter(images, target='__toolbar__', semantic=True)
+    upgrade = presenter(images, requested=True, semantic=True)
     WorkflowUpgrade.display_results(upgrade)
     assert [im.id for im in upgrade.w.grid_view.set_images.call_args.args[0]] == [1,2,3,4]
     upgrade.w.simple_search.sort.assert_not_called()
@@ -117,19 +121,23 @@ def test_folder_only_search_selects_toolbar_order_on_completion(images):
         blockSignals=lambda _: False, clear=entries.clear,
         addItem=lambda label, value: entries.append((label, value)),
         findData=lambda value: next((i for i, row in enumerate(entries) if row[1] == value), -1),
-        setCurrentIndex=lambda index: selected.__setitem__(0, index), setToolTip=Mock())
+        setCurrentIndex=lambda index: selected.__setitem__(0, index), setToolTip=Mock(),
+        count=lambda: len(entries), setVisible=Mock())
     condition = SearchFilter('collection', '1,2,3,4,5,6,7')
     upgrade.w.current_chain_result = replace(upgrade.w.current_chain_result,
                                              evaluated_plan=FilterPlan(include=(FilterGroup((condition,)),)))
     upgrade.display_results = partial(WorkflowUpgrade.display_results, upgrade)
     upgrade.refresh = Mock()
     WorkflowUpgrade.search_finished(upgrade)
-    assert upgrade.result_mode.currentData() == '__toolbar__'
+    assert upgrade.result_mode.currentData() is None
+    assert upgrade.effective_sort_key() == 'width'
+    upgrade.result_mode.setVisible.assert_called_with(False)
     assert [im.id for im in upgrade.w.grid_view.set_images.call_args.args[0]] == [1,2,3,4]
 
 
 def test_folder_only_results_can_still_use_explicit_image_preferences(images):
     upgrade = presenter(images)
+    upgrade.w.simple_search.scores = {images[0].id: 1.0}
     WorkflowUpgrade.display_results(upgrade)
     upgrade.w.simple_search.sort.assert_called_once()
 

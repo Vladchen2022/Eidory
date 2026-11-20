@@ -13,15 +13,12 @@ from PySide6.QtWidgets import (
 
 from eidory.core.browser_image_search import BrowserImageSearch, start_browser_image_search
 from eidory.core.web_hd_search import (
-    MAX_CANDIDATES, load_candidate, prepare_query, replace_with_candidate, search_configured_provider,
+    MAX_CANDIDATES, format_dimensions, load_candidate, prepare_query, replace_with_candidate,
+    search_configured_provider,
 )
 from eidory.core.web_search_credentials import environment_key, has_saved_key, set_saved_key
 from eidory.ui.board_image_loader import BoardImageLoader
 from eidory.ui.image_preview_dialog import PreviewImageView
-
-
-def _dimensions(size):
-    return f'{size[0]:,} × {size[1]:,}'
 
 
 class WebSearchSettings(QWidget):
@@ -180,7 +177,6 @@ class WebHDSearchDialog(QDialog):
         except ValueError:
             cloud_configured = False
         self.cloud_search_button.setVisible(not self.compare_only and cloud_configured)
-        self.cloud_configured = cloud_configured
         tools.addStretch()
         self.url_button = self._button(tools, '粘贴图片链接…', self._add_url)
         self.url_button.setVisible(not self.compare_only)
@@ -289,13 +285,13 @@ class WebHDSearchDialog(QDialog):
 
     def _query_ready(self, query):
         self.query = query
-        self.original_label.setText(f'原图 · {_dimensions(query.size)} · {self.image.file_name}')
+        self.original_label.setText(f'原图 · {format_dimensions(query.size)} · {self.image.file_name}')
         self.loader.request(('before', query.checksum), [str(query.path)], 2600, urgent=True)
         if self.initial_candidate_file:
             path, self.initial_candidate_file = self.initial_candidate_file, ''
             self._load_candidate(file=path)
         else:
-            self.status.setText('Google 搜图会通过临时链接发送不含拍摄信息的预览。下载高清版后，可拖到图片墙的原图上。')
+            self.status.setText('Google 搜图会通过临时链接发送不含拍摄信息的预览。可把下载的候选拖到右侧，或粘贴图片直链。')
             if self.open_google:
                 self._search_in_browser()
 
@@ -312,11 +308,8 @@ class WebHDSearchDialog(QDialog):
         self.w._web_hd_browser_search = search
         if previous:
             previous.close()
-        message = '已打开 Google 搜图。下载高清版后，将文件拖到原缩略图上。'
-        self.status.setText(message)
-        self.w.statusBar().showMessage(message, 8000)
-        if not self.cloud_configured:
-            self.accept()
+        self.status.setText('已打开 Google Lens。可在「Exact matches」中打开来源网站，下载原尺寸图片后拖到右侧，或粘贴图片直链。')
+        self.w.statusBar().showMessage('已打开 Google Lens。找到候选后，切回 Eidory 的对比窗口。', 8000)
 
     def _search(self):
         self.status.setText('正在联网搜索并核对网上的原图副本…')
@@ -376,7 +369,7 @@ class WebHDSearchDialog(QDialog):
         self.choices.clear()
         for index, item in enumerate(self.candidates, start=1):
             host = urlsplit(item.source).hostname if item.source.startswith(('http://', 'https://')) else None
-            self.choices.addItem(f'{index} · {_dimensions(item.size)} · {host or item.source}', item)
+            self.choices.addItem(f'{index} · {format_dimensions(item.size)} · {host or item.source}', item)
         self.choices.setCurrentIndex(0)
         self.choices.blockSignals(False)
         self._select_candidate()
@@ -480,7 +473,7 @@ class WebHDSearchDialog(QDialog):
         if not candidate or self.loaded_candidate != candidate.path:
             return
         button = QMessageBox.question(self, '替换原图', f'{self.image.file_name}\n'
-                                     f'{_dimensions(self.query.size)} → {_dimensions(candidate.size)}\n\n'
+                                     f'{format_dimensions(self.query.size)} → {format_dimensions(candidate.size)}\n\n'
                                      '原文件会备份，标签、标注、向量、AI 信息和项目关联会保留。',
                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
                                      QMessageBox.StandardButton.Cancel)

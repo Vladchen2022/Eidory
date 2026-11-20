@@ -1003,7 +1003,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.resize(1500, 900)
             window.show()
             self.app.processEvents()
-            project_id = store.create_temporary_project("测试参考集", [image_id], kind="quick")
+            project_id = store.create_temporary_project("测试参考集", [image_id], kind="semantic")
             window._show_temporary_project_board(project_id)
             window.root_splitter.setSizes([LEFT_SIDEBAR_WIDTH, 900, RIGHT_SIDEBAR_WIDTH])
             self.app.processEvents()
@@ -2244,7 +2244,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
             self.assertFalse(window.board_toggle_local_display_button.isEnabled())
             window.close()
 
-    def test_detail_note_and_favorite_auto_save_without_renaming_file(self) -> None:
+    def test_detail_note_auto_saves_without_renaming_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             paths = AppPaths(
                 data_dir=Path(tmp) / "data",
@@ -2280,13 +2280,11 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window.file_name_input.setText("not-renamed.jpg")
             window.note_input.setPlainText("new note")
             window._save_pending_note()
-            window.favorite_checkbox.setChecked(True)
             self.app.processEvents()
 
             updated = store.get_image(image_id)
             self.assertIsNotNone(updated)
             self.assertEqual(updated.note, "new note")
-            self.assertTrue(updated.is_favorite)
             self.assertEqual(updated.file_name, "original.jpg")
             self.assertTrue(image_path.exists())
             self.assertFalse((library / "not-renamed.jpg").exists())
@@ -2651,8 +2649,8 @@ class MainWindowContextMenuTest(unittest.TestCase):
 
             with patch("eidory.ui.main_window.TagPickerDialog") as picker_cls:
                 picker = picker_cls.return_value
-                picker.exec.return_value = QDialog.DialogCode.Accepted
-                picker.selected_tags.return_value = ["参考", "机械"]
+                picker.exec.side_effect = lambda: [picker_cls.call_args.kwargs["apply_tag"](name)
+                                                    for name in ("参考", "机械")]
                 window._tag_panel_pick_tags()
 
             self.assertEqual(store.get_image_tags(image_id), ["参考", "机械"])
@@ -2682,20 +2680,24 @@ class MainWindowContextMenuTest(unittest.TestCase):
             )
             store.set_image_tags(image_id, ["室内", "机械", "夜晚"])
 
-            dialog = TagPickerDialog(store.list_tags_with_counts())
+            dialog = TagPickerDialog(
+                store.list_tags_with_counts(),
+                apply_tag=lambda name: store.add_tags_to_images([image_id], [name]),
+            )
             dialog.search_input.setText("机")
             self.app.processEvents()
             self.assertEqual(dialog.tag_list.count(), 1)
             item = dialog.tag_list.item(0)
             self.assertEqual(item.data(Qt.ItemDataRole.UserRole), "机械")
-            item.setCheckState(Qt.CheckState.Checked)
+            dialog.search_input.returnPressed.emit()
+            self.assertIn("已添加", dialog.tag_list.item(0).text())
             dialog.search_input.setText("新标签")
             self.app.processEvents()
             self.assertTrue(dialog.create_button.isEnabled())
             dialog.create_button.click()
             self.app.processEvents()
 
-            self.assertEqual(dialog.selected_tags(), ["机械", "新标签"])
+            self.assertIn("新标签", store.get_image_tags(image_id))
             dialog.close()
 
     def test_sidebar_tag_page_picker_adds_existing_and_new_tags(self) -> None:
@@ -2739,8 +2741,8 @@ class MainWindowContextMenuTest(unittest.TestCase):
 
             with patch("eidory.ui.main_window.TagPickerDialog") as picker_cls:
                 picker = picker_cls.return_value
-                picker.exec.return_value = QDialog.DialogCode.Accepted
-                picker.selected_tags.return_value = ["室内", "新标签"]
+                picker.exec.side_effect = lambda: [picker_cls.call_args.kwargs["apply_tag"](name)
+                                                    for name in ("室内", "新标签")]
                 window._tag_panel_pick_tags()
 
             self.assertEqual(store.get_image_tags(first_id), ["室内", "新标签"])
@@ -4378,11 +4380,11 @@ class MainWindowContextMenuTest(unittest.TestCase):
                     "对比查看",
                     "AI 放大…",
                     "查找相似图片",
-                    "搜索高清图片…",
+                    "搜索高清图片（Google）…",
                     "文件与导出",
-                    "收藏与标签",
+                    "标签",
                     "语义探针项目",
-                    "暂时收藏",
+                    "加入暂时收藏",
                     "文件夹归类",
                     "当前结果",
                 ],
@@ -4392,8 +4394,8 @@ class MainWindowContextMenuTest(unittest.TestCase):
                 ["打开源文件", "进入此图片所在的文件夹", "在 Finder 中显示", "复制路径", "导出选中图片", "移除图片…"],
             )
             self.assertEqual(
-                self._submenu_texts(menu, "收藏与标签"),
-                ["收藏选中 1 张", "取消收藏", "批量添加标签", "清除选中图片标签"],
+                self._submenu_texts(menu, "标签"),
+                ["添加标签…", "清除选中图片标签"],
             )
             self.assertEqual(
                 self._submenu_texts(menu, "语义探针项目"),
@@ -4402,10 +4404,6 @@ class MainWindowContextMenuTest(unittest.TestCase):
                     "加入已有语义探针项目",
                     "从当前语义探针项目移除",
                 ],
-            )
-            self.assertEqual(
-                self._submenu_texts(menu, "暂时收藏"),
-                ["新建暂时收藏", "加入已有暂时收藏", "从当前暂时收藏移除"],
             )
             self.assertEqual(
                 self._submenu_texts(menu, "文件夹归类"),
@@ -5452,7 +5450,6 @@ class MainWindowContextMenuTest(unittest.TestCase):
             self.assertTrue(window.project_sidebar_expanded_sections["search"])
             self.assertFalse(window.project_sidebar_expanded_sections["creative"])
             self.assertFalse(window.project_sidebar_expanded_sections["temporary"])
-            self.assertFalse(window.project_sidebar_expanded_sections["quick"])
             search_item = next(
                 item
                 for item in (window.temp_project_list.item(index) for index in range(window.temp_project_list.count()))
@@ -5477,57 +5474,6 @@ class MainWindowContextMenuTest(unittest.TestCase):
             window._show_current_project_board()
             self.assertEqual(window.center_result_stack.currentWidget(), window.grid_view)
             self.assertIn("搜索结果集只使用图片墙", window.statusBar().currentMessage())
-            window.close()
-
-    def test_adding_selection_to_quick_project_expands_quick_section_without_opening_board(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            paths = AppPaths(
-                data_dir=Path(tmp) / "data",
-                thumbnail_dir=Path(tmp) / "data" / "thumbs",
-                database_path=Path(tmp) / "data" / "eidory.sqlite3",
-                log_dir=Path(tmp) / "data" / "logs",
-            )
-            paths.ensure()
-            store = MetadataStore(paths.database_path)
-            store.initialize()
-            folder_id = store.add_folder(str(Path(tmp) / "library"))
-            first_id, _state = store.upsert_image(
-                folder_id=folder_id,
-                file_path=str(Path(tmp) / "library" / "first.jpg"),
-                file_size=123,
-                width=100,
-                height=100,
-                created_time_ns=None,
-                modified_time_ns=1,
-            )
-            second_id, _state = store.upsert_image(
-                folder_id=folder_id,
-                file_path=str(Path(tmp) / "library" / "second.jpg"),
-                file_size=123,
-                width=100,
-                height=100,
-                created_time_ns=None,
-                modified_time_ns=2,
-            )
-            project_id = store.create_temporary_project("临时收藏", [first_id], kind="quick")
-            window = MainWindow(paths=paths, store=store)
-            window.show()
-            self.app.processEvents()
-            window.grid_view.set_images(store.images_by_ids([second_id]), selected_image_ids=[second_id])
-
-            window._add_selection_to_temporary_project(project_id)
-
-            self.assertEqual(store.temporary_project_image_ids(project_id), [first_id, second_id])
-            self.assertTrue(window.project_sidebar_expanded_sections["quick"])
-            self.assertFalse(window.project_sidebar_expanded_sections["creative"])
-            self.assertFalse(window.project_sidebar_expanded_sections["temporary"])
-            quick_item = next(
-                item
-                for item in (window.temp_project_list.item(index) for index in range(window.temp_project_list.count()))
-                if item.data(PROJECT_LIST_KIND_ROLE) == "quick"
-            )
-            self.assertEqual(quick_item.data(PROJECT_LIST_ID_ROLE), project_id)
-            self.assertNotEqual(window.center_result_stack.currentWidget(), window.project_board_view)
             window.close()
 
     def test_saving_selection_to_creative_node_expands_creative_section_without_opening_board(self) -> None:
@@ -5571,7 +5517,6 @@ class MainWindowContextMenuTest(unittest.TestCase):
             self.assertEqual(store.creative_node_image_ids(int(root_id)), [image_id])
             self.assertTrue(window.project_sidebar_expanded_sections["creative"])
             self.assertFalse(window.project_sidebar_expanded_sections["temporary"])
-            self.assertFalse(window.project_sidebar_expanded_sections["quick"])
             creative_item = next(
                 item
                 for item in (window.temp_project_list.item(index) for index in range(window.temp_project_list.count()))
@@ -6202,7 +6147,7 @@ class MainWindowContextMenuTest(unittest.TestCase):
                 modified_time_ns=1,
             )
             temporary_id = store.create_temporary_project("临时参考", [image_id], kind="semantic")
-            quick_id = store.create_temporary_project("临时收藏", [image_id], kind="quick")
+            store.create_temporary_project("临时收藏", [image_id], kind="quick")
             search_id = store.create_temporary_project("搜索结果", [image_id], kind="search")
             creative_id = store.create_creative_project(
                 title="故事项目",
@@ -6220,13 +6165,13 @@ class MainWindowContextMenuTest(unittest.TestCase):
             self.app.processEvents()
 
             texts = [window.temp_project_list.item(index).text() for index in range(window.temp_project_list.count())]
-            self.assertEqual(texts, ["创作节点项目", "语义探针项目", "暂时收藏", "搜索结果集"])
+            self.assertEqual(texts, ["创作节点项目", "语义探针项目", "搜索结果集"])
             self.assertEqual(
                 [
                     window.temp_project_list.item(index).data(PROJECT_LIST_SECTION_ID_ROLE)
                     for index in range(window.temp_project_list.count())
                 ],
-                ["creative", "temporary", "quick", "search"],
+                ["creative", "temporary", "search"],
             )
             self.assertEqual(
                 [
@@ -6244,7 +6189,6 @@ class MainWindowContextMenuTest(unittest.TestCase):
             )
             self.assertEqual(creative_item.data(PROJECT_LIST_ID_ROLE), creative_id)
             self.assertFalse(window.project_sidebar_expanded_sections["temporary"])
-            self.assertFalse(window.project_sidebar_expanded_sections["quick"])
             self.assertFalse(window.project_sidebar_expanded_sections["search"])
             self._expand_project_sidebar_section(window, "temporary")
             temporary_item = next(
@@ -6254,18 +6198,6 @@ class MainWindowContextMenuTest(unittest.TestCase):
             )
             self.assertEqual(temporary_item.data(PROJECT_LIST_ID_ROLE), temporary_id)
             self.assertFalse(window.project_sidebar_expanded_sections["creative"])
-            self.assertFalse(window.project_sidebar_expanded_sections["quick"])
-            self.assertFalse(window.project_sidebar_expanded_sections["search"])
-            self._expand_project_sidebar_section(window, "quick")
-            quick_item = next(
-                item
-                for item in (window.temp_project_list.item(index) for index in range(window.temp_project_list.count()))
-                if item.data(PROJECT_LIST_KIND_ROLE) == "quick"
-            )
-            self.assertEqual(quick_item.data(PROJECT_LIST_ID_ROLE), quick_id)
-            self.assertIn("临时收藏", quick_item.text())
-            self.assertFalse(window.project_sidebar_expanded_sections["creative"])
-            self.assertFalse(window.project_sidebar_expanded_sections["temporary"])
             self.assertFalse(window.project_sidebar_expanded_sections["search"])
             self._expand_project_sidebar_section(window, "search")
             search_item = next(
@@ -6277,7 +6209,6 @@ class MainWindowContextMenuTest(unittest.TestCase):
             self.assertIn("搜索结果", search_item.text())
             self.assertFalse(window.project_sidebar_expanded_sections["creative"])
             self.assertFalse(window.project_sidebar_expanded_sections["temporary"])
-            self.assertFalse(window.project_sidebar_expanded_sections["quick"])
             window.close()
 
     def test_selecting_creative_project_from_project_sidebar_opens_board(self) -> None:
@@ -9087,6 +9018,12 @@ class MainWindowContextMenuTest(unittest.TestCase):
             ]
 
             self.assertEqual(len(temporary), 1)
+            sidebar_names = [
+                window.collection_tree.topLevelItem(row).text(0)
+                for row in range(window.collection_tree.topLevelItemCount())
+            ]
+            self.assertNotIn(TEMPORARY_IMPORT_COLLECTION_NAME, sidebar_names)
+            self.assertEqual(sidebar_names.count("暂时收藏"), 1)
             window.close()
 
     def test_project_board_external_file_imports_are_processed_one_by_one(self) -> None:

@@ -72,6 +72,10 @@ ON images(is_missing, (width * height), id);
 CREATE INDEX IF NOT EXISTS idx_images_thumbnail_path ON images(thumbnail_path)
 WHERE thumbnail_path IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS temporary_favorites (
+    image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS library_trash (
     image_id INTEGER PRIMARY KEY,
     file_path TEXT NOT NULL UNIQUE,
@@ -513,3 +517,11 @@ CREATE TABLE IF NOT EXISTS image_replacements (
     payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_replacement_image ON image_replacements(image_id, created_at);
+
+CREATE TABLE IF NOT EXISTS replacement_trash (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    replacement_id TEXT NOT NULL UNIQUE REFERENCES image_replacements(id) ON DELETE CASCADE,
+    stored_path TEXT NOT NULL,
+    image_json TEXT NOT NULL,
+    deleted_at TEXT NOT NULL
+);

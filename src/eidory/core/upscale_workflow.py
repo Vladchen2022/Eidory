@@ -13,7 +13,7 @@ from PIL import Image, ImageCms
 import requests
 
 from eidory.core.comfy_reference import ACTIVE_STATES, GeneratedReferences
-from eidory.core.image_loader import open_local_image, oriented_pixels
+from eidory.core.image_loader import open_local_image, oriented_pixels, srgb_pixels
 from eidory.core.image_upscale import UpscaleJobs, ImageReplacement, _replacement_exif, output_size, processing_input_size
 from eidory.core.time_utils import utc_now_iso
 
@@ -192,11 +192,12 @@ class UpscaleWorkflow(UpscaleJobs):
             raise ValueError('目标文件已存在，请换一个文件名。')
         target.parent.mkdir(parents=True, exist_ok=True)
         stage = target.with_name('.eidory-export-' + uuid.uuid4().hex + '.part')
+        applied = job.get('applied_result_path') if job['state'] == 'applied' else None
         try:
-            with open_local_image(job['file_path']) as result, open_local_image(job['original_path']) as original:
+            with open_local_image(applied or job['file_path']) as result, open_local_image(applied or job['original_path']) as original:
                 if result.size != (job['target_width'], job['target_height']):
                     raise ValueError('候选尺寸不正确，未保存。')
-                result = result.convert('RGB')
+                result = srgb_pixels(result, strict=False) if applied else result.convert('RGB')
                 if 'A' in original.getbands() or 'transparency' in original.info:
                     alpha = oriented_pixels(original).convert('RGBA').getchannel('A')
                     result.putalpha(alpha.resize(result.size, Image.Resampling.LANCZOS))

@@ -249,7 +249,8 @@ class PreviewAIJobs(GeneratedReferences):
                 job['references'] = prepare_creation_references(
                     self.store, self.root / 'inputs' / key, references, graph, prompt.strip())
             if mode == 'edit':
-                job['tone'] = tone_options(new=True)
+                whole_image = not drawing
+                job['tone'] = tone_options(new=not whole_image)
                 image = self.store.get_image(image_id)
                 if not image or image.is_missing:
                     raise ValueError('原图不存在。')
@@ -264,22 +265,33 @@ class PreviewAIJobs(GeneratedReferences):
                 with open_local_image(backup) as original:
                     pixels = srgb_pixels(original)
                     hard = raster_mask(drawing or [], pixels.size)
-                    if not hard.getbbox():
-                        raise ValueError('请先涂选需要修改的区域。')
+                    if whole_image:
+                        hard.paste(255, (0, 0, *pixels.size))
+                        blend = hard
+                    else:
+                        if not hard.getbbox():
+                            raise ValueError('蒙版已擦空。请清空蒙版以编辑整张图，或重新涂选局部。')
+                        blend = raster_mask(drawing, pixels.size, feather=feather)
                     pixels.save(folder / 'input.png')
-                    hard.convert('RGB').save(folder / 'mask.png')
-                    raster_mask(drawing, pixels.size, feather=feather).save(folder / 'blend.png')
+                    (hard if whole_image else hard.convert('RGB')).save(folder / 'mask.png')
+                    blend.save(folder / 'blend.png')
                 job.update(source_path=str(source), source_digest=sha, source_info=info,
                            original_path=str(backup), input_path=str(folder/'input.png'),
                            mask_path=str(folder/'mask.png'), blend_path=str(folder/'blend.png'),
-                           drawing=deepcopy(drawing), feather=feather,
+                           whole_image=whole_image, drawing=deepcopy(drawing), feather=feather,
                            target_width=info['width'], target_height=info['height'])
                 del graph['5']
                 graph['9'] = {'class_type': 'LoadImage', 'inputs': {'image': ''}}
-                graph['16'] = {'class_type': 'LoadImage', 'inputs': {'image': ''}}
-                graph['4']['inputs'].update(vae=['3', 0], **{'images.image_1': ['9', 0], 'images.image_2': ['16', 0]})
-                graph['4']['inputs']['prompt'] = ('<image1> 是原图。<image2> 是对齐的黑白区域遮罩，不是图片内容。'
-                    '只在白色区域执行修改，黑色区域保持原样，不要画出遮罩。保持原有构图、光照和未指定的细节。修改要求：'+prompt.strip())
+                encoder = graph['4']['inputs']
+                encoder.update(vae=['3', 0], **{'images.image_1': ['9', 0]})
+                if whole_image:
+                    instruction = '<image1> 是要编辑的原图。按要求修改，保留未指定的细节。'
+                else:
+                    graph['16'] = {'class_type': 'LoadImage', 'inputs': {'image': ''}}
+                    encoder['images.image_2'] = ['16', 0]
+                    instruction = ('<image1> 是原图。<image2> 是对齐的黑白区域遮罩，不是图片内容。'
+                                   '只在白色区域执行修改，黑色区域保持原样，不要画出遮罩。保持原有构图、光照和未指定的细节。')
+                encoder['prompt'] = instruction + '修改要求：' + prompt.strip()
                 graph['6']['inputs']['latent_image'] = ['4', 2]
             job['workflow'] = graph
             self.save(job)
@@ -302,7 +314,9 @@ class PreviewAIJobs(GeneratedReferences):
                     uploads = [(item['load_node'], folder / item['input_file']) for item in job['references']]
                     subfolder = 'EidoryReference/' + job['id']
                 else:
-                    uploads = [('9', job['input_path']), ('16', job['mask_path'])]
+                    uploads = [('9', job['input_path'])]
+                    if not job.get('whole_image'):
+                        uploads.append(('16', job['mask_path']))
                     subfolder = 'EidoryEdit'
                 for node, path in uploads:
                     with open(path, 'rb') as stream:
@@ -412,7 +426,7 @@ class PreviewAIJobs(GeneratedReferences):
                 (board.get('project_id'), board.get('node_id'))).fetchone()
             return (row[0] if row[0] == row[1] else f'{row[0]} / {row[1]}') if row else None
         if board.get('kind') == 'temporary':
-            row = conn.execute("SELECT name FROM temporary_projects WHERE id=? AND kind<>'search'",
+            row = conn.execute("SELECT name FROM temporary_projects WHERE id=? AND kind='semantic'",
                                (board.get('project_id'),)).fetchone()
             return row[0] if row else None
         return None
@@ -429,7 +443,7 @@ class PreviewAIJobs(GeneratedReferences):
         with self.store.connect(readonly=True) as conn:
             temporary = conn.execute(f"""SELECT p.id FROM temporary_projects p
                 JOIN temporary_project_images t ON t.project_id=p.id
-                WHERE p.kind<>'search' AND t.image_id IN ({placeholders})
+                WHERE p.kind='semantic' AND t.image_id IN ({placeholders})
                 GROUP BY p.id HAVING COUNT(DISTINCT t.image_id)=?""", (*image_ids, len(image_ids))).fetchall()
             creative = conn.execute(f"""WITH RECURSIVE matches(node_id,image_id) AS (
                 SELECT node_id,image_id FROM creative_node_images WHERE image_id IN ({placeholders})
@@ -546,8 +560,7 @@ class PreviewAIJobs(GeneratedReferences):
                 (folder_id, str(target), target.name, stat.st_size, timestamp_ns_to_iso(stat.st_mtime_ns),
                  stat.st_mtime_ns, now, image_id))
             if collection_id is not None:
-                conn.execute('INSERT OR IGNORE INTO image_collections(image_id,collection_id,created_at) VALUES(?,?,?)',
-                             (image_id, collection_id, now))
+                self.store._assign_collection_images(conn, [image_id], collection_id, now)
             job.update(state='adopted', saved_path=str(target), file_path=str(target), error='')
             self.save(job, conn)
         try:
@@ -588,7 +601,7 @@ class PreviewAIJobs(GeneratedReferences):
                 file_path=str(target), file_size=stat.st_size, width=width, height=height,
                 created_time_ns=getattr(stat, 'st_birthtime_ns', None), modified_time_ns=stat.st_mtime_ns, duration_ms=None)
             if collection_id:
-                conn.execute('INSERT OR IGNORE INTO image_collections(image_id,collection_id,created_at) VALUES(?,?,?)', (image_id, collection_id, now))
+                self.store._assign_collection_images(conn, [image_id], collection_id, now)
             label = {'generate': 'AI 生图', 'edit': 'AI 编辑副本'}[job['mode']]
             conn.execute('UPDATE images SET note=? WHERE id=?', (label, image_id))
             job.update(state='adopted', saved_image_id=image_id, saved_path=str(target))

@@ -48,7 +48,7 @@ class UpscaleBatchReview(QDialog):
         self.copy.clicked.connect(self.export_copy)
         self.discard = QPushButton('放弃结果，保留原图')
         self.discard.clicked.connect(lambda: self.decide('discard'))
-        self.undo = QPushButton('撤销本张决定')
+        self.undo = QPushButton('撤销丢弃')
         self.undo.clicked.connect(self.undo_decision)
         from eidory.ui.review_actions import describe_review_actions
         describe_review_actions(self.copy, self.adopt, self.discard)
@@ -104,6 +104,13 @@ class UpscaleBatchReview(QDialog):
                              (f"\n{job['error']}" if job.get('error') else ''))
         before = job.get('comparison_path') or job.get('input_path') or job.get('original_path') or str(source)
         after = job.get('file_path') if job['state'] in {'ready', 'applied', 'exported', 'discarded'} and not job.get('purged_at') else None
+        if job['state'] == 'applied' and job.get('applied_result_path'):
+            before, after = job['applied_result_path'], None
+            self.view.before_label = '结果'
+        else:
+            self.view.before_label = '原图'
+            if job['state'] == 'restored':
+                before = str(source)
         key = (job['id'], before, after)
         if self.load_key != key:
             self.load_key = key
@@ -120,9 +127,7 @@ class UpscaleBatchReview(QDialog):
         self.adopt.setEnabled(ready)
         self.copy.setEnabled(ready)
         self.discard.setEnabled(ready)
-        self.undo.setEnabled(not busy and not job.get('purged_at') and
-                             (job['state'] == 'discarded' or (job['state'] == 'applied' and
-                              (self.c.replacements.latest(job['image_id']) or {}).get('job_id') == job['id'])))
+        self.undo.setEnabled(not busy and not job.get('purged_at') and job['state'] == 'discarded')
         self.previous.setEnabled(not busy and index > 0)
         self.next.setEnabled(not busy and index < len(jobs)-1)
         self.later.setEnabled(not busy and any(j['state'] == 'ready' and j['id'] != self.job_id for j in jobs))
@@ -218,21 +223,11 @@ class UpscaleBatchReview(QDialog):
         if not self.undo.isEnabled():
             return
         job = self.c.repo.get(self.job_id)
-        def operation():
-            if job['state'] == 'discarded':
-                return self.c.repo.discard(job['id'], undo=True)
-            image = self.c.replacements.restore(job['image_id'])
-            restored = self.c.repo.get(job['id'])
-            restored.update(state='ready', error='')
-            self.c.repo.save(restored)
-            return image
-        def done(value):
-            if job['state'] == 'applied':
-                self.c.media_changed(value)
+        def done(_value):
             if not self.closed:
-                self.status.setText('已撤销本张决定，恢复待审核。')
+                self.status.setText('已撤销丢弃，恢复待审核。')
                 self.refresh()
-        self.c.run(operation, done, stage='撤销审核决定', job_id=job['id'])
+        self.c.run(lambda: self.c.repo.discard(job['id'], undo=True), done, stage='撤销丢弃', job_id=job['id'])
 
     def done(self, result):
         if self.closed:

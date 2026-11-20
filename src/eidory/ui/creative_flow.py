@@ -1232,7 +1232,7 @@ class CreativeFlow(QObject):
                                                 else '没有足够相关的参考图，可以返回构思调整关键词。')
                 else:
                     self.search_context.setText(f'按「{node.title}」{source}匹配')
-            elif target and target != '__toolbar__':
+            elif target:
                 self.search_context.setText(f'仅看「{target}」')
             else:
                 self.search_context.setText('综合参考')

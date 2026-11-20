@@ -17,7 +17,7 @@ from eidory.core.ai_vision import (
 )
 from eidory.core.color_features import COLOR_VECTOR_DIM
 from eidory.core.duplicate_detection import ImageHashCacheRecord
-from eidory.core.metadata_store import MetadataStore, TEMPORARY_PROJECT_COLORS
+from eidory.core.metadata_store import MetadataStore, TEMPORARY_FAVORITES_FILTER, TEMPORARY_PROJECT_COLORS
 
 
 class MetadataStoreTest(unittest.TestCase):
@@ -225,6 +225,69 @@ class MetadataStoreTest(unittest.TestCase):
             self.assertTrue(image.is_favorite)
             self.assertEqual(image.note, "warm light reference")
             self.assertEqual(reopened.get_image_tags(image_id), ["灯光", "赛博朋克"])
+
+    def test_migrates_quick_project_links_without_reviving_removed_favorites(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MetadataStore(Path(tmp) / "eidory.sqlite3")
+            store.initialize()
+            folder_id = store.add_folder(tmp)
+            image_ids = [
+                store.upsert_image(
+                    folder_id=folder_id, file_path=str(Path(tmp) / name),
+                    file_size=100, width=10, height=10, created_time_ns=None,
+                    modified_time_ns=1,
+                )[0]
+                for name in ("first.jpg", "second.jpg", "removed.jpg")
+            ]
+            first, second, removed = image_ids
+            store.update_favorites(image_ids, True)
+            store.create_temporary_project("原有收藏", [first], kind="quick")
+            store.create_temporary_project("稍后看", [first, second], kind="quick")
+            store.set_setting("migration.favorites_to_quick_project", "1")
+            with store.connect() as conn:
+                conn.execute("UPDATE images SET board_only = 1 WHERE id = ?", (second,))
+                conn.execute("DROP TABLE temporary_favorites")
+                conn.execute("DELETE FROM app_settings WHERE key = 'migration.temporary_favorites'")
+
+            store.initialize()
+            self.assertEqual(store.image_ids_for_virtual_filter(TEMPORARY_FAVORITES_FILTER), {first, second})
+            self.assertEqual({image.id for image in store.list_images(virtual_filter=TEMPORARY_FAVORITES_FILTER)},
+                             {first, second})
+            self.assertEqual(store.count_images_for_virtual_filter(TEMPORARY_FAVORITES_FILTER), 2)
+            self.assertEqual(store.add_temporary_favorites([second, removed]), 1)
+            self.assertEqual(store.remove_temporary_favorites([first]), 1)
+            store.initialize()
+            self.assertEqual(store.image_ids_for_virtual_filter(TEMPORARY_FAVORITES_FILTER), {second, removed})
+
+    def test_merges_existing_temporary_storage_and_preserves_removed_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MetadataStore(Path(tmp) / "eidory.sqlite3")
+            store.initialize()
+            folder_id = store.add_folder(tmp)
+            top = store.create_collection("临时文件夹")
+            child = store.create_collection("子目录", parent_id=top)
+            first, second = [
+                store.upsert_image(
+                    folder_id=folder_id, file_path=str(Path(tmp) / name),
+                    file_size=100, width=10, height=10, created_time_ns=None,
+                    modified_time_ns=1,
+                )[0]
+                for name in ("first.jpg", "second.jpg")
+            ]
+            with store.connect() as conn:
+                conn.execute("DELETE FROM app_settings WHERE key = 'migration.temporary_import_favorites'")
+                conn.execute(
+                    "INSERT INTO image_collections(image_id, collection_id, created_at) VALUES (?, ?, 'old')",
+                    (first, child),
+                )
+            store.initialize()
+            self.assertEqual(store.image_ids_for_virtual_filter(TEMPORARY_FAVORITES_FILTER), {first})
+            self.assertEqual(store.add_temporary_favorites([first]), 0)
+            self.assertEqual(store.remove_temporary_favorites([first]), 1)
+            self.assertEqual(store.assign_images_to_collection([first, second], child), 1)
+            store.initialize()
+            self.assertEqual(store.image_ids_for_virtual_filter(TEMPORARY_FAVORITES_FILTER), {second})
+            self.assertEqual(store.image_ids_for_collection(child), {first, second})
 
     def test_path_prefix_remap_updates_folders_and_recovers_missing_images(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

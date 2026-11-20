@@ -156,7 +156,7 @@ def test_discard_advances_only_within_batch_and_can_be_undone(review, library, a
     assert dialog.job_id == jobs[0]['id']
 
 
-def test_adopt_changes_one_source_then_next_and_undo_restores(review, library, app):
+def test_adopt_changes_one_source_then_next_with_restore_only_in_recycle_bin(review, library):
     c, dialog, jobs = review
     hashes = [digest(i.file_path) for i in library[2]]
     dialog.decide('adopt')
@@ -164,11 +164,13 @@ def test_adopt_changes_one_source_then_next_and_undo_restores(review, library, a
     assert dialog.job_id == jobs[1]['id']
     assert digest(library[2][0].file_path) != hashes[0]
     assert [digest(i.file_path) for i in library[2][1:]] == hashes[1:]
-    dialog.move(-1); wait_loaded(dialog, app)
-    assert dialog.undo.isEnabled()
+    dialog.move(-1)
+    assert not dialog.undo.isEnabled()
     dialog.undo_decision()
-    assert digest(library[2][0].file_path) == hashes[0]
-    assert c.repo.get(jobs[0]['id'])['state'] == 'ready'
+    assert digest(library[2][0].file_path) != hashes[0]
+    assert c.repo.get(jobs[0]['id'])['state'] == 'applied'
+    entry, = c.repo.store.trash_images_for_display()
+    assert digest(entry.file_path) == hashes[0]
 
 
 def test_external_change_prevents_adoption_and_does_not_advance(review, library):

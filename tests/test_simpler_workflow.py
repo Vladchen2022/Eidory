@@ -14,13 +14,15 @@ from eidory.core.search_filters import FilterPlan, FilterGroup, SearchFilter
 from eidory.ui.compare_dialog import ImageCompareDialog
 
 
-def test_filters_update_after_pause_without_apply(window):
+def test_filters_wait_for_search_even_after_pause(window):
     w = window
     w.filter_panel.put_condition('include', 0, PLANE)
     QTest.qWait(650); w._poll_events()
+    assert len(w.grid_view.images()) == 4
+    w.filter_panel.apply_button.click(); w._poll_events()
     assert {i.file_name for i in w.grid_view.images()} == {'red-plane.png', 'blue-plane.png'}
     assert w.filter_panel.apply_button.isHidden()
-    w.filter_panel.clear_draft()
+    w.filter_panel.clear_button.click()
     QTest.qWait(650); w._poll_events()
     assert len(w.grid_view.images()) == 4
 

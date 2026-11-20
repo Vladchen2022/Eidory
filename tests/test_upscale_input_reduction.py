@@ -7,7 +7,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 
 from test_filter_workflow import app, library, window
-from test_image_upscale import annotate, annotations
+from test_image_upscale import annotate, annotations, restore_recycled
 from eidory.core.comfy_reference import ComfyClient
 from eidory.core.image_upscale import ImageReplacement, UpscaleJobs, digest, processing_input_size
 from eidory.core.preview_annotations import AnnotationStore, Stroke
@@ -122,7 +122,7 @@ def test_adopt_and_restore_reduced_input_result_preserves_original_and_annotatio
     assert result.width == 4096 < source.width
     assert annotations(store, source.id) == before
     assert notes.load(source.id)[0] == ink
-    restored = replacement.restore(source.id)
+    restored = restore_recycled(replacement, source.id)
     assert (restored.width, restored.height) == (source.width, source.height)
     assert digest(source.file_path) == original_hash
     assert annotations(store, source.id) == before

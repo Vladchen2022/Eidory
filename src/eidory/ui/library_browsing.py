@@ -15,18 +15,22 @@ class GalleryReader(QObject):
         self.serial = 0
         self.loaded.connect(self.accept)
 
-    def request(self, *, append, reveal_image_id=None):
+    def request(self, *, append, reveal_image_id=None, search_return=None):
         w = self._window()
         self.serial += 1
         serial = self.serial
         args = dict(text_query=w.current_keyword_query, status_filter=w._selected_status_filter(),
                     tag_ids=[], tag_match_mode='any', folder_path_prefix=w._selected_folder_path_prefix(),
                     collection_id=w._selected_collection_id(), virtual_filter=w._selected_virtual_filter(),
-                    limit=w.page_size, offset=w.grid_view.rowCount() if append else 0,
+                    limit=max(w.page_size, search_return.loaded_count) if search_return else w.page_size,
+                    offset=w.grid_view.rowCount() if append else 0,
                     sort_key=w._database_sort_key(), sort_desc=w.current_sort_desc)
         selected = w.grid_view.selected_image_ids()
         current = w.grid_view.current_image()
         current_id = current.id if current else None
+        if search_return is not None:
+            selected = search_return.selected_ids
+            current_id = search_return.source_image_id
         # Clearing a scrolled wall resets its scrollbar synchronously. A
         # load-more request from that signal would supersede this first page.
         w._loading_more_images = True
@@ -41,17 +45,25 @@ class GalleryReader(QObject):
             try:
                 if reveal_image_id is not None:
                     position = w.store.image_position_in_collection(reveal_image_id, args['collection_id'],
+                        folder_path_prefix=args['folder_path_prefix'], virtual_filter=args['virtual_filter'],
                         sort_key=args['sort_key'], sort_desc=args['sort_desc'])
                     if position is not None:
                         args['limit'] = max(args['limit'], (position // w.page_size + 1) * w.page_size)
                 result = w.store.list_images(**args)
+                if current_id is not None and search_return is not None and all(im.id != current_id for im in result):
+                    # Imports can move the source beyond the pages previously loaded.
+                    all_images = w.store.list_images(**{**args, 'limit': None})
+                    position = next((i for i, im in enumerate(all_images) if im.id == current_id), None)
+                    if position is not None:
+                        args['limit'] = max(args['limit'], (position // w.page_size + 1) * w.page_size)
+                        result = all_images[:args['limit']]
             except Exception as exc:
                 logging.getLogger('eidory.runtime').exception('Gallery query failed')
                 result = exc
             elapsed = time.perf_counter() - start
             if elapsed > .08:
                 logging.getLogger('eidory.runtime').info('Gallery query %.0fms offset=%s limit=%s', elapsed*1000, args['offset'], args['limit'])
-            self.loaded.emit((token, append, reveal_image_id, args['limit'], result, selected, current_id))
+            self.loaded.emit((token, append, reveal_image_id, args['limit'], result, selected, current_id, search_return))
         # Initial construction has no interactive window yet. Later reads never
         # block UI input. Tests can execute the same worker synchronously.
         if not w.isVisible():
@@ -60,7 +72,7 @@ class GalleryReader(QObject):
             w._loading_more_images = False
 
     def accept(self, payload):
-        token, append, reveal, limit, result, selected, current_id = payload
+        token, append, reveal, limit, result, selected, current_id, search_return = payload
         w = self._window()
         if w._closing or token[0] != self.serial:
             return
@@ -75,18 +87,24 @@ class GalleryReader(QObject):
             if append:
                 w.grid_view.append_images(result)
             else:
+                if search_return is not None and search_return.manual_order:
+                    w.manual_result_order_ids = list(search_return.manual_order)
+                    result = w._apply_manual_result_order(result)
                 w.grid_view.set_images(result, selected_image_ids=selected, current_image_id=current_id)
             w.current_offset = w.grid_view.rowCount()
-            w.load_more_button.setEnabled(len(result) >= limit)
+            w.load_more_button.setEnabled(len(result) >= limit and not w.manual_result_order_ids)
         finally:
             w._loading_more_images = False
         w._set_result_status(f'已加载 {w.current_offset} 张')
         if reveal is not None:
             w.grid_view.select_image_id(reveal)
+        if search_return is not None:
+            w.grid_view.restore_scroll_position(search_return.scroll, reveal_if_hidden=current_id)
+            w.grid_view.setFocus()
 
 
 class LibraryBrowsingMixin:
-    def _reload_images(self, *, reveal_image_id: int | None = None) -> None:
+    def _reload_images(self, *, reveal_image_id: int | None = None, search_return=None) -> None:
         self.semantic_search_revision += 1
         if hasattr(self, "filter_workflow"):
             self.filter_workflow.follow_sidebar()
@@ -134,7 +152,7 @@ class LibraryBrowsingMixin:
         self.current_duplicate_badges = {}
         self._show_gallery_view()
         self.load_more_button.setEnabled(True)
-        self._gallery_request(append=False, reveal_image_id=reveal_image_id)
+        self._gallery_request(append=False, reveal_image_id=reveal_image_id, search_return=search_return)
         self._update_search_diagnostics([])
         self._refresh_feedback_buttons(self.selected_image)
         self._refresh_filter_chain_ui()
@@ -151,10 +169,10 @@ class LibraryBrowsingMixin:
         if self._can_load_more_library_page():
             self._gallery_request(append=True)
 
-    def _gallery_request(self, *, append, reveal_image_id=None):
+    def _gallery_request(self, *, append, reveal_image_id=None, search_return=None):
         if not hasattr(self, '_gallery_reader'):
             self._gallery_reader = GalleryReader(self)
-        self._gallery_reader.request(append=append, reveal_image_id=reveal_image_id)
+        self._gallery_reader.request(append=append, reveal_image_id=reveal_image_id, search_return=search_return)
 
     def _can_load_more_library_page(self) -> bool:
         return (

@@ -536,7 +536,7 @@ class CreativeWorkspace(QObject):
             view = state["view"]
             if source == 'phrases' and isinstance(view, dict):
                 try:
-                    plan = FilterPlan.from_payload(view.get('filter_plan', {})).with_reference_keywords(names)
+                    plan = FilterPlan.from_payload(view.get('filter_plan', {}), reference_names=names)
                 except ValueError:
                     pass  # The normal view loader reports invalid saved filters.
                 else:

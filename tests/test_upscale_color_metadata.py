@@ -10,7 +10,7 @@ from PySide6.QtTest import QTest
 import pytest
 
 from test_filter_workflow import app, library, window
-from test_image_upscale import annotate, annotations
+from test_image_upscale import annotate, annotations, restore_recycled
 from eidory.core.comfy_reference import ComfyClient
 from eidory.core.image_upscale import ImageReplacement, UpscaleJobs, digest, source_info
 from eidory.core.image_loader import oriented_pixels
@@ -100,7 +100,7 @@ def test_gray_icc_input_replace_and_full_restore(library, tmp_path, fmt, alpha):
             assert ImageCms.ImageCmsProfile(io.BytesIO(actual.info['icc_profile'])).profile.xcolor_space.strip() == 'RGB'
         if alpha:
             assert actual.getchannel('A').getextrema() == (96, 96)
-    replacement.restore(image.id)
+    restore_recycled(replacement, image.id)
     assert digest(source) == before
 
 
@@ -135,7 +135,7 @@ def test_undefined_exif_rationals_do_not_block_prepare_replace_or_restore(librar
         assert actual.size == ((120, 160) if orientation == 6 else (160, 120))
     assert set(replacement.latest(image.id)['metadata_omissions']) == {'IFD0/34665/37377', 'IFD0/34665/37380'}
     assert annotations(repo.store, image.id) == semantics
-    replacement.restore(image.id)
+    restore_recycled(replacement, image.id)
     assert digest(source) == before
     assert annotations(repo.store, image.id) == semantics
     info = source_info(source)
@@ -157,10 +157,9 @@ def test_replacement_reports_skipped_camera_parameters_in_panel(window, app, lib
     panel.replace.click()
     QTest.qWait(30)
     assert '已跳过 2 项无效拍摄参数' in panel.status.text()
-    assert panel.restore.isVisible()
     assert repo.get(job['id'])['state'] == 'applied'
-    panel.restore.click()
-    QTest.qWait(30)
+    replacement = window.image_upscaler.replacements
+    window.image_upscaler.media_changed(restore_recycled(replacement, image.id))
     assert '已跳过' not in panel.status.text()
     assert digest(source) == job['source_digest']
 
@@ -192,7 +191,7 @@ def test_rgb_profile_round_trip_remains_usable(library, tmp_path, fmt):
     with Image.open(source) as actual:
         assert actual.info['icc_profile'] == profile
         assert actual.mode == ('RGBA' if fmt == 'PNG' else 'RGB')
-    replacement.restore(image.id)
+    restore_recycled(replacement, image.id)
     assert digest(source) == before
 
 

@@ -49,6 +49,10 @@ class HDCandidate:
     page: str = ''
 
 
+def format_dimensions(size):
+    return f'{size[0]:,} × {size[1]:,}'
+
+
 def _signature(pixels):
     small = pixels.resize((32, 32), Image.Resampling.LANCZOS)
     if 'A' in small.getbands():
@@ -127,15 +131,17 @@ def candidate_info(query, path):
         width, height = image.size
         if image.getexif().get(274, 1) in (5, 6, 7, 8):
             width, height = height, width
-        if width < query.size[0] or height < query.size[1] or (width, height) == query.size:
-            raise ValueError('候选尺寸没有超过原图。')
+        size = width, height
+        comparison = f'候选 {format_dimensions(size)}，原图 {format_dimensions(query.size)}。'
+        if width < query.size[0] or height < query.size[1] or size == query.size:
+            raise ValueError(f'{comparison} 候选尺寸不足，请从来源网站下载原尺寸图片。')
         ratio = (width * query.size[1]) / (height * query.size[0])
         if min(ratio, 1 / ratio) < .985:
-            raise ValueError('候选的画面比例与原图不符。')
+            raise ValueError(f'{comparison} 候选的画面比例与原图不符。')
         signature = _signature(srgb_pixels(image, strict=False))
     if not _same_frame(query.signature, signature):
-        raise ValueError('候选与原图的完整画面不够一致。')
-    return width, height
+        raise ValueError(f'{comparison} 候选与原图的完整画面不够一致。')
+    return size
 
 
 def _links(annotation):

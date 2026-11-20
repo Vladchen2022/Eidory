@@ -1444,7 +1444,6 @@ class ImagePreviewDialog(QDialog):
     generateRequested = Signal(object)
     editRequested = Signal(object)
     collectRequested = Signal(object)
-    favoriteChanged = Signal(object)
     feedbackSaved = Signal(object, str)
     indexRemoved = Signal(object)
     annotationMembershipChanged = Signal(int)
@@ -1675,7 +1674,6 @@ class ImagePreviewDialog(QDialog):
         self.video_position_slider = QSlider(Qt.Orientation.Horizontal)
         self.video_position_slider.setRange(0, 0)
         self.video_time_label = QLabel("00:00 / 00:00")
-        self.favorite_checkbox = QCheckBox("收藏")
         self.compare_toggle_button = QPushButton("对比切换")
         self.compare_toggle_button.setCheckable(True)
         self.compare_toggle_button.setToolTip("在原图和高级处理结果之间切换")
@@ -1752,7 +1750,6 @@ class ImagePreviewDialog(QDialog):
                        self.saturation_reset_button):
             saturation_row.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
         controls.addWidget(saturation_widget)
-        controls.addWidget(self.favorite_checkbox)
         controls.addWidget(self.compare_toggle_button)
         controls.addWidget(self.save_render_button)
         controls.addWidget(self.copy_render_button)
@@ -1793,7 +1790,6 @@ class ImagePreviewDialog(QDialog):
         self.mirror_button.toggled.connect(self._set_mirrored_preview)
         self.saturation_slider.valueChanged.connect(self._queue_saturation_preview_changed)
         self.saturation_reset_button.clicked.connect(self._reset_saturation_preview)
-        self.favorite_checkbox.toggled.connect(self._save_favorite)
         self.compare_toggle_button.toggled.connect(self._set_linetop_compare_original)
         self.save_render_button.clicked.connect(self._save_linetop_render_as)
         self.copy_render_button.clicked.connect(self._copy_linetop_render_to_clipboard)
@@ -2053,9 +2049,6 @@ class ImagePreviewDialog(QDialog):
             self._stop_video()
             return
 
-        self.favorite_checkbox.blockSignals(True)
-        self.favorite_checkbox.setChecked(image.is_favorite)
-        self.favorite_checkbox.blockSignals(False)
         self.remove_index_button.setEnabled(True)
         self._refresh_feedback_buttons(image)
         self._update_info(image)
@@ -4138,15 +4131,6 @@ class ImagePreviewDialog(QDialog):
             button.blockSignals(True)
             button.setChecked(True)
             button.blockSignals(False)
-
-    def _save_favorite(self, checked: bool) -> None:
-        image = self.current_image()
-        if image is None:
-            return
-        self.store.update_favorite(image.id, checked)
-        updated = replace(image, is_favorite=checked)
-        self.images[self.index] = updated
-        self.favoriteChanged.emit(updated)
 
     def _save_feedback(self, label: str) -> None:
         image = self.current_image()

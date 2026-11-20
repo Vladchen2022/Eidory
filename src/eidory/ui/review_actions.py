@@ -10,6 +10,6 @@ def describe_review_actions(copy, replace, discard, *, copy_is_generated=False):
                     ("" if copy_is_generated else "原图保持不变。"))
     copy.setProperty("variant", "primary")
     replace.setText("替换原图")
-    replace.setToolTip("用结果更新原图的文件位置；可从原图备份恢复。")
+    replace.setToolTip("用 AI 结果替换当前位置的文件，原图将移入 Eidory 回收站。")
     discard.setText("放弃结果")
     discard.setToolTip("不采用此次结果；原图保持不变。")

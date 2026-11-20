@@ -7,7 +7,7 @@ from test_filter_workflow import app, library, window, FakeSearch, visible_names
 from eidory.core.filter_engine import FilterEngine, refresh_annotation_matches
 from eidory.core.preview_annotations import AnnotationStore, Stroke
 from eidory.core.search_filters import FilterGroup, FilterPlan, SearchFilter, filter_label, search_filter_from_payload
-from eidory.ui.filter_panel import FilterEditorDialog
+from eidory.ui.filter_panel import FilterConditionEditor
 
 
 INK = Stroke(((.1, .2), (.7, .8)), .01, "#E53935")
@@ -19,19 +19,18 @@ def save_ink(store, image, strokes=(INK,)):
 
 
 def test_annotation_editor_and_saved_plan_roundtrip(app):
-    dialog = FilterEditorDialog(condition=None, label_for=filter_label, pick_values=lambda *a: None)
-    dialog.kind_combo.setCurrentIndex(dialog.kind_combo.findText("标记"))
-    assert dialog.value_combo.currentText() == "含有标记"
-    assert dialog.strength_box.isHidden()
-    dialog.accept()
-    assert dialog.result_filter == MARKED
+    editor = FilterConditionEditor(condition=None, label_for=filter_label, pick_values=lambda *a: None)
+    editor.kind_combo.setCurrentIndex(editor.kind_combo.findText("标记"))
+    assert editor.value_combo.currentText() == "含有标记"
+    assert editor.strength_box.isHidden()
+    assert editor.condition() == MARKED
     assert filter_label(MARKED) == "标记：含有标记"
     plan = FilterPlan((FilterGroup((MARKED,)),), (FilterGroup((MARKED,)),))
     assert FilterPlan.from_payload(plan.to_payload()) == plan
     assert search_filter_from_payload({"kind": "annotation", "value": "unsupported"}) is None
-    edit = FilterEditorDialog(condition=MARKED, label_for=filter_label, pick_values=lambda *a: None)
+    edit = FilterConditionEditor(condition=MARKED, label_for=filter_label, pick_values=lambda *a: None)
     assert edit.kind_combo.currentData() == "annotation"
-    edit.reject()
+    assert edit.condition() == MARKED
 
 
 def test_annotation_keep_exclude_and_combination_respect_scope(library):

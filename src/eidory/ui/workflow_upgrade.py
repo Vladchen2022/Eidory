@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog
 
 from eidory.core.project_state import ProjectStateStore, REFERENCE_STATUSES, PURPOSES, capture_project
 from eidory.core.search_targets import resolved_targets, target_signature
-from eidory.core.filter_engine import rank_phrase_results, result_filter_matches
+from eidory.core.filter_engine import joint_semantic_query, rank_phrase_results, result_filter_matches
 from eidory.ui.wrapping_layout import WrappingLayout
 
 
@@ -101,12 +101,14 @@ class WorkflowUpgrade(QObject):
         self.results_bar = QWidget()
         results = QHBoxLayout(self.results_bar)
         results.setContentsMargins(0, 0, 0, 0)
+        self.view_label = QLabel('查看')
+        results.addWidget(self.view_label)
         self.result_mode = QComboBox()
-        self.result_mode.setAccessibleName('候选视图')
+        self.result_mode.setAccessibleName('按命中条件查看结果')
         self.result_mode.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.result_mode.setMinimumContentsLength(7)
         self.result_mode.setMaximumWidth(160)
-        self.result_mode.addItem('综合推荐', None)
+        self.result_mode.addItem('全部结果', None)
         self.result_mode.currentIndexChanged.connect(self.result_mode_changed)
         results.addWidget(self.result_mode)
         w.filter_panel.result_row.insertWidget(1, self.results_bar)
@@ -162,7 +164,7 @@ class WorkflowUpgrade(QObject):
             self.status.setCurrentIndex(self.status.findData(d['status']))
             self.purpose.setCurrentIndex(self.purpose.findData(d['purpose']))
             self.collection_bar.setVisible(self.w.current_result_mode == 'creative_node' and self.w.center_result_stack.currentWidget() is self.w.grid_view)
-            self.results_bar.setVisible(bool(getattr(self, 'match_ids', None)) and
+            self.results_bar.setVisible(bool(getattr(self, 'match_ids', None) or getattr(self, 'has_similarity_rank', False)) and
                 self.w.current_result_mode == 'search_chain' and self.w.center_result_stack.currentWidget() is self.w.grid_view)
         finally:
             self.refreshing = False
@@ -248,45 +250,50 @@ class WorkflowUpgrade(QObject):
         if search_return is not None:
             current = search_return.result_mode
             self._toolbar_sort_requested = search_return.toolbar_sort
+        plan = result.evaluated_plan
+        reference = bool(result.reference_matches)
+        badge_filters = (plan.reference if reference else plan.positive_filters) if plan else ()
+        self.has_similarity_rank = any(f.kind == 'similar' for f in badge_filters)
+        include_groups = [group for group in plan.include if group.filters] if plan else []
+        joint_order = (not reference and len(include_groups) == 1 and
+                       joint_semantic_query(include_groups[0], plan.quick_include) in result.joint_semantic_scores)
         self.result_mode.blockSignals(True)
         self.result_mode.clear()
-        self.result_mode.addItem('综合推荐', None)
-        self.result_mode.addItem('按工具栏排序', '__toolbar__')
+        self.result_mode.addItem('全部结果', None)
         allowed = {im.id for im in self.w.current_chain_filtered_images}
         self.match_badges = {}
         self.match_ids = {}
         self.match_reasons = {}
         self.refinement_reasons = {}
         self.match_result = result
-        plan = result.evaluated_plan
-        reference = bool(result.reference_matches)
-        badge_filters = (plan.reference if reference else plan.positive_filters) if plan else ()
         for f in badge_filters:
             if f.kind != 'semantic':
                 continue
             key = str(f.value)
             matches = [im for im in result_filter_matches(result, f) if im.id in allowed]
-            ids = {im.id for im in matches}
-            self.match_ids[key] = ids
-            self.result_mode.addItem(f'{key[:32]} · {len(ids)} 张', key)
+            self.match_ids.setdefault(key, set()).update(im.id for im in matches)
             for im in matches:
                 self.match_reasons.setdefault(im.id, {})[key] = im.score
+        if not joint_order:
+            for key, ids in self.match_ids.items():
+                self.result_mode.addItem(f'{key[:32]} · {len(ids)} 张', key)
         badge_prefix = '关键词：' if reference else '命中：'
         for image_id, reasons in self.match_reasons.items():
             ordered = sorted(reasons.items(), key=lambda hit: (-(hit[1] or 0), hit[0]))
             self.match_reasons[image_id] = ordered
-            self.match_badges[image_id] = [badge_prefix + key[:20] for key, _ in ordered]
+            if reference or image_id not in result.all_keep_image_ids:
+                self.match_badges[image_id] = [badge_prefix + key[:20] for key, _ in ordered]
         if reference and plan:
             for condition in dict.fromkeys(plan.refinement_include):
                 label = str(condition.value) if condition.kind == 'semantic' else self.w._filter_label(condition)
                 for im in result.refinement_matches.get(condition, ()):
                     if im.id in allowed:
                         self.refinement_reasons.setdefault(im.id, []).append((label, im.score))
-        # Folder/tag/size filters have no recommendation rank to choose from.
-        if not self.match_ids:
-            current = '__toolbar__'
         self.result_mode.setCurrentIndex(max(0, self.result_mode.findData(current)))
         self.result_mode.blockSignals(False)
+        show_subsets = self.result_mode.count() > 1 and any(ids != allowed for ids in self.match_ids.values())
+        self.view_label.setVisible(show_subsets)
+        self.result_mode.setVisible(show_subsets)
         self.display_results()
         self.refresh()
 
@@ -301,25 +308,53 @@ class WorkflowUpgrade(QObject):
         if hasattr(self.w, 'simple_search'):
             # A pending preference result must not override a newer sort action.
             self.w.simple_search.serial += 1
-        if self.result_mode.currentData() is None:
-            previous = self.result_mode.blockSignals(True)
-            self.result_mode.setCurrentIndex(max(0, self.result_mode.findData('__toolbar__')))
-            self.result_mode.blockSignals(previous)
 
     def request_recommendation_sort(self):
         self._toolbar_sort_requested = False
-        if self.result_mode.currentData() == '__toolbar__':
-            previous = self.result_mode.blockSignals(True)
-            self.result_mode.setCurrentIndex(0)
-            self.result_mode.blockSignals(previous)
+        self.w._clear_manual_result_order()
+
+    def has_relevance_order(self):
+        w = self.w
+        if w.current_result_mode != 'search_chain':
+            return False
+        plan = w.current_chain_result.evaluated_plan
+        return bool((plan and any(f.kind in {'semantic', 'similar', 'color'} for f in plan.positive_filters))
+                    or (hasattr(w, 'simple_search') and w.simple_search.scores))
+
+    def effective_sort_key(self):
+        if self.w.manual_result_order_ids:
+            return 'manual'
+        if not self._toolbar_sort_requested and self.has_relevance_order():
+            return 'relevance'
+        return self.w.current_sort_key
+
+    def sync_sort_controls(self):
+        w = self.w
+        if w._applying_view_payload:
+            return
+        combo = w.sort_combo
+        key = self.effective_sort_key()
+        blocked = combo.blockSignals(True)
+        try:
+            for value, label, available in (('relevance', '相关度优先', self.has_relevance_order()),
+                                            ('manual', '当前手动顺序', key == 'manual')):
+                index = combo.findData(value)
+                if available and index < 0:
+                    combo.insertItem(0, label, value)
+                elif not available and index >= 0:
+                    combo.removeItem(index)
+            combo.setCurrentIndex(combo.findData(key))
+        finally:
+            combo.blockSignals(blocked)
+        fixed_order = key in {'relevance', 'manual'} or (key == 'default' and w.current_result_mode == 'search_chain')
+        w.sort_order_combo.setProperty('fixedOrder', fixed_order)
+        w.sort_order_combo.setVisible(not combo.isHidden() and not fixed_order)
+        if hasattr(w, 'responsive_chrome'):
+            w.responsive_chrome.update_sort_label()
 
     def result_mode_changed(self, *_args):
-        mode = self.result_mode.currentData()
-        if mode is None:
-            self.request_recommendation_sort()
-        elif mode == '__toolbar__':
-            self.request_toolbar_sort()
         self.display_results()
+        self.w.filter_workflow.sync()
 
     def display_results(self, *_args):
         if self.w.current_result_mode != 'search_chain':
@@ -327,28 +362,38 @@ class WorkflowUpgrade(QObject):
         selected = self.w.grid_view.selected_image_ids()
         images = self.w.current_chain_filtered_images
         target = self.result_mode.currentData()
-        toolbar_order = (self._toolbar_sort_requested or target == '__toolbar__'
-                         or bool(self.w.manual_result_order_ids))
+        self.sync_sort_controls()
+        key = self.effective_sort_key()
+        result = self.w.current_chain_result
+        preferences = getattr(self.w, 'simple_search', None)
+        visible_ids = None
+        if (key == 'relevance' and result.filters_applied and preferences and preferences.scores
+                and (self.w.result_excluded_image_ids or self.w.result_excluded_collection_ids)):
+            # Preference ranking weights positions within the list. Rank the original
+            # matches first so hiding a folder cannot reorder the surviving images.
+            visible_ids = {im.id for im in images}
+            images = [im for im in result.images if im.id not in result.excluded_image_ids]
         scores = {}
-        if target and target != '__toolbar__':
-            images = [im for im in images if im.id in self.match_ids.get(target, set())]
-            result = self.w.current_chain_result
+        if target:
             plan = result.evaluated_plan
             filters = plan.reference if result.reference_matches else plan.positive_filters
             scores = {im.id: im.score for f in filters
                       if f.kind == 'semantic' and str(f.value) == target
                       for im in result_filter_matches(result, f)}
-        if toolbar_order:
-            if scores and self.w.current_sort_key == 'score':
+            target_ids = scores.keys() if visible_ids is not None else self.match_ids.get(target, set())
+            images = [im for im in images if im.id in target_ids]
+        if key != 'relevance':
+            if scores and key == 'score':
                 images = [replace(im, score=scores.get(im.id)) for im in images]
             images = self.w._sort_images(images)
         elif target:
             images = sorted(images, key=lambda im: (-(scores.get(im.id) or 0), im.id))
         else:
-            result = self.w.current_chain_result
             images = rank_phrase_results(images, result)
-        if not toolbar_order and hasattr(self.w, "simple_search"):
-            images = self.w.simple_search.sort(images)
+        if key == 'relevance' and preferences:
+            images = preferences.sort(images)
+        if visible_ids is not None:
+            images = [im for im in images if im.id in visible_ids]
         badges = self.w.store.creative_node_image_badges(self.w.current_creative_project_id) if self.w.current_creative_project_id else {}
         node = self.w._current_creative_node()
         self.decorate_references(self.w.current_creative_project_id, badges, node.id if node else None)
@@ -356,9 +401,7 @@ class WorkflowUpgrade(QObject):
             badges.setdefault(image_id, []).extend(reasons)
         self.w.grid_view.set_images(images, badges_by_image_id=badges)
         self.w.grid_view.select_image_ids(selected)
-        guidance = ('总体场景优先；细节图也须与总体场景相关' if self.w.current_chain_result.reference_matches
-                    else '分别检索，合并去重')
-        self.result_mode.setToolTip(f'当前视图 {len(images)} 张 · {guidance}')
+        self.result_mode.setToolTip(f'当前显示 {len(images)} 张，可按命中条件查看')
         if hasattr(self.w, 'creative_flow'):
             self.w.creative_flow.refresh_search_status()
 

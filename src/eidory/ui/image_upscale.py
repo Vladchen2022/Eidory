@@ -23,7 +23,7 @@ from eidory.core.upscale_workflow import UpscaleWorkflow
 from eidory.ui.board_image_loader import BoardImageLoader
 from eidory.ui.wrapping_layout import WrappingLayout
 
-LABELS = dict(STATE_LABELS, waiting='已加入本机队列', exported='已保存为新图片，原图保留', applied='已替换原图，原有信息保留', restored='已恢复原图', discarded='已丢弃结果，原图未改变；可撤销丢弃')
+LABELS = dict(STATE_LABELS, waiting='已加入本机队列', exported='已保存为新图片，原图保留', applied='已替换，原图已移入回收站', restored='已恢复原图', discarded='已丢弃结果，原图未改变；可撤销丢弃')
 FIXED_FACTORS = (2, 4)
 
 
@@ -163,8 +163,9 @@ class UpscalePanel(QWidget):
         self.info = None
         self.inspection_pending = True
         self.job = None
-        self.selected_job_id = None
+        self.selected_job_id = self.initial_job_id(image)
         self.load_key = None
+        self.load_generation = 0
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle('AI 放大 · ' + image.file_name)
         self.resize(1080, 780)
@@ -222,8 +223,6 @@ class UpscalePanel(QWidget):
         hint.setWordWrap(True)
         hint.setMaximumWidth(285)
         row.addWidget(hint)
-        self.restore = QPushButton('恢复原图')
-        self.restore.clicked.connect(controller.restore)
         self.discard = QPushButton('丢弃结果')
         self.discard.clicked.connect(controller.discard)
         self.replace = QPushButton('替换原图')
@@ -232,7 +231,7 @@ class UpscalePanel(QWidget):
         self.export.clicked.connect(controller.export_copy)
         from eidory.ui.review_actions import describe_review_actions
         describe_review_actions(self.export, self.replace, self.discard)
-        for action in (self.export, self.replace, self.discard, self.restore):
+        for action in (self.export, self.replace, self.discard):
             row.addWidget(action)
         tasks = QPushButton('任务与结果')
         tasks.clicked.connect(controller.open_tasks)
@@ -259,31 +258,48 @@ class UpscalePanel(QWidget):
         self.parameters_changed()
         self.refresh()
 
+    def initial_job_id(self, image):
+        for job in self.c.repo.all(image.id, states=ACTIVE_STATES | {'ready', 'paused', 'waiting'}):
+            if job['state'] != 'ready':
+                return job['id']
+            if job.get('source_path') != image.file_path or not job.get('original_path'):
+                continue
+            try:
+                current = Path(image.file_path).stat()
+                snapshot = Path(job['original_path']).stat()
+            except OSError:
+                continue
+            if (current.st_size, current.st_mtime_ns) == (snapshot.st_size, snapshot.st_mtime_ns):
+                return job['id']
+        return None
+
     def select_history(self, _):
         self.selected_job_id = self.history.currentData()
-        self.load_key = None
         self.refresh()
         if self.job:
             self.status.setText(self.job.get('error') or LABELS.get(self.job['state'], self.job['state']))
+        else:
+            self.status.setText('以下显示当前图片，可直接开始放大。')
 
     def loaded(self, token, image, path):
-        if token[0] == self.load_key:
+        if token[0] == self.load_generation:
             if image.isNull():
                 self.status.setText('图片读取失败，请检查源文件是否仍存在。')
             else:
                 self.view.set_image(token[1], image)
 
-    def load_images(self, before, after=None):
-        key = (before, after)
+    def load_images(self, before, after=None, *, revision=None):
+        key = (before, after, revision)
         if key == self.load_key:
             return
         self.load_key = key
+        self.load_generation += 1
         self.loader.reset()
         self.view.before, self.view.after = QImage(), QImage()
         self.view.fit_mode = True
-        self.loader.request((key, 'before'), [before], 4096)
+        self.loader.request((self.load_generation, 'before'), [before], 4096)
         if after:
-            self.loader.request((key, 'after'), [after], 4096)
+            self.loader.request((self.load_generation, 'after'), [after], 4096)
         self.view.update()
 
     def locked_job(self):
@@ -373,12 +389,13 @@ class UpscalePanel(QWidget):
         active = self.c.repo.active()
         busy = self.c.working or self.c.w._database_maintenance_active
         jobs = self.c.repo.all(self.image_id)
-        job = next((j for j in jobs if j['id'] == self.selected_job_id), jobs[0] if jobs else None)
+        job = next((j for j in jobs if j['id'] == self.selected_job_id), None)
         with QSignalBlocker(self.history):
             self.history.clear()
+            self.history.addItem('当前图片 / 新任务', None)
             for j in jobs:
                 self.history.addItem(f"{j['created_at'][:19].replace('T', ' ')} · {j.get('factor', 0):g}× · {LABELS.get(j['state'], j['state'])}", j['id'])
-            self.history.setCurrentIndex(self.history.findData(job['id']) if job else -1)
+            self.history.setCurrentIndex(self.history.findData(job['id']) if job else 0)
         self.history.setVisible(bool(jobs))
         self.job = job
         # Reopening a running/completed candidate must show its submitted settings.
@@ -391,7 +408,7 @@ class UpscalePanel(QWidget):
                 self.edge.setValue(max(job['target_width'], job['target_height']))
             self.edge.setVisible(self.mode.currentIndex() == 2)
         self.update_dimensions()
-        self.start.setText('再次放大' if job and job['state'] == 'applied' else '开始放大')
+        self.start.setText('使用当前图片放大' if job and not self.locked_job() else '开始放大')
         if job and job['state'] == 'paused':
             self.start.setText('继续核对原任务')
         if job and job['state'] == 'applied' and self.info:
@@ -399,7 +416,7 @@ class UpscalePanel(QWidget):
                 info = self.processing_info()
                 w, h = output_size(info['width'], info['height'], self.factor())
                 if not self.reduced_input():
-                    self.dimensions.setText(f"再次放大：{self.info['width']} × {self.info['height']} → {w} × {h} · 下方保留上次对比")
+                    self.dimensions.setText(f"再次放大：{self.info['width']} × {self.info['height']} → {w} × {h}")
             except ValueError:
                 pass
         ready = bool(job and job['state'] == 'ready')
@@ -425,16 +442,18 @@ class UpscalePanel(QWidget):
         self.export.setEnabled(bool(job and job['state'] in {'ready', 'applied', 'exported'} and not job.get('purged_at')) and not busy)
         self.discard.setEnabled(bool(job and job['state'] in {'ready', 'discarded'} and not job.get('purged_at')) and not busy and not active)
         self.discard.setText('撤销放弃' if job and job['state'] == 'discarded' else '放弃结果')
-        self.restore.setVisible(bool(self.c.replacements.latest(self.image_id)))
-        self.restore.setEnabled(not busy and not active and not ready)
-        if job and job.get('original_path') and Path(job['original_path']).is_file():
+        show_applied = job and job['state'] == 'applied' and job.get('applied_result_path')
+        self.view.before_label = '结果' if show_applied else '原图'
+        if show_applied:
+            self.load_images(job['applied_result_path'])
+        elif job and job.get('original_path') and Path(job['original_path']).is_file():
             after = job.get('file_path') if job['state'] in {'ready', 'applied', 'exported'} else None
             before = job.get('comparison_path') or (job['original_path'] if job.get('input_reduced') else job.get('input_path', job['original_path']))
             self.load_images(before, after)
         elif self.info:
             image = self.c.w.store.get_image(self.image_id)
             if image:
-                self.load_images(image.file_path)
+                self.load_images(image.file_path, revision=(image.file_size, image.modified_time_ns))
 
     def release(self, *_):
         if self._released:
@@ -591,7 +610,6 @@ class ImageUpscaler(QObject):
         self.open(image, preview=preview)
         if self.panel:
             self.panel.selected_job_id = job_id
-            self.panel.load_key = None
             self.panel.refresh()
         if preview:
             preview.show()
@@ -730,7 +748,11 @@ class ImageUpscaler(QObject):
         def submit():
             job = self.repo.create(image_id, factor, url, reduce_input=reduce_input)
             return self.repo.submit(job['id'])
-        self.run(submit, self.updated)
+        def submitted(job):
+            if self.panel is panel:
+                panel.selected_job_id = job['id']
+            self.updated(job)
+        self.run(submit, submitted)
 
     def updated(self, job):
         if not job:
@@ -775,11 +797,6 @@ class ImageUpscaler(QObject):
             job = self.repo.get(self.panel.job['id'])
             self.run(lambda: self.replacements.replace(job), self.media_changed, stage='替换原图', job_id=job['id'])
 
-    def restore(self):
-        if self.panel:
-            image_id = self.panel.image_id
-            self.run(lambda: self.replacements.restore(image_id), self.media_changed)
-
     def media_changed(self, image):
         if not image:
             return
@@ -807,14 +824,18 @@ class ImageUpscaler(QObject):
             w.selected_image = image
             w._show_image_details(image)
         w._invalidate_near_duplicate_hash_cache()
+        w._refresh_collections()
+        if w._in_recycle_bin():
+            w._refresh_recycle_wall()
         if self.panel and self.panel.image_id == image.id:
+            self.panel.selected_job_id = None
+            self.panel.job = None
             self.panel.set_source_info(source_info(image.file_path))
             message = '操作完成，标签、AI 语义与项目引用保持不变。'
             record = self.replacements.latest(image.id)
             if record and record.get('metadata_omissions'):
-                message += f" 已跳过 {len(record['metadata_omissions'])} 项无效拍摄参数；恢复原图可还原原始文件。"
+                message += f" 已跳过 {len(record['metadata_omissions'])} 项无效拍摄参数。"
             self.panel.status.setText(message)
-            self.panel.load_key = None
         w.statusBar().showMessage('图片已更新，原有信息保留。')
 
     def close(self):

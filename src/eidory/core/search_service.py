@@ -2,16 +2,20 @@ from __future__ import annotations
 
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Sequence
 
 import numpy as np
 
 from eidory.core.color_features import encode_image_color, encode_query_color
+from eidory.core.duplicate_detection import reference_duplicate_scores
 from eidory.core.embedding_provider import EmbeddingProvider
+from eidory.core.image_loader import MAX_DECODED_IMAGE_PIXELS
+from eidory.core.media_types import SUPPORTED_IMAGE_EXTENSIONS
 from eidory.core.metadata_store import MetadataStore
 from eidory.core.vector_index import VectorIndex
+from eidory.core.visual_similarity import visual_signature, visual_similarity_score
 from eidory.models import ImageItem
 
 
@@ -36,6 +40,9 @@ def adaptive_candidate_limit(searchable_count: int) -> int:
 
 class SearchService:
     _COLOR_FEATURE_WRITE_BATCH_SIZE = 64
+    _SIMILAR_SHORTLIST_SIZE = 400
+    _MIN_IMAGE_COSINE = .65
+    _MIN_VISUAL_SIMILARITY = .60
 
     def __init__(
         self,
@@ -197,14 +204,11 @@ class SearchService:
         limit: int | None = None,
         orientation: str | None = None,
     ) -> SemanticSearchResult:
-        query_vector = self.image_embedding(image_id)
-        if query_vector is None:
+        reference = self.store.get_image(image_id)
+        if reference is None or reference.is_missing or reference.file_ext not in SUPPORTED_IMAGE_EXTENSIONS:
             return SemanticSearchResult(images=[], searchable_count=0, candidate_limit=0)
 
-        candidate_ids = self.store.searchable_image_ids_for_model(
-            model_name=self.embedding_provider.model_name,
-            model_revision=self.embedding_provider.model_revision,
-            embedding_dim=self.embedding_provider.dim,
+        scope = dict(
             folder_id=folder_id,
             folder_path_prefix=folder_path_prefix,
             collection_id=collection_id,
@@ -213,34 +217,51 @@ class SearchService:
             tag_match_mode=tag_match_mode,
             status_filter=status_filter,
             virtual_filter=virtual_filter,
-            orientation=orientation,
             excluded_folder_path_prefixes=excluded_folder_path_prefixes,
             excluded_collection_ids=excluded_collection_ids,
         )
-        candidate_ids = [candidate_id for candidate_id in candidate_ids if candidate_id != image_id]
-        if allowed_image_ids is not None:
-            candidate_ids = [candidate_id for candidate_id in candidate_ids if candidate_id in allowed_image_ids]
+        candidates = {
+            image.id: image for image in self.store.list_images(limit=None, **scope)
+            if image.id != image_id and image.file_ext in SUPPORTED_IMAGE_EXTENSIONS and not image.is_missing
+            and (allowed_image_ids is None or image.id in allowed_image_ids)
+        }
+        if orientation is not None:
+            candidates = {
+                iid: image for iid, image in candidates.items()
+                if image.width and image.height and (
+                    "landscape" if image.width / image.height > 1.08 else
+                    "portrait" if image.width / image.height < .92 else "square"
+                ) == orientation
+            }
+        searchable_count = len(candidates)
+        if not candidates or (limit is not None and limit <= 0):
+            return SemanticSearchResult(images=[], searchable_count=searchable_count, candidate_limit=0)
 
-        candidate_limit = adaptive_candidate_limit(len(candidate_ids))
-        if limit is not None:
-            candidate_limit = min(candidate_limit, limit)
-        if candidate_limit == 0:
-            return SemanticSearchResult(
-                images=[],
-                searchable_count=len(candidate_ids),
-                candidate_limit=0,
-            )
-
-        matches = self.vector_index.search(
-            query_vector,
-            candidate_limit,
-            allowed_image_ids=set(candidate_ids),
+        scores = reference_duplicate_scores(
+            reference, candidates.values(), self.store.image_hash_records([image_id, *candidates]),
+            cancelled=self._stop_event.is_set,
         )
-        image_ids = [matched_image_id for matched_image_id, _score in matches]
-        scores = {matched_image_id: score for matched_image_id, score in matches}
+        query_vector = self.image_embedding(image_id)
+        candidate_limit = len(scores)
+        if query_vector is not None and not self._stop_event.is_set():
+            remaining = candidates.keys() - scores.keys()
+            shortlist_size = min(len(remaining), self._SIMILAR_SHORTLIST_SIZE)
+            candidate_limit += shortlist_size
+            matches = self.vector_index.search(query_vector, shortlist_size, allowed_image_ids=remaining)
+            signature = visual_signature(reference, source_pixel_limit=MAX_DECODED_IMAGE_PIXELS) if matches else None
+            for matched_id, cosine in matches:
+                if cosine < self._MIN_IMAGE_COSINE or self._stop_event.is_set():
+                    break
+                if signature is not None:
+                    similarity = visual_similarity_score(reference, signature, candidates[matched_id], cosine)
+                    if similarity >= self._MIN_VISUAL_SIMILARITY:
+                        scores[matched_id] = min(.93, similarity)
+                elif cosine >= .78:
+                    scores[matched_id] = min(.93, cosine)
+        ordered_ids = sorted(scores, key=lambda iid: (-scores[iid], iid))
         return SemanticSearchResult(
-            images=self.store.images_by_ids(image_ids, scores),
-            searchable_count=len(candidate_ids),
+            images=[replace(candidates[iid], score=scores[iid]) for iid in ordered_ids[:limit]],
+            searchable_count=searchable_count,
             candidate_limit=candidate_limit,
         )
 

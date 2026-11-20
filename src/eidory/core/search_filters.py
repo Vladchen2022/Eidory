@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 
 from eidory.core.ai_vision import ai_vision_label
@@ -57,7 +57,34 @@ class FilterPlan:
     def has_refinements(self) -> bool:
         return bool(self.refinement_include or self.negative_filters)
 
-    def with_reference_keywords(self, names: list[str]) -> 'FilterPlan':
+    def with_grouped_quick_filters(self) -> "FilterPlan":
+        """Express older saved searches using only the editable group rules."""
+        if self.quick_include is None and self.quick_exclude is None:
+            return self
+        include, exclude = self.include, self.exclude
+        if self.quick_include is not None:
+            # The old keep field was required in every alternative. Distribute
+            # it across an ANY group so loading a preset cannot broaden it.
+            required = self.quick_include
+            groups = []
+            for group in include:
+                if not group.filters:
+                    continue
+                alternatives = ((f,) for f in group.filters) if group.match_mode == "any" else (group.filters,)
+                for terms in alternatives:
+                    groups.append(FilterGroup(tuple(dict.fromkeys((required, *terms)))))
+            include = tuple(dict.fromkeys(groups)) or (FilterGroup((required,)),)
+        if self.quick_exclude is not None:
+            # The old exclude field independently removed its matches.
+            groups = tuple(group for group in exclude if group.filters)
+            if len(groups) == 1 and (len(groups[0].filters) == 1 or groups[0].match_mode == "any"):
+                terms = tuple(dict.fromkeys((self.quick_exclude, *groups[0].filters)))
+                exclude = (FilterGroup(terms, "any"),)
+            else:
+                exclude = (FilterGroup((self.quick_exclude,)), *groups)
+        return replace(self, include=include, exclude=exclude, quick_include=None, quick_exclude=None)
+
+    def with_reference_keywords(self, names: Sequence[str]) -> 'FilterPlan':
         if not names:
             return self
         groups = list(self.include)
@@ -92,7 +119,7 @@ class FilterPlan:
         return result
 
     @classmethod
-    def from_payload(cls, payload: object) -> "FilterPlan":
+    def from_payload(cls, payload: object, *, reference_names: Sequence[str] | None = None) -> "FilterPlan":
         if not isinstance(payload, dict):
             raise ValueError("invalid filter plan")
         def groups(key):
@@ -121,7 +148,12 @@ class FilterPlan:
         reference = tuple(search_filter_from_payload(f) for f in raw_reference)
         if any(f is None or f.kind != 'semantic' or not str(f.value).strip() for f in reference):
             raise ValueError('invalid node search keyword')
-        return cls(groups("include"), groups("exclude"), quick("quick_include"), quick("quick_exclude"), reference)
+        plan = cls(groups("include"), groups("exclude"), quick("quick_include"), quick("quick_exclude"), reference)
+        if reference_names:
+            # Older node sessions stored their reference keywords together in
+            # an ANY group. Extract them before distributing a legacy quick gate.
+            plan = plan.with_reference_keywords(reference_names)
+        return plan.with_grouped_quick_filters()
 
 
 @dataclass(frozen=True)
@@ -146,6 +178,10 @@ class SearchChainResult:
     reference_matches: dict[SearchFilter, tuple[ImageItem, ...]] = field(default_factory=dict)
     refinement_matches: dict[SearchFilter, tuple[ImageItem, ...]] = field(default_factory=dict)
     reference_raw_matches: dict[SearchFilter, tuple[ImageItem, ...]] = field(default_factory=dict)
+    joint_semantic_scores: dict[str, tuple[ImageItem, ...]] = field(default_factory=dict)
+    all_keep_image_ids: frozenset[int] = frozenset()
+    exact_name_matches: tuple[ImageItem, ...] = ()
+    condition_match_counts: dict[SearchFilter, int] = field(default_factory=dict)
 
 
 VALID_FILTER_KINDS = {
@@ -231,30 +267,17 @@ def last_score_filter_kind(filters: Sequence[SearchFilter]) -> str | None:
     return None
 
 
-def format_filter_chain(
-    filters: Sequence[SearchFilter],
-    *,
-    image_label_for_id: Callable[[int], str] | None = None,
-) -> str:
+def format_filter_chain(filters: Sequence[SearchFilter]) -> str:
     if not filters:
         return "无"
-    return " > ".join(
-        filter_label(search_filter, image_label_for_id=image_label_for_id)
-        for search_filter in filters
-    )
+    return " > ".join(filter_label(search_filter) for search_filter in filters)
 
 
-def filter_label(
-    search_filter: SearchFilter,
-    *,
-    image_label_for_id: Callable[[int], str] | None = None,
-) -> str:
+def filter_label(search_filter: SearchFilter) -> str:
     if search_filter.kind == "semantic":
         return f"语义：{search_filter.value}"
     if search_filter.kind == "similar":
-        image_id = int(search_filter.value)
-        image_label = image_label_for_id(image_id) if image_label_for_id else f"#{image_id}"
-        return f"相似：{image_label}"
+        return "以图搜图 · 参考图"
     if search_filter.kind == "keyword":
         return f"关键词：{search_filter.value}"
     if search_filter.kind == "filename":
@@ -268,7 +291,7 @@ def filter_label(
     if search_filter.kind == "file_type":
         return f"类型：{file_type_filter_label(str(search_filter.value))}"
     if search_filter.kind == "status":
-        return "状态：" + {"favorite": "收藏", "unindexed": "未索引", "missing": "源文件丢失", "available": "文件可用"}.get(str(search_filter.value), str(search_filter.value))
+        return "状态：" + {"favorite": "旧收藏", "unindexed": "未索引", "missing": "源文件丢失", "available": "文件可用"}.get(str(search_filter.value), str(search_filter.value))
     if search_filter.kind == "annotation":
         return "标记：含有标记"
     if search_filter.kind == "orientation":

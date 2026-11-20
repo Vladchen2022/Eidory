@@ -256,8 +256,6 @@ def create_mcp_app(
             image_id = selection[0]
         batches.visible_images([image_id])
         result = search.similar_image_search(image_id, collection_id=folder_id, limit=limit, **batches.exclusions())
-        if result.searchable_count == 0 and search.image_embedding(image_id) is None:
-            raise ToolError("The source image has no vector in the active semantic index.")
         return batches.remember(result.images, result.searchable_count, folder_id)
 
     @server.tool(annotations=read_only, structured_output=True)

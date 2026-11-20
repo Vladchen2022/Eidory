@@ -201,6 +201,13 @@ overlay helper. Run the build script from the repository root.
 open dist/Eidory.app
 ```
 
+Quit Eidory before installing in Applications.
+
+```bash
+python3 scripts/install_macos_app.py dist/Eidory.app
+open /Applications/Eidory.app
+```
+
 Install the test dependencies in the source environment and run pytest.
 
 ```bash

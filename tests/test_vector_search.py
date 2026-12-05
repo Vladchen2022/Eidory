@@ -152,6 +152,22 @@ class VectorSearchTest(unittest.TestCase):
             self.assertEqual(scoped_to_blue.searchable_count, 1)
             self.assertEqual([image.id for image in scoped_to_blue.images], [blue_id])
 
+            parent = store.create_collection("父分类")
+            child = store.create_collection("子分类", parent_id=parent)
+            store.assign_images_to_collection([blue_id, other_id], child)
+            narrow_ids = {red_id, blue_id}
+            for allowed_ids in (narrow_ids, narrow_ids | set(range(10_000, 11_000))):
+                result = service.semantic_search(
+                    "red subject",
+                    allowed_image_ids=allowed_ids,
+                    folder_path_prefix=Path(tmp).anchor,
+                    collection_id=parent,
+                )
+                self.assertEqual([image.id for image in result.images], [blue_id])
+            self.assertEqual(service.semantic_search("red subject", allowed_image_ids=set()).images, [])
+            self.assertEqual(service.semantic_search("", allowed_image_ids=narrow_ids, limit=0).images, [])
+            self.assertEqual(service.semantic_search("red subject", limit=-1).images, [])
+
             similar_results = service.similar_image_search(red_id)
             self.assertEqual(similar_results.searchable_count, 2)
             self.assertEqual([image.id for image in similar_results.images], [other_id])

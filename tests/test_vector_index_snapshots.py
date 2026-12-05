@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 import threading
 
 import numpy as np
+import pytest
 
 from eidory.core.vector_index import VectorIndex
 
@@ -41,6 +42,17 @@ def test_empty_base_overlay_only_and_empty_scope():
     assert index.search([1, 0], 10) == [(3, 1.0), (8, 0.0)]
     assert not index._matrix.flags.writeable
     assert store.calls == 1
+
+
+def test_extreme_and_nonfinite_vectors():
+    index, _ = _index([1, 2], [[1e38, 0], [0, 1e-35]])
+    assert index.search([1e38, 0], 2) == [(1, 1.0), (2, 0.0)]
+    assert index.search([0, 1e-35], 2) == [(2, 1.0), (1, 0.0)]
+    assert index.search([np.inf, 1], 2) == []
+    assert index.search([np.nan, 1], 2) == []
+    with pytest.raises(ValueError, match="finite and nonzero"):
+        index.upsert(1, [np.nan, 1])
+    assert index.search([1, 0], 1) == [(1, 1.0)]
 
 
 def test_remove_unknown_all_and_reinsert_across_compaction():

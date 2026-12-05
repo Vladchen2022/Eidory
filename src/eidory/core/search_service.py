@@ -39,6 +39,7 @@ def adaptive_candidate_limit(searchable_count: int) -> int:
 
 
 class SearchService:
+    _SMALL_SCOPE_LIMIT = 900
     _COLOR_FEATURE_WRITE_BATCH_SIZE = 64
     _SIMILAR_SHORTLIST_SIZE = 400
     _MIN_IMAGE_COSINE = .65
@@ -120,34 +121,7 @@ class SearchService:
         excluded_folder_path_prefixes: Sequence[str] | None = None,
         excluded_collection_ids: Sequence[int] | None = None,
     ) -> SemanticSearchResult:
-        if not query.strip():
-            images = self.store.list_images(
-                folder_id=folder_id,
-                folder_path_prefix=folder_path_prefix,
-                collection_id=collection_id,
-                tag_id=tag_id,
-                tag_ids=tag_ids,
-                tag_match_mode=tag_match_mode,
-                status_filter=status_filter,
-                virtual_filter=virtual_filter,
-                excluded_folder_path_prefixes=excluded_folder_path_prefixes,
-                excluded_collection_ids=excluded_collection_ids,
-                limit=limit if allowed_image_ids is None else None,
-            )
-            if allowed_image_ids is not None:
-                images = [image for image in images if image.id in allowed_image_ids]
-                if limit is not None:
-                    images = images[:limit]
-            return SemanticSearchResult(
-                images=images,
-                searchable_count=len(images),
-                candidate_limit=len(images),
-            )
-
-        candidate_ids = self.store.searchable_image_ids_for_model(
-            model_name=self.embedding_provider.model_name,
-            model_revision=self.embedding_provider.model_revision,
-            embedding_dim=self.embedding_provider.dim,
+        scope = dict(
             folder_id=folder_id,
             folder_path_prefix=folder_path_prefix,
             collection_id=collection_id,
@@ -156,15 +130,26 @@ class SearchService:
             tag_match_mode=tag_match_mode,
             status_filter=status_filter,
             virtual_filter=virtual_filter,
-            orientation=orientation,
             excluded_folder_path_prefixes=excluded_folder_path_prefixes,
             excluded_collection_ids=excluded_collection_ids,
         )
-        if allowed_image_ids is not None:
-            candidate_ids = [image_id for image_id in candidate_ids if image_id in allowed_image_ids]
+        if not query.strip():
+            images = self.store.list_images(
+                image_ids=list(allowed_image_ids) if allowed_image_ids is not None else None,
+                limit=limit, **scope,
+            )
+            return SemanticSearchResult(images, len(images), len(images))
+        candidate_ids = self.store.searchable_image_ids_for_model(
+            model_name=self.embedding_provider.model_name,
+            model_revision=self.embedding_provider.model_revision,
+            embedding_dim=self.embedding_provider.dim,
+            allowed_image_ids=allowed_image_ids,
+            orientation=orientation,
+            **scope,
+        )
         candidate_limit = adaptive_candidate_limit(len(candidate_ids))
         if limit is not None:
-            candidate_limit = min(candidate_limit, limit)
+            candidate_limit = min(candidate_limit, max(0, limit))
         if candidate_limit == 0:
             return SemanticSearchResult(
                 images=[],
@@ -220,8 +205,11 @@ class SearchService:
             excluded_folder_path_prefixes=excluded_folder_path_prefixes,
             excluded_collection_ids=excluded_collection_ids,
         )
+        scoped_ids = self._small_scope(allowed_image_ids)
         candidates = {
-            image.id: image for image in self.store.list_images(limit=None, **scope)
+            image.id: image for image in self.store.list_images(
+                image_ids=list(scoped_ids) if scoped_ids is not None else None, limit=None, **scope,
+            )
             if image.id != image_id and image.file_ext in SUPPORTED_IMAGE_EXTENSIONS and not image.is_missing
             and (allowed_image_ids is None or image.id in allowed_image_ids)
         }
@@ -305,6 +293,7 @@ class SearchService:
         excluded_folder_path_prefixes: Sequence[str] | None = None,
         excluded_collection_ids: Sequence[int] | None = None,
     ) -> ColorSearchResult:
+        scoped_ids = self._small_scope(allowed_image_ids)
         candidates = self.store.color_search_candidates(
             folder_id=folder_id,
             folder_path_prefix=folder_path_prefix,
@@ -313,11 +302,12 @@ class SearchService:
             tag_ids=tag_ids,
             tag_match_mode=tag_match_mode,
             status_filter=status_filter,
+            allowed_image_ids=scoped_ids,
             virtual_filter=virtual_filter,
             excluded_folder_path_prefixes=excluded_folder_path_prefixes,
             excluded_collection_ids=excluded_collection_ids,
         )
-        if allowed_image_ids is not None:
+        if scoped_ids is None and allowed_image_ids is not None:
             candidates = [image for image in candidates if image.id in allowed_image_ids]
         if not candidates:
             return ColorSearchResult(images=[], searchable_count=0, indexed_count=0, candidate_limit=0)
@@ -368,6 +358,9 @@ class SearchService:
             indexed_count=len(features),
             candidate_limit=len(limited),
         )
+
+    def _small_scope(self, ids: set[int] | None) -> set[int] | None:
+        return ids if ids is not None and len(ids) <= self._SMALL_SCOPE_LIMIT else None
 
     def _queue_color_feature_generation(self, images: list[ImageItem]) -> None:
         queued = False

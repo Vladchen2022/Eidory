@@ -54,11 +54,13 @@ class VectorIndex:
             self._dirty = False
 
     def upsert(self, image_id: int, vector: np.ndarray) -> None:
-        vector = _normalize_vector(vector, self.embedding_dim)
+        normalized = _normalize_vector(vector, self.embedding_dim)
+        if normalized is None:
+            raise ValueError("embedding vector must be finite and nonzero")
         with self._lock:
             if self._dirty:
                 return
-            self._updates[int(image_id)] = vector
+            self._updates[int(image_id)] = normalized
             self._removed.discard(int(image_id))
             if len(self._updates) + len(self._removed) >= 256:
                 self._compact_updates()
@@ -108,19 +110,11 @@ class VectorIndex:
         top_k: int,
         allowed_image_ids: set[int] | None = None,
     ) -> list[tuple[int, float]]:
-        if top_k <= 0:
+        if top_k <= 0 or (allowed_image_ids is not None and not allowed_image_ids):
             return []
-        query = np.asarray(query_vector, dtype=np.float32)
-        if query.ndim != 1:
-            raise ValueError("query vector must be one-dimensional")
-        if query.shape[0] != self.embedding_dim:
-            raise ValueError(
-                f"query vector dim {query.shape[0]} does not match index dim {self.embedding_dim}"
-            )
-        query_norm = np.linalg.norm(query)
-        if query_norm == 0:
+        query = _normalize_vector(query_vector, self.embedding_dim)
+        if query is None:
             return []
-        query = query / query_norm
 
         with self._lock:
             if self._dirty:
@@ -198,21 +192,30 @@ def _normalize_matrix(matrix: np.ndarray) -> np.ndarray:
         matrix = matrix.copy()
     for start in range(0, len(matrix), 2048):
         block = matrix[start:start + 2048]
-        norms = np.linalg.norm(block, axis=1, keepdims=True)
-        norms[norms == 0] = 1
+        with np.errstate(over="ignore", under="ignore"):
+            norms = np.linalg.norm(block, axis=1, keepdims=True)
+        unusual = (norms[:, 0] == 0) | ~np.isfinite(norms[:, 0])
+        if unusual.any():
+            wide = block[unusual].astype(np.float64)
+            wide_norms = np.linalg.norm(wide, axis=1, keepdims=True)
+            wide_norms[wide_norms == 0] = 1
+            block[unusual] = wide / wide_norms
+            norms[unusual] = 1
         block /= norms
     return matrix
 
 
-def _normalize_vector(vector: np.ndarray, embedding_dim: int) -> np.ndarray:
-    query = np.asarray(vector, dtype=np.float32)
+def _normalize_vector(vector: np.ndarray, embedding_dim: int) -> np.ndarray | None:
+    with np.errstate(over="ignore", under="ignore"):
+        query = np.asarray(vector, dtype=np.float32)
     if query.ndim != 1:
         raise ValueError("embedding vector must be one-dimensional")
     if query.shape[0] != embedding_dim:
         raise ValueError(
             f"embedding vector dim {query.shape[0]} does not match index dim {embedding_dim}"
         )
-    norm = np.linalg.norm(query)
-    if norm == 0:
-        raise ValueError("embedding vector must not be zero")
-    return query / norm
+    wide = query.astype(np.float64)
+    norm = np.linalg.norm(wide)
+    if not np.isfinite(norm) or norm == 0:
+        return None
+    return (wide / norm).astype(np.float32)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from stat import S_ISREG
 from typing import Callable
 
 from eidory.core.file_identity import record_batch
@@ -163,26 +164,11 @@ class ImageScanner:
             except FileNotFoundError:
                 # The watcher may scan while a batch deletion is still running.
                 continue
+            if not S_ISREG(stat.st_mode):
+                continue
             scanned += 1
             seen_paths.append(file_path)
-            cached_metadata = existing_metadata.get(file_path)
-            if self._can_reuse_media_metadata(cached_metadata, stat):
-                assert cached_metadata is not None
-                width, height, duration_ms = cached_metadata[2:]
-            else:
-                width, height, duration_ms = self._read_media_metadata(file_path)
-            pending_media.append(
-                _PendingMedia(
-                    folder_id=folder_id,
-                    file_path=file_path,
-                    file_size=stat.st_size,
-                    width=width,
-                    height=height,
-                    created_time_ns=getattr(stat, "st_birthtime_ns", None),
-                    modified_time_ns=stat.st_mtime_ns,
-                    duration_ms=duration_ms,
-                )
-            )
+            pending_media.append(self._prepare_media(folder_id, file_path, stat, existing_metadata.get(file_path)))
             if len(pending_media) >= SCAN_UPSERT_BATCH_SIZE:
                 flush_pending_media()
 
@@ -192,7 +178,6 @@ class ImageScanner:
         scanned_media = [item for item in scanned_media if item.state != "identity_conflict"]
         thumbnail_failures = self._refresh_media_derivatives(scanned_media)
 
-        removed_thumbnail_paths: list[str] = []
         missing_marked = 0
         if mark_missing:
             missing_marked = self.store.mark_missing_for_folder(
@@ -211,7 +196,6 @@ class ImageScanner:
             image_ids=tuple(image_ids),
             identity_conflicts=conflicts,
             restored_files=sum(item.file_path in missing_paths for item in scanned_media),
-            removed_thumbnail_paths=tuple(removed_thumbnail_paths),
         )
 
     def _upsert_pending_media(
@@ -280,50 +264,25 @@ class ImageScanner:
         *,
         on_progress: ScanProgressCallback | None = None,
     ) -> ScanResult:
-        normalized_paths = []
-        for file_path in file_paths:
-            normalized = os.path.abspath(os.path.expanduser(file_path))
-            if (
-                os.path.isfile(normalized)
-                and not os.path.islink(normalized)
-                and is_supported_media(normalized)
-            ):
-                normalized_paths.append(normalized)
-        normalized_paths = sorted(set(normalized_paths))
-        if not normalized_paths:
-            raise FileNotFoundError("no supported media files to import")
-
-        first_parent = os.path.dirname(normalized_paths[0])
-        folder_id = self.store.add_folder(first_parent)
-        scanned = 0
-        new_files = 0
-        changed_files = 0
-        unchanged_files = 0
-        image_ids: list[int] = []
-        folder_ids_by_path = {first_parent: folder_id}
+        normalized_paths = {os.path.abspath(os.path.expanduser(path)) for path in file_paths}
+        folder_ids_by_path: dict[str, int] = {}
         pending_media: list[_PendingMedia] = []
 
-        for file_path in normalized_paths:
-            scanned += 1
+        for file_path in sorted(normalized_paths):
+            if not is_supported_media(file_path):
+                continue
+            try:
+                stat = os.stat(file_path, follow_symlinks=False)
+            except OSError:
+                continue
+            if not S_ISREG(stat.st_mode):
+                continue
             parent = os.path.dirname(file_path)
-            current_folder_id = folder_ids_by_path.get(parent)
-            if current_folder_id is None:
-                current_folder_id = self.store.add_folder(parent)
-                folder_ids_by_path[parent] = current_folder_id
-            stat = os.stat(file_path, follow_symlinks=False)
-            width, height, duration_ms = self._read_media_metadata(file_path)
-            pending_media.append(
-                _PendingMedia(
-                    folder_id=current_folder_id,
-                    file_path=file_path,
-                    file_size=stat.st_size,
-                    width=width,
-                    height=height,
-                    created_time_ns=getattr(stat, "st_birthtime_ns", None),
-                    modified_time_ns=stat.st_mtime_ns,
-                    duration_ms=duration_ms,
-                )
-            )
+            if parent not in folder_ids_by_path:
+                folder_ids_by_path[parent] = self.store.add_folder(parent)
+            pending_media.append(self._prepare_media(folder_ids_by_path[parent], file_path, stat))
+        if not pending_media:
+            raise FileNotFoundError("no supported media files to import")
 
         scanned_media, new_files, changed_files, unchanged_files, image_ids = (
             self._upsert_pending_media(pending_media, on_progress=on_progress)
@@ -333,8 +292,8 @@ class ImageScanner:
         thumbnail_failures = self._refresh_media_derivatives(scanned_media)
 
         return ScanResult(
-            folder_id=folder_id,
-            scanned_files=scanned,
+            folder_id=pending_media[0].folder_id,
+            scanned_files=len(pending_media),
             new_files=new_files,
             changed_files=changed_files,
             unchanged_files=unchanged_files,
@@ -342,6 +301,22 @@ class ImageScanner:
             thumbnail_failures=thumbnail_failures,
             image_ids=tuple(image_ids),
             identity_conflicts=conflicts,
+        )
+
+    def _prepare_media(
+        self,
+        folder_id: int,
+        file_path: str,
+        stat: os.stat_result,
+        cached_metadata: tuple[int, int, int | None, int | None, int | None] | None = None,
+    ) -> _PendingMedia:
+        if cached_metadata is not None and self._can_reuse_media_metadata(cached_metadata, stat):
+            width, height, duration_ms = cached_metadata[2:]
+        else:
+            width, height, duration_ms = self._read_media_metadata(file_path)
+        return _PendingMedia(
+            folder_id, file_path, stat.st_size, width, height,
+            getattr(stat, "st_birthtime_ns", None), stat.st_mtime_ns, duration_ms,
         )
 
     @staticmethod

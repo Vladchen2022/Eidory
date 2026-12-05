@@ -1149,7 +1149,7 @@ class MetadataStore:
                 WITH RECURSIVE collection_ancestors(collection_id, ancestor_id) AS (
                     SELECT id, id
                     FROM collections
-                    UNION ALL
+                    UNION
                     SELECT ca.collection_id, c.parent_id
                     FROM collection_ancestors ca
                     JOIN collections c ON c.id = ca.ancestor_id
@@ -1177,7 +1177,7 @@ class MetadataStore:
                 """
                 WITH RECURSIVE subtree(id) AS (
                     SELECT id FROM collections WHERE id = ?
-                    UNION ALL
+                    UNION
                     SELECT c.id FROM collections c JOIN subtree s ON c.parent_id = s.id
                 )
                 SELECT DISTINCT i.id, i.file_path, i.is_missing, i.modified_time_ns,
@@ -1269,7 +1269,7 @@ class MetadataStore:
                 """
                 WITH RECURSIVE subtree(id) AS (
                     SELECT id FROM collections WHERE id = ?
-                    UNION ALL
+                    UNION
                     SELECT c.id
                     FROM collections c
                     JOIN subtree s ON c.parent_id = s.id
@@ -1407,7 +1407,7 @@ class MetadataStore:
                 """
                 WITH RECURSIVE subtree(id) AS (
                     SELECT id FROM collections WHERE id = ?
-                    UNION ALL
+                    UNION
                     SELECT c.id
                     FROM collections c
                     JOIN subtree s ON c.parent_id = s.id
@@ -1429,7 +1429,7 @@ class MetadataStore:
                     f"""
                     WITH RECURSIVE subtree(id) AS (
                         SELECT id FROM collections WHERE id = ?
-                        UNION ALL
+                        UNION
                         SELECT c.id
                         FROM collections c
                         JOIN subtree s ON c.parent_id = s.id
@@ -1523,7 +1523,7 @@ class MetadataStore:
             """
             WITH RECURSIVE ancestors(id, parent_id, name) AS (
                 SELECT id, parent_id, name FROM collections WHERE id = ?
-                UNION ALL
+                UNION
                 SELECT c.id, c.parent_id, c.name FROM collections c
                 JOIN ancestors a ON a.parent_id = c.id
             )
@@ -1645,7 +1645,7 @@ class MetadataStore:
             """
             WITH RECURSIVE subtree(id) AS (
                 SELECT id FROM collections WHERE id = ?
-                UNION ALL
+                UNION
                 SELECT c.id
                 FROM collections c
                 JOIN subtree s ON c.parent_id = s.id
@@ -2202,6 +2202,58 @@ class MetadataStore:
                 (utc_now_iso(), folder_id),
             )
 
+    def _image_scope_conditions(
+        self,
+        table: str,
+        *,
+        folder_id: int | None,
+        folder_path_prefix: str | None,
+        collection_id: int | None,
+        tag_id: int | None,
+        tag_ids: Sequence[int] | None,
+        tag_match_mode: str,
+        virtual_filter: str | None,
+        excluded_folder_path_prefixes: Sequence[str] | None,
+        excluded_collection_ids: Sequence[int] | None,
+    ) -> tuple[list[str], list[object]]:
+        image_id = f"{table}.id"
+        file_path = f"{table}.file_path"
+        clauses: list[str] = []
+        params: list[object] = []
+        if folder_id is not None:
+            clauses.append(f"{table}.folder_id = ?")
+            params.append(folder_id)
+        if folder_path_prefix:
+            clauses.append(f"{file_path} LIKE ? ESCAPE char(92)")
+            params.append(self._folder_path_like(folder_path_prefix))
+        if collection_id is not None:
+            clauses.append(f"""
+                EXISTS (
+                    SELECT 1 FROM image_collections ic
+                    WHERE ic.image_id = {image_id} AND ic.collection_id IN (
+                        WITH RECURSIVE subtree(id) AS (
+                            SELECT id FROM collections WHERE id = ?
+                            UNION
+                            SELECT c.id FROM collections c JOIN subtree s ON c.parent_id = s.id
+                        )
+                        SELECT id FROM subtree
+                    )
+                )
+            """)
+            params.append(collection_id)
+        if tag_id is not None:
+            tag_ids = [*(tag_ids or ()), tag_id]
+        for clause, values in (
+            self._tag_filter_clause(image_id, tag_ids=tag_ids, tag_match_mode=tag_match_mode),
+            self._virtual_image_filter_clause(image_id, f"{table}.file_ext", virtual_filter),
+        ):
+            if clause:
+                clauses.append(clause)
+                params.extend(values)
+        self._append_excluded_folder_path_clauses(clauses, params, file_path, excluded_folder_path_prefixes)
+        self._append_excluded_collection_clauses(clauses, params, image_id, excluded_collection_ids)
+        return clauses, params
+
     def list_images(
         self,
         *,
@@ -2224,69 +2276,23 @@ class MetadataStore:
         excluded_folder_path_prefixes: Sequence[str] | None = None,
         excluded_collection_ids: Sequence[int] | None = None,
     ) -> list[ImageItem]:
-        clauses: list[str] = [] if virtual_filter == TEMPORARY_FAVORITES_FILTER else ["images.board_only = 0"]
-        params: list[object] = []
+        clauses, params = self._image_scope_conditions(
+            "images",
+            folder_id=folder_id, folder_path_prefix=folder_path_prefix, collection_id=collection_id,
+            tag_id=tag_id, tag_ids=tag_ids, tag_match_mode=tag_match_mode, virtual_filter=virtual_filter,
+            excluded_folder_path_prefixes=excluded_folder_path_prefixes,
+            excluded_collection_ids=excluded_collection_ids,
+        )
+        if virtual_filter != TEMPORARY_FAVORITES_FILTER:
+            clauses.append("images.board_only = 0")
         if image_id is not None:
             clauses.append("images.id = ?")
             params.append(image_id)
         if image_ids is not None:
             if not image_ids:
                 return []
-            clauses.append(f"images.id IN ({','.join('?' for _ in image_ids)})")
-            params.extend(image_ids)
-        if folder_id is not None:
-            clauses.append("images.folder_id = ?")
-            params.append(folder_id)
-        if folder_path_prefix:
-            clauses.append("images.file_path LIKE ? ESCAPE '\\'")
-            params.append(self._folder_path_like(folder_path_prefix))
-        if collection_id is not None:
-            collection_ids = self.collection_descendant_ids(collection_id)
-            if collection_ids:
-                placeholders = ",".join("?" for _ in collection_ids)
-                clauses.append(
-                    f"""
-                    EXISTS (
-                        SELECT 1
-                        FROM image_collections ic
-                        WHERE ic.image_id = images.id
-                          AND ic.collection_id IN ({placeholders})
-                    )
-                    """
-                )
-                params.extend(collection_ids)
-            else:
-                clauses.append("0 = 1")
-        if tag_id is not None:
-            tag_ids = [*list(tag_ids or []), tag_id]
-        tag_clause, tag_params = self._tag_filter_clause(
-            "images.id",
-            tag_ids=tag_ids,
-            tag_match_mode=tag_match_mode,
-        )
-        if tag_clause:
-            clauses.append(tag_clause)
-            params.extend(tag_params)
-        virtual_clause, virtual_params = self._virtual_image_filter_clause(
-            "images.id",
-            "images.file_ext",
-            virtual_filter,
-        )
-        if virtual_clause:
-            clauses.append(virtual_clause)
-            params.extend(virtual_params)
-        self._append_excluded_folder_path_clauses(
-            clauses,
-            params,
-            "images.file_path",
-            excluded_folder_path_prefixes,
-        )
-        self._append_excluded_collection_clauses(
-            clauses,
-            params,
-            "images.id",
-            excluded_collection_ids,
-        )
+            clauses.append("images.id IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps([int(value) for value in image_ids]))
         if status_filter == "favorite":
             clauses.append("images.is_favorite = 1")
         elif status_filter == "unindexed":
@@ -2835,72 +2841,26 @@ class MetadataStore:
         tag_ids: Sequence[int] | None = None,
         tag_match_mode: str = "any",
         status_filter: str | None = None,
+        allowed_image_ids: set[int] | None = None,
         virtual_filter: str | None = None,
         excluded_folder_path_prefixes: Sequence[str] | None = None,
         excluded_collection_ids: Sequence[int] | None = None,
     ) -> list[ImageItem]:
-        if status_filter == "missing":
+        if status_filter == "missing" or (allowed_image_ids is not None and not allowed_image_ids):
             return []
 
-        image_placeholders = ",".join("?" for _ in SUPPORTED_IMAGE_EXTENSIONS)
-        clauses = [
-            "images.is_missing = 0",
-            "images.board_only = 0",
-            f"images.file_ext IN ({image_placeholders})",
-        ]
-        params: list[object] = list(sorted(SUPPORTED_IMAGE_EXTENSIONS))
-        if folder_id is not None:
-            clauses.append("images.folder_id = ?")
-            params.append(folder_id)
-        if folder_path_prefix:
-            clauses.append("images.file_path LIKE ? ESCAPE '\\'")
-            params.append(self._folder_path_like(folder_path_prefix))
-        if collection_id is not None:
-            collection_ids = self.collection_descendant_ids(collection_id)
-            if not collection_ids:
-                return []
-            placeholders = ",".join("?" for _ in collection_ids)
-            clauses.append(
-                f"""
-                EXISTS (
-                    SELECT 1
-                    FROM image_collections ic
-                    WHERE ic.image_id = images.id
-                      AND ic.collection_id IN ({placeholders})
-                )
-                """
-            )
-            params.extend(collection_ids)
-        if tag_id is not None:
-            tag_ids = [*list(tag_ids or []), tag_id]
-        tag_clause, tag_params = self._tag_filter_clause(
-            "images.id",
-            tag_ids=tag_ids,
-            tag_match_mode=tag_match_mode,
+        clauses, params = self._image_scope_conditions(
+            "images",
+            folder_id=folder_id, folder_path_prefix=folder_path_prefix, collection_id=collection_id,
+            tag_id=tag_id, tag_ids=tag_ids, tag_match_mode=tag_match_mode, virtual_filter=virtual_filter,
+            excluded_folder_path_prefixes=excluded_folder_path_prefixes,
+            excluded_collection_ids=excluded_collection_ids,
         )
-        if tag_clause:
-            clauses.append(tag_clause)
-            params.extend(tag_params)
-        virtual_clause, virtual_params = self._virtual_image_filter_clause(
-            "images.id",
-            "images.file_ext",
-            virtual_filter,
-        )
-        if virtual_clause:
-            clauses.append(virtual_clause)
-            params.extend(virtual_params)
-        self._append_excluded_folder_path_clauses(
-            clauses,
-            params,
-            "images.file_path",
-            excluded_folder_path_prefixes,
-        )
-        self._append_excluded_collection_clauses(
-            clauses,
-            params,
-            "images.id",
-            excluded_collection_ids,
-        )
+        clauses.extend(("images.is_missing = 0", "images.board_only = 0", self._image_extension_clause("images.file_ext")))
+        params.extend(sorted(SUPPORTED_IMAGE_EXTENSIONS))
+        if allowed_image_ids is not None:
+            clauses.append("images.id IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(list(allowed_image_ids)))
         if status_filter == "favorite":
             clauses.append("images.is_favorite = 1")
         elif status_filter == "unindexed":
@@ -6307,15 +6267,23 @@ class MetadataStore:
         tag_ids: Sequence[int] | None = None,
         tag_match_mode: str = "any",
         status_filter: str | None = None,
+        allowed_image_ids: set[int] | None = None,
         virtual_filter: str | None = None,
         orientation: str | None = None,
         excluded_folder_path_prefixes: Sequence[str] | None = None,
         excluded_collection_ids: Sequence[int] | None = None,
     ) -> list[int]:
-        if status_filter in {"missing", "unindexed"}:
+        if status_filter in {"missing", "unindexed"} or (allowed_image_ids is not None and not allowed_image_ids):
             return []
 
-        clauses = [
+        clauses, params = self._image_scope_conditions(
+            "i",
+            folder_id=folder_id, folder_path_prefix=folder_path_prefix, collection_id=collection_id,
+            tag_id=tag_id, tag_ids=tag_ids, tag_match_mode=tag_match_mode, virtual_filter=virtual_filter,
+            excluded_folder_path_prefixes=excluded_folder_path_prefixes,
+            excluded_collection_ids=excluded_collection_ids,
+        )
+        clauses.extend((
             "i.is_missing = 0",
             "i.board_only = 0",
             self._image_extension_clause("i.file_ext"),
@@ -6324,9 +6292,8 @@ class MetadataStore:
             "e.embedding_dim = ?",
             "e.status = 'ready'",
             "e.vector_blob IS NOT NULL",
-        ]
-        params: list[object] = [model_name, model_revision, embedding_dim]
-        params[:0] = sorted(SUPPORTED_IMAGE_EXTENSIONS)
+        ))
+        params.extend((*sorted(SUPPORTED_IMAGE_EXTENSIONS), model_name, model_revision, embedding_dim))
         if orientation is not None:
             ratio = "CAST(i.width AS REAL) / i.height"
             condition = {
@@ -6336,73 +6303,28 @@ class MetadataStore:
             }[orientation]
             clauses.extend(("i.width > 0", "i.height > 0", condition))
 
-        if folder_id is not None:
-            clauses.append("i.folder_id = ?")
-            params.append(folder_id)
-        if folder_path_prefix:
-            clauses.append("i.file_path LIKE ? ESCAPE '\\'")
-            params.append(self._folder_path_like(folder_path_prefix))
-        if collection_id is not None:
-            collection_ids = self.collection_descendant_ids(collection_id)
-            if not collection_ids:
-                return []
-            placeholders = ",".join("?" for _ in collection_ids)
-            clauses.append(
-                f"""
-                EXISTS (
-                    SELECT 1
-                    FROM image_collections ic
-                    WHERE ic.image_id = i.id
-                      AND ic.collection_id IN ({placeholders})
-                )
-                """
-            )
-            params.extend(collection_ids)
-        if tag_id is not None:
-            tag_ids = [*list(tag_ids or []), tag_id]
-        tag_clause, tag_params = self._tag_filter_clause(
-            "i.id",
-            tag_ids=tag_ids,
-            tag_match_mode=tag_match_mode,
-        )
-        if tag_clause:
-            clauses.append(tag_clause)
-            params.extend(tag_params)
-        virtual_clause, virtual_params = self._virtual_image_filter_clause(
-            "i.id",
-            "i.file_ext",
-            virtual_filter,
-        )
-        if virtual_clause:
-            clauses.append(virtual_clause)
-            params.extend(virtual_params)
-        self._append_excluded_folder_path_clauses(
-            clauses,
-            params,
-            "i.file_path",
-            excluded_folder_path_prefixes,
-        )
-        self._append_excluded_collection_clauses(
-            clauses,
-            params,
-            "i.id",
-            excluded_collection_ids,
-        )
         if status_filter == "favorite":
             clauses.append("i.is_favorite = 1")
 
+        join = "JOIN"
+        if allowed_image_ids is not None and len(allowed_image_ids) <= self._sqlite_chunk_size:
+            clauses.append("i.id IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(list(allowed_image_ids)))
+            # Start with the requested IDs and probe the embedding's unique key.
+            join = "CROSS JOIN"
         with self.connect(readonly=True) as conn:
             rows = conn.execute(
                 f"""
                 SELECT i.id
                 FROM images i
-                JOIN embeddings e ON e.image_id = i.id
+                {join} embeddings e ON e.image_id = i.id
                 WHERE {' AND '.join(clauses)}
                 ORDER BY i.id
                 """,
                 params,
             ).fetchall()
-            return [int(row["id"]) for row in rows]
+            return [int(row["id"]) for row in rows
+                    if allowed_image_ids is None or row["id"] in allowed_image_ids]
 
     def embedding_stats(
         self,
@@ -7482,12 +7404,14 @@ class MetadataStore:
     @classmethod
     def _folder_path_like(cls, folder_path_prefix: str) -> str:
         normalized = cls._normalize_folder_prefix(folder_path_prefix)
+        if normalized != os.sep:
+            normalized += os.sep
         escaped = (
             normalized.replace("\\", "\\\\")
             .replace("%", "\\%")
             .replace("_", "\\_")
         )
-        return f"{escaped}{os.sep}%"
+        return f"{escaped}%"
 
     @staticmethod
     def _normalize_folder_prefix(folder_path: str) -> str:
@@ -7594,6 +7518,8 @@ class MetadataStore:
         image_id_column: str,
         excluded_collection_ids: Sequence[int] | None,
     ) -> None:
+        if not excluded_collection_ids:
+            return
         collection_ids: set[int] = set()
         for collection_id in self._compact_collection_ids(excluded_collection_ids or []):
             collection_ids.update(self.collection_descendant_ids(collection_id))

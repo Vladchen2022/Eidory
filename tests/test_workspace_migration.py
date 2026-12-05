@@ -269,6 +269,16 @@ def test_workspace_switch_and_fallback_are_nondestructive(workspace,tmp_path,mon
     assert '回退' in selection.startup_warning
 
 
+def test_malformed_workspace_selection_uses_default(workspace, monkeypatch):
+    paths, *_ = workspace
+    monkeypatch.setenv('EIDORY_DATA_DIR', str(paths.data_dir))
+    selector = paths.data_dir / 'workspace-location.json'
+    for payload in ([], {'current': []}, {'history': [None]}):
+        selector.write_text(json.dumps(payload), encoding='utf-8')
+        assert AppPaths.default().data_dir == paths.data_dir
+        assert '无法读取' in selection.startup_warning
+
+
 def test_disk_full_detected_before_copy(workspace,tmp_path):
     package,_=exported(workspace,tmp_path)
     with patch('eidory.core.workspace_package.shutil.disk_usage',return_value=shutil._ntuple_diskusage(100,99,1)):

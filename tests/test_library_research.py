@@ -1,5 +1,7 @@
 from pathlib import Path
+import hashlib
 import json
+import os
 import shutil
 import sys
 import numpy as np
@@ -10,6 +12,7 @@ from eidory.core.thumbnailer import Thumbnailer
 from eidory.core.metadata_store import MetadataStore
 from eidory.core import visual_research as visual
 from eidory.core import library_records as records
+from eidory.core import file_identity
 from eidory.core.scene_verification import verdict, location_tags
 from eidory.core.exporter import export_images_to_directory
 from eidory.core.media_manifest import import_manifest
@@ -74,6 +77,76 @@ def test_ambiguous_and_legacy_identity(lib, tmp_path):
         c.execute("DELETE FROM media_fingerprints")
     (new / "new.png").rename(new / "old.png")
     assert store.remap_path_prefix(str(old), str(new))["relinked"] == 0
+
+
+def test_relative_remap_avoids_directory_walk(lib, tmp_path, monkeypatch):
+    store, _, add = lib
+    image = add("a.png", pattern())
+    old = Path(image.file_path).parent
+    new = tmp_path / "moved"
+    old.rename(new)
+
+    def unexpected_walk(*args):
+        pytest.fail("The original relative path already identifies this file")
+
+    monkeypatch.setattr(file_identity, "_paths_by_size", unexpected_walk)
+    assert store.remap_path_prefix(str(old), str(new))["relinked"] == 1
+    assert store.get_image(image.id).file_path == str(new / "a.png")
+
+
+def test_relative_remap_rejects_symlink_outside_target(lib, tmp_path):
+    store, scanner, _ = lib
+    old = tmp_path / "old"
+    nested = old / "nested"
+    nested.mkdir(parents=True)
+    pattern().save(nested / "a.png")
+    image_id, = scanner.scan_folder(str(old)).image_ids
+    outside = tmp_path / "outside"
+    nested.rename(outside)
+    new = tmp_path / "new"
+    new.mkdir()
+    (new / "nested").symlink_to(outside, target_is_directory=True)
+    assert store.remap_path_prefix(str(old), str(new))["relinked"] == 0
+    assert store.get_image(image_id).file_path == str(nested / "a.png")
+
+
+def test_hash_rejects_read_during_same_size_edit(tmp_path, monkeypatch):
+    path = tmp_path / "file.jpg"
+    path.write_bytes(b"before")
+    start = path.stat()
+    file_digest = hashlib.file_digest
+
+    def edit_during_read(stream, digest):
+        result = file_digest(stream, digest)
+        path.write_bytes(b"edited")
+        os.utime(path, ns=(start.st_atime_ns, start.st_mtime_ns))
+        return result
+
+    monkeypatch.setattr(hashlib, "file_digest", edit_during_read)
+    with pytest.raises(ValueError, match="读取时文件发生变化"):
+        file_identity.hash_file(path)
+
+
+def test_import_manifest_rejects_non_object(lib, tmp_path):
+    store, scanner, _ = lib
+    manifest = tmp_path / "bad.eidory.json"
+    manifest.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="不支持的图片清单"):
+        import_manifest(store, scanner, manifest)
+
+
+def test_collection_cycle_does_not_hang_scoped_queries(lib):
+    store, _, add = lib
+    image_id = add("a.png", pattern()).id
+    parent = store.create_collection("parent")
+    child = store.create_collection("child", parent_id=parent)
+    store.assign_images_to_collection([image_id], child)
+    with store.connect() as conn:
+        # Simulate a malformed older database without changing the normal API.
+        conn.execute("UPDATE collections SET parent_id=? WHERE id=?", (child, parent))
+    assert set(store.collection_descendant_ids(parent)) == {parent, child}
+    assert [image.id for image in store.list_images(collection_id=parent)] == [image_id]
+    assert [row["id"] for row in store.collection_file_records(parent)] == [image_id]
 
 
 def test_visible_count_relation_and_location(lib):

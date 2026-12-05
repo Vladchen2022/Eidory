@@ -1,10 +1,12 @@
 """Portable tags, logical folder chains and notes for ordinary file exports."""
 
+from collections import defaultdict
 import json
 import os
 from pathlib import Path
+from stat import S_ISREG
+from string import hexdigits
 from uuid import uuid4
-from collections import defaultdict
 
 from eidory.core.file_identity import hash_file
 from eidory.core.library_records import combined
@@ -30,33 +32,52 @@ def entry(store, image, destination):
 
 
 def write_manifest(directory, entries):
-    path = directory / ("Eidory-" + uuid4().hex[:12] + ".eidory.json")
+    path = directory / ("Eidory-" + uuid4().hex + ".eidory.json")
     stage = path.with_suffix(".part")
     try:
         with stage.open("x", encoding="utf-8") as f:
             json.dump(dict(format="eidory.media/1", images=entries), f, ensure_ascii=False, indent=2)
             f.flush()
             os.fsync(f.fileno())
-        os.link(stage, path)
+        os.replace(stage, path)
     finally:
         stage.unlink(missing_ok=True)
     return path
 
 
+def _media_hash(path, sizes):
+    if not is_supported_media(str(path)):
+        return None
+    try:
+        stat = path.lstat()
+        if S_ISREG(stat.st_mode) and stat.st_size in sizes:
+            return hash_file(path, (stat.st_size, stat.st_mtime_ns))
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def import_manifest(store, scanner, path):
     path = Path(path)
     data = json.loads(path.read_text(encoding="utf-8"))
-    if data.get("format") != "eidory.media/1" or not isinstance(data.get("images"), list):
+    if (
+        not isinstance(data, dict)
+        or data.get("format") != "eidory.media/1"
+        or not isinstance(data.get("images"), list)
+    ):
         raise ValueError("不支持的图片清单")
     entries = data["images"]
     for e in entries:
         if (
             not isinstance(e, dict)
             or not isinstance(e.get("name"), str)
+            or e["name"] in {"", ".", ".."}
             or Path(e["name"]).name != e["name"]
             or not isinstance(e.get("sha256"), str)
             or len(e["sha256"]) != 64
-            or not isinstance(e.get("size"), int)
+            or any(char not in hexdigits for char in e["sha256"])
+            or type(e.get("size")) is not int
+            or e["size"] < 0
             or not isinstance(e.get("tags"), list)
             or not all(isinstance(t, str) for t in e["tags"])
             or not isinstance(e.get("note"), str)
@@ -67,32 +88,36 @@ def import_manifest(store, scanner, path):
             )
         ):
             raise ValueError("图片清单有无效条目")
+        e["sha256"] = e["sha256"].lower()
+    if not entries:
+        return 0, 0
+
     sizes = {e["size"] for e in entries}
     pool = defaultdict(list)
     for p in path.parent.iterdir():
-        if (
-            p.is_file()
-            and not p.is_symlink()
-            and is_supported_media(str(p))
-            and p.stat().st_size in sizes
-        ):
-            pool[hash_file(p)].append(p)
+        digest = _media_hash(p, sizes)
+        if digest is not None:
+            pool[digest].append(p)
     matched = {}
+    pending = defaultdict(list)
     # Reserve exact filenames first so a renamed copy cannot steal another entry.
     for e in entries:
         p = path.parent / e["name"]
-        if p in pool[e["sha256"]] and p not in matched:
+        digest = e["sha256"]
+        if p not in matched and p in pool[digest]:
             matched[p] = e
-    used = {id(e) for e in matched.values()}
-    pending = defaultdict(list)
-    for e in entries:
-        if id(e) not in used:
-            pending[e["sha256"]].append(e)
+        else:
+            pending[digest].append(e)
     for digest, group in pending.items():
         options = [p for p in pool[digest] if p not in matched]
         if len(options) == len(group) == 1:
             matched[options[0]] = group[0]
-    accepted = set(scanner.import_files([str(p) for p in matched]).image_ids) if matched else set()
+    if not matched:
+        return 0, len(entries)
+    try:
+        accepted = set(scanner.import_files([str(p) for p in matched]).image_ids)
+    except FileNotFoundError:
+        return 0, len(entries)
     count = 0
     for p, e in matched.items():
         image = store.get_image_by_path(p)
@@ -100,8 +125,12 @@ def import_manifest(store, scanner, path):
             not image
             or image.is_missing
             or image.id not in accepted
-            or hash_file(p, (image.file_size, image.modified_time_ns)) != e["sha256"]
         ):
+            continue
+        try:
+            if image.file_size != e["size"] or hash_file(p, (image.file_size, image.modified_time_ns)) != e["sha256"]:
+                continue
+        except (OSError, ValueError):
             continue
         with store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")

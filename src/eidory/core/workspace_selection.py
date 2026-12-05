@@ -31,8 +31,18 @@ def validate_workspace(data_dir):
 
 
 def selection():
-    file = base_directory()/'workspace-location.json'
-    return json.loads(file.read_text()) if file.exists() else dict(current=str(base_directory()), history=[])
+    base = base_directory()
+    file = base / 'workspace-location.json'
+    if not file.exists():
+        return dict(current=str(base), history=[])
+    state = json.loads(file.read_text(encoding='utf-8'))
+    if not isinstance(state, dict):
+        raise ValueError('无效的工作区切换记录')
+    current = state.get('current', '')
+    history = state.get('history', [])
+    if not isinstance(current, str) or not isinstance(history, list) or not all(isinstance(p, str) for p in history):
+        raise ValueError('无效的工作区切换记录')
+    return state
 
 
 def active_directory():

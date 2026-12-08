@@ -1503,6 +1503,8 @@ class MetadataStore:
         self,
         image_ids: Sequence[int],
         collection_id: int,
+        *,
+        remove_temporary_favorites: bool = False,
     ) -> int:
         clean_ids = self._clean_ids(image_ids)
         if not clean_ids:
@@ -1513,7 +1515,10 @@ class MetadataStore:
             ).fetchone()
             if collection is None:
                 raise ValueError("collection not found")
-            return self._assign_collection_images(conn, clean_ids, collection_id, utc_now_iso())
+            inserted = self._assign_collection_images(conn, clean_ids, collection_id, utc_now_iso())
+            if remove_temporary_favorites:
+                self._remove_temporary_favorite_links(conn, clean_ids)
+            return inserted
 
     @staticmethod
     def _assign_collection_images(
@@ -2665,15 +2670,28 @@ class MetadataStore:
         return added
 
     def remove_temporary_favorites(self, image_ids: Sequence[int]) -> int:
-        removed = 0
+        clean_ids = self._clean_ids(image_ids)
+        if not clean_ids:
+            return 0
         with self.connect() as conn:
-            for chunk in self._chunks(self._clean_ids(image_ids), self._sqlite_chunk_size):
-                placeholders = ",".join("?" for _ in chunk)
-                removed += conn.execute(
-                    f"DELETE FROM temporary_favorites WHERE image_id IN ({placeholders})",
-                    chunk,
-                ).rowcount
-        return removed
+            return self._remove_temporary_favorite_links(conn, clean_ids)
+
+    @staticmethod
+    def _remove_temporary_favorite_links(conn: sqlite3.Connection, image_ids: Sequence[int]) -> int:
+        return conn.execute(
+            "DELETE FROM temporary_favorites WHERE image_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(image_ids),),
+        ).rowcount
+
+    def temporary_favorite_ids(self, image_ids: Sequence[int]) -> set[int]:
+        if not image_ids:
+            return set()
+        with self.connect(readonly=True) as conn:
+            rows = conn.execute(
+                "SELECT image_id FROM temporary_favorites WHERE image_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(self._clean_ids(image_ids)),),
+            )
+            return {int(row[0]) for row in rows}
 
     def virtual_image_filter_counts(self) -> dict[str, int]:
         clauses, params = [], []
@@ -6641,12 +6659,15 @@ class MetadataStore:
         result = []
         for rule in rules:
             identifier = rule["collection_id"]
-            names, current, seen = [], identifier, set()
+            chain, current, seen = [], identifier, set()
             while current in collections and current not in seen:
                 seen.add(current)
-                name, current = collections[current]
-                names.append(name)
-            result.append(dict(collection_id=identifier, name=rule["name"], path=" / ".join(reversed(names)),
+                name, parent = collections[current]
+                chain.append((current, name))
+                current = parent
+            chain.reverse()
+            result.append(dict(collection_id=identifier, name=rule["name"], path=" / ".join(name for _, name in chain),
+                               chain=chain,
                                mode=rule["mode"], include_descendants=bool(rule["include_descendants"]),
                                stats=counts.get(identifier, empty.copy())))
         return counts[None], result

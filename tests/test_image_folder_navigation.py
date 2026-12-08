@@ -3,8 +3,9 @@ from unittest.mock import patch
 
 import pytest
 from PIL import Image
-from PySide6.QtCore import QPoint
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QDialog
 
 from test_filter_workflow import app, library, window
 from eidory.core.scanner import ImageScanner
@@ -184,10 +185,17 @@ def test_uncategorized_and_multi_folder_choice_cancel(window, library):
     store.assign_images_to_collection([target.id], second)
     window._refresh_collections()
     before = window._current_view_payload()
-    with patch("eidory.ui.main_window.QInputDialog.getItem", return_value=("", False)):
+    with patch("eidory.ui.collection_picker.CollectionPickerDialog.exec", return_value=QDialog.DialogCode.Rejected):
         window._enter_image_collection(target)
     assert window._current_view_payload() == before
-    with patch("eidory.ui.main_window.QInputDialog.getItem", return_value=("参考二", True)):
+
+    def choose_second(dialog):
+        item = dialog.tree.topLevelItem(1)
+        assert item.data(0, Qt.ItemDataRole.UserRole) == second
+        dialog.tree.setCurrentItem(item)
+        return QDialog.DialogCode.Accepted
+
+    with patch("eidory.ui.collection_picker.CollectionPickerDialog.exec", new=choose_second):
         window._enter_image_collection(target)
     assert window._selected_collection_id() == second
     assert window.grid_view.selected_image_ids() == [target.id]

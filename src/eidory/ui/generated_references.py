@@ -21,6 +21,7 @@ from eidory.core.comfy_reference import (
     ACTIVE_STATES, STATE_LABELS, ComfyClient, GeneratedReferences, build_prompt, local_url, prepare_template, connection_message, sampling_description,
 )
 from eidory.core.comfy_workflows import ReferenceWorkflows
+from eidory.ui.collection_picker import CollectionPickerDialog
 
 
 def text_label(text=''):
@@ -140,19 +141,17 @@ class GenerationPanel(QDialog):
         outer.addWidget(self.details)
         placement = QHBoxLayout()
         placement.addWidget(text_label('采用后保存到'))
-        self.destination = QComboBox()
+        self.destination = QPushButton()
         self.destination.setAccessibleName('采用后保存的图库文件夹')
-        self.destination.addItem('AI生成／' + project.title, None)
-        for collection in controller.w.store.list_collections():
-            self.destination.addItem(controller.w._collection_path_text(collection.id), collection.id)
         saved = controller.w.store.get_setting('comfy.destination.' + str(self.project_id))
-        self.destination.setCurrentIndex(max(0, self.destination.findData(int(saved) if saved and saved.isdigit() else None)))
+        saved_id = int(saved) if saved and saved.isdigit() else None
+        self.destination_id = saved_id if saved_id and controller.w._collection_by_id(saved_id) else None
+        self.destination.clicked.connect(self.pick_destination)
         placement.addWidget(self.destination, 1)
         outer.addLayout(placement)
         self.destination_path = text_label()
         self.destination_path.setProperty('role', 'muted')
         outer.addWidget(self.destination_path)
-        self.destination.currentIndexChanged.connect(self.show_destination)
         self.show_destination()
         actions = QHBoxLayout()
         self.adopt = QPushButton('采用并保存')
@@ -183,12 +182,28 @@ class GenerationPanel(QDialog):
         self.settings_toggle.setChecked(not bool(controller.template()))
         self.refresh_candidates()
 
-    def show_destination(self, *_):
-        cid = self.destination.currentData()
+    def pick_destination(self):
+        project = self.c.w.store.get_creative_project(self.project_id)
+        if project is None:
+            return
+        dialog = CollectionPickerDialog(
+            self, self.c.w.store.list_collections_with_counts(),
+            title='选择采用后的保存文件夹', instruction='展开文件夹，选择保存位置。',
+            initial_id=self.destination_id, default_label='AI生成 / ' + project.title,
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.destination_id = dialog.selected_id()
+            self.show_destination()
+
+    def show_destination(self):
+        cid = self.destination_id
         project = self.c.w.store.get_creative_project(self.project_id)
         if not project:
             return
         path = self.c.w._collection_import_directory(cid) if cid else Path.home() / 'Pictures' / 'Eidory Imports' / 'AI生成' / self.c.w._safe_path_component(project.title)
+        label = self.c.w._collection_path_text(cid) if cid is not None else 'AI生成 / ' + project.title
+        self.destination.setText(f'{label} ▾')
+        self.destination.setToolTip(label)
         self.destination_path.setText(str(path))
         self.destination_path.setToolTip(str(path))
 
@@ -574,7 +589,7 @@ class ReferenceGeneration(QObject):
         project = self.w.store.get_creative_project(project_id)
         if not project or not self.panel or self.panel.project_id != project_id:
             return None
-        cid = self.panel.destination.currentData()
+        cid = self.panel.destination_id
         if cid is None:
             cid = self.w.store.ensure_collection_path(['AI生成', project.title])
         if cid not in {c.id for c in self.w.store.list_collections()}:

@@ -189,6 +189,7 @@ from eidory.models import CreativeNodeItem, ImageItem
 from eidory.ui.accessibility import (
     configure_qt_accessibility,
 )
+from eidory.ui.collection_picker import CollectionPickerDialog, collection_display_name
 from eidory.ui.collection_tree import CollectionTreeWidget
 from eidory.ui.duplicate_compare_dialog import DuplicateCompareDialog
 from eidory.ui.image_preview_dialog import ImagePreviewDialog
@@ -252,7 +253,7 @@ VIRTUAL_COLLECTION_FILTERS = (
     ("un_ai_scene_tagged", "未AI场景标签", "还没有可用 AI 场景视觉标签的图片。"),
     ("un_ai_character_tagged", "未AI角色标签", "还没有可用 AI 角色视觉标签的图片。"),
     ("uncategorized", "未分类", "没有放入任何 Eidory 文件夹的图片/视频。"),
-    (TEMPORARY_FAVORITES_FILTER, "暂时收藏", "右键可加入或移出图片链接。导入和归档到这里的图片也会自动加入。"),
+    (TEMPORARY_FAVORITES_FILTER, "暂时收藏", "选中图片后可从暂时收藏移除，原文件和其他文件夹归类都会保留。导入和归档到这里的图片会自动加入。"),
 )
 RECYCLE_BIN_KEY = "recycle_bin"
 RIGHT_TAB_DETAIL = 0
@@ -3841,7 +3842,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         self.creative_node_query_input.textChanged.connect(self._queue_creative_node_auto_save)
         self.creative_node_auto_save_timer.timeout.connect(self._save_pending_creative_node_details)
         self._install_creative_node_editor_commit_guards()
-        self.delete_source_button.clicked.connect(self._delete_selected_source_files)
+        self.delete_source_button.clicked.connect(self._remove_selection_from_current_view)
         self.undo_removal_action = QAction("撤销删除/移除", self)
         self.undo_removal_action.setShortcut(QKeySequence.StandardKey.Undo)
         self.undo_removal_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
@@ -4551,8 +4552,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self.shuffle_results_button.setText("Shuffle")
             self.rename_file_button.setText("Rename")
             self.rename_file_button.setToolTip("Rename the source file on disk")
-            self.delete_source_button.setText("Delete / Remove")
-            self.delete_source_button.setToolTip("Delete source files, or only remove them from Eidory")
+            self._sync_detail_remove_action()
             self.tag_panel_pick_button.setText("Add Tags to Selection")
             self.tag_panel_remove_button.setText("Remove Tag")
             self.tag_panel_clear_button.setText("Clear Tags")
@@ -4716,8 +4716,7 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             self.shuffle_results_button.setText("打乱排序")
             self.rename_file_button.setText("重命名")
             self.rename_file_button.setToolTip("重命名硬盘上的源文件")
-            self.delete_source_button.setText("移除图片…")
-            self.delete_source_button.setToolTip("将图片移到回收站，可选择是否同时移走源文件")
+            self._sync_detail_remove_action()
             self.tag_panel_pick_button.setText("给选中图片添加标签")
             self.tag_panel_remove_button.setText("移除标签")
             self.tag_panel_clear_button.setText("清空标签")
@@ -8089,105 +8088,22 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         reverse_mode: bool,
         context_image: ImageItem | None,
     ) -> list[int] | None:
-        dialog = QDialog(self)
-        dialog.setWindowTitle("反向排除文件夹" if reverse_mode else "文件夹筛选")
-        layout = QVBoxLayout(dialog)
-        instruction = (
-            "选择要从当前结果中排除的文件夹。父级文件夹会包含其子文件夹。"
-            if reverse_mode
-            else "选择要纳入搜索范围的文件夹。父级文件夹会包含其子文件夹。"
+        chains = (
+            self.store.collection_chains_for_image(context_image.id)
+            if reverse_mode and context_image is not None else []
         )
-        layout.addWidget(QLabel(instruction))
-
-        chain_list: QListWidget | None = None
-        if reverse_mode and context_image is not None:
-            chain_entries = self._collection_chain_entries_for_image(context_image.id)
-            if chain_entries:
-                layout.addWidget(QLabel("当前图片所在文件夹链"))
-                chain_list = QListWidget()
-                chain_list.setMaximumHeight(96)
-                for label, collection_id in chain_entries:
-                    item = QListWidgetItem(label)
-                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                    item.setCheckState(Qt.CheckState.Unchecked)
-                    item.setData(Qt.ItemDataRole.UserRole, collection_id)
-                    chain_list.addItem(item)
-                layout.addWidget(chain_list)
-
-        tree = QTreeWidget()
-        tree.setHeaderLabels(["文件夹", "张"])
-        tree.setMinimumHeight(260)
-        tree.setAlternatingRowColors(True)
-        rows = self.store.list_collections_with_counts()
-        collection_by_id = {collection.id: collection for collection, _count in rows}
-        counts = {collection.id: count for collection, count in rows}
-        children_by_parent: dict[int | None, list[int]] = {}
-        for collection, _count in rows:
-            children_by_parent.setdefault(collection.parent_id, []).append(collection.id)
-        for children in children_by_parent.values():
-            children.sort(key=lambda collection_id: collection_by_id[collection_id].name.casefold())
-
-        def add_items(parent_item: QTreeWidgetItem | None, parent_id: int | None) -> None:
-            for collection_id in children_by_parent.get(parent_id, []):
-                collection = collection_by_id[collection_id]
-                item = QTreeWidgetItem([collection.name, str(counts.get(collection_id, 0))])
-                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                item.setCheckState(0, Qt.CheckState.Unchecked)
-                item.setData(0, Qt.ItemDataRole.UserRole, collection_id)
-                if parent_item is None:
-                    tree.addTopLevelItem(item)
-                else:
-                    parent_item.addChild(item)
-                add_items(item, collection_id)
-
-        add_items(None, None)
-        tree.collapseAll()
-        tree.resizeColumnToContents(0)
-        layout.addWidget(tree)
-
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        dialog = CollectionPickerDialog(
+            self,
+            self.store.list_collections_with_counts(),
+            title="反向排除文件夹" if reverse_mode else "文件夹筛选",
+            instruction=(
+                "勾选要从当前结果排除的文件夹，包含其子文件夹。"
+                if reverse_mode else "勾选要纳入搜索范围的文件夹，包含其子文件夹。"
+            ),
+            checkable=True,
+            reveal_ids={chain[-1].id for chain in chains},
         )
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return None
-
-        selected_ids: set[int] = set()
-
-        def collect_checked(item: QTreeWidgetItem) -> None:
-            collection_id = item.data(0, Qt.ItemDataRole.UserRole)
-            if collection_id is not None and item.checkState(0) == Qt.CheckState.Checked:
-                selected_ids.add(int(collection_id))
-            for index in range(item.childCount()):
-                collect_checked(item.child(index))
-
-        for index in range(tree.topLevelItemCount()):
-            collect_checked(tree.topLevelItem(index))
-
-        if chain_list is not None:
-            for index in range(chain_list.count()):
-                item = chain_list.item(index)
-                collection_id = item.data(Qt.ItemDataRole.UserRole)
-                if collection_id is not None and item.checkState() == Qt.CheckState.Checked:
-                    selected_ids.add(int(collection_id))
-
-        return sorted(selected_ids)
-
-    def _collection_chain_entries_for_image(self, image_id: int) -> list[tuple[str, int]]:
-        entries: list[tuple[str, int]] = []
-        seen: set[int] = set()
-        for chain in self.store.collection_chains_for_image(image_id):
-            for level, collection in enumerate(reversed(chain)):
-                if collection.id in seen:
-                    continue
-                seen.add(collection.id)
-                path = " / ".join(item.name for item in chain[: len(chain) - level])
-                prefix = "当前" if level == 0 else f"上级 {level}"
-                entries.append((f"{prefix}：{path}", collection.id))
-        return entries
+        return dialog.checked_ids() if dialog.exec() == QDialog.DialogCode.Accepted else None
 
     def _enter_image_collection(self, image: ImageItem | None) -> None:
         if image is None:
@@ -8195,20 +8111,21 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         chains = self.store.collection_chains_for_image(image.id)
         # Ancestor memberships lead to the same branch; offer its deepest folder.
         ancestor_ids = {folder.id for chain in chains for folder in chain[:-1]}
-        destinations = {
-            chain[-1].id: " / ".join(folder.name for folder in chain)
-            for chain in chains if chain[-1].id not in ancestor_ids
-        }
+        destinations = {chain[-1].id for chain in chains if chain[-1].id not in ancestor_ids}
         collection_id = next(iter(destinations), None)
         if len(destinations) > 1:
-            labels = list(destinations.values())
-            label, accepted = QInputDialog.getItem(
-                self, "进入图片所在的文件夹", "这张图片属于多个文件夹，请选择：",
-                labels, 0, False,
+            dialog = CollectionPickerDialog(
+                self,
+                self.store.list_collections_with_counts(),
+                title="进入图片所在的文件夹",
+                instruction="展开文件夹，选择要进入的位置。",
+                selectable_ids=destinations,
             )
-            if not accepted:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
-            collection_id = next(key for key, value in destinations.items() if value == label)
+            collection_id = dialog.selected_id()
+            if collection_id is None:
+                return
 
         def find_item(parent: QTreeWidgetItem) -> QTreeWidgetItem | None:
             if (
@@ -8640,14 +8557,28 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             return
         if remove:
             count = self.store.remove_temporary_favorites(image_ids)
-            if count and self._selected_virtual_filter() == TEMPORARY_FAVORITES_FILTER:
-                self._refresh_current_results_for_filters()
             message = f"已从暂时收藏移除 {count} 项"
         else:
             count = self.store.add_temporary_favorites(image_ids)
             message = f"已加入暂时收藏 {count} 项" if count else "没有新增暂时收藏"
         self._refresh_temporary_favorites_count()
+        if count and self._selected_virtual_filter() == TEMPORARY_FAVORITES_FILTER:
+            self._refresh_temporary_favorites_view()
         self.statusBar().showMessage(message, 6000)
+
+    def _refresh_temporary_favorites_view(self) -> None:
+        if not self.search_button.isEnabled():
+            # An older result could otherwise re-display a removed favorite.
+            self.semantic_search_revision += 1
+            self.search_button.setEnabled(True)
+        self._refresh_current_results_for_filters()
+        self._refresh_detail_panel_for_current_selection()
+
+    def _remove_selection_from_current_view(self) -> None:
+        if self._selected_virtual_filter() == TEMPORARY_FAVORITES_FILTER:
+            self._edit_temporary_favorites(self._selected_grid_images(), remove=True)
+        else:
+            self._delete_selected_source_files()
 
     def _refresh_temp_project_save_button(self, count: int | None = None) -> None:
         if not hasattr(self, "save_temp_project_button"):
@@ -9679,7 +9610,8 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         add_action(file_menu, "export_selection", "导出选中图片")
         add_action(file_menu, "export_with_metadata", "导出图片和资料清单…").setEnabled(bool(selected_images))
         file_menu.addSeparator()
-        add_action(file_menu, "delete_source", "移除图片…")
+        in_temporary_favorites = self._selected_virtual_filter() == TEMPORARY_FAVORITES_FILTER
+        add_action(file_menu, "delete_source", "从图库移除图片…" if in_temporary_favorites else "移除图片…")
 
         marker_menu = menu.addMenu("标签")
         add_action(marker_menu, "add_tags", "添加标签…")
@@ -9720,9 +9652,12 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                     action = add_action(creative_menu, f"save_to_previous_creative_node:{node.id}", f"存入「{target}」")
                     action.setToolTip(self._creative_node_path_text_from_nodes(node.id, self.store.list_creative_nodes(project.id)))
 
-        if self._selected_virtual_filter() == TEMPORARY_FAVORITES_FILTER:
-            add_action(menu, "remove_from_temporary_favorites", "从暂时收藏移除").setEnabled(bool(selected_images))
-        else:
+        favorite_ids = self.store.temporary_favorite_ids([image.id for image in selected_images])
+        if in_temporary_favorites or favorite_ids:
+            remove_favorites = add_action(menu, "remove_from_temporary_favorites", "从暂时收藏移除")
+            remove_favorites.setEnabled(bool(selected_images))
+            remove_favorites.setToolTip("保留原文件、图库记录和其他文件夹归类")
+        if not in_temporary_favorites and (not selected_images or len(favorite_ids) < len(selected_images)):
             add_action(menu, "add_to_temporary_favorites", "加入暂时收藏").setEnabled(bool(selected_images))
 
         collection_menu = menu.addMenu("文件夹归类")
@@ -9733,23 +9668,24 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         result_menu = menu.addMenu("当前结果")
         add_action(result_menu, "exclude_from_results", "从当前结果排除选中")
         exclude_collection_menu = result_menu.addMenu("排除此图所在的文件夹")
-        exclude_collection_actions: dict[object, int] = {}
-        if context_image is not None:
-            seen_collection_ids: set[int] = set()
-            chains = self.store.collection_chains_for_image(context_image.id)
-            for chain_index, chain in enumerate(chains):
-                if chain_index > 0:
-                    exclude_collection_menu.addSeparator()
-                for level, collection in enumerate(reversed(chain)):
-                    if collection.id in seen_collection_ids:
-                        continue
-                    seen_collection_ids.add(collection.id)
-                    path = " / ".join(item.name for item in chain[: len(chain) - level])
-                    prefix = "当前" if level == 0 else f"上级 {level}"
-                    action = exclude_collection_menu.addAction(f"{prefix}：{path}")
-                    action.setData(f"exclude_collection:{collection.id}")
-                    exclude_collection_actions[action] = collection.id
-        if not exclude_collection_actions:
+        chains = self.store.collection_chains_for_image(context_image.id) if context_image is not None else []
+        branches = {}
+        for chain in chains:
+            branch = branches
+            for folder in chain:
+                branch = branch.setdefault(folder.id, (collection_display_name(folder), {}))[1]
+
+        def add_folder_exclusions(parent_menu, branch):
+            for folder_id, (name, children) in branch.items():
+                target_menu = parent_menu.addMenu(name) if children else parent_menu
+                text = f"排除「{name}」及其子文件夹" if children else name
+                action = target_menu.addAction(text)
+                action.setData(f"exclude_collection:{folder_id}")
+                if children:
+                    add_folder_exclusions(target_menu, children)
+
+        add_folder_exclusions(exclude_collection_menu, branches)
+        if not branches:
             empty_action = exclude_collection_menu.addAction("这张图没有所属文件夹")
             empty_action.setEnabled(False)
 
@@ -9791,11 +9727,11 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             and current_temp_kind == "semantic"
         )
         has_current_collection = self._selected_collection_id() is not None
-        actions["move_to_collection"].setEnabled(has_selection and has_current_collection)
+        actions["move_to_collection"].setEnabled(has_selection and (has_current_collection or in_temporary_favorites))
         actions["remove_from_collection"].setEnabled(has_selection and has_current_collection)
         actions["exclude_from_results"].setEnabled(has_selection and has_result_context)
         exclude_collection_menu.setEnabled(
-            has_single_context and has_result_context and bool(exclude_collection_actions)
+            has_single_context and has_result_context and bool(branches)
         )
 
         file_menu.setEnabled(has_single_context or has_selection)
@@ -10532,7 +10468,19 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             list_widget.setCurrentItem(None)
             list_widget.blockSignals(False)
 
+    def _sync_detail_remove_action(self) -> None:
+        in_favorites = self._selected_virtual_filter() == TEMPORARY_FAVORITES_FILTER
+        if self.current_language == "en":
+            caption = "Remove from Temporary Favorites" if in_favorites else "Delete / Remove"
+            tooltip = "Keep the source files and all other folder memberships" if in_favorites else "Delete source files, or only remove them from Eidory"
+        else:
+            caption = "从暂时收藏移除" if in_favorites else "移除图片…"
+            tooltip = "保留原文件、图库记录和其他文件夹归类" if in_favorites else "将图片移到回收站，可选择是否同时移走源文件"
+        self.delete_source_button.setText(caption)
+        self.delete_source_button.setToolTip(tooltip)
+
     def _set_detail_controls_enabled(self, enabled: bool) -> None:
+        self._sync_detail_remove_action()
         for widget in [
             self.file_name_input,
             self.detail_add_tag_button,
@@ -11599,7 +11547,9 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             return
         collection_name = self._collection_name(collection_id) or "文件夹"
         inserted = self.store.assign_images_to_collection(image_ids, collection_id)
-        self._refresh_collections(select_collection_id=collection_id)
+        self._refresh_collections(
+            select_collection_id=None if self._selected_virtual_filter() == TEMPORARY_FAVORITES_FILTER else collection_id,
+        )
         self._refresh_current_results_for_filters()
         self.statusBar().showMessage(f"已添加 {inserted} 张到文件夹“{collection_name}”")
 
@@ -12139,11 +12089,14 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
             images,
         ):
             return
-        inserted = self.store.assign_images_to_collection(
-            [image.id for image in images],
-            collection_id,
+        try:
+            inserted = self.store.assign_images_to_collection([image.id for image in images], collection_id)
+        except ValueError:
+            self.statusBar().showMessage("文件夹已不存在，请重新选择")
+            return
+        self._refresh_collections(
+            select_collection_id=None if self._selected_virtual_filter() == TEMPORARY_FAVORITES_FILTER else collection_id,
         )
-        self._refresh_collections(select_collection_id=collection_id)
         self._refresh_current_results_for_filters()
         self._record_operation_history(f"添加 {inserted} 张到文件夹“{collection_name}”")
         self.statusBar().showMessage(f"已添加 {inserted} 张到文件夹“{collection_name}”")
@@ -12153,80 +12106,71 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
         if not images:
             self.statusBar().showMessage("没有选中图片")
             return
-        choices = self._collection_choices()
-        if not choices:
-            self.statusBar().showMessage("还没有文件夹")
-            return
-        labels = [label for label, _collection_id in choices]
-        selected_label, ok = QInputDialog.getItem(
-            self,
-            "添加到文件夹",
-            "选择文件夹：",
-            labels,
-            0,
-            False,
+        target_id = self._pick_assignment_folder("添加到文件夹")
+        if target_id is not None:
+            self._assign_selected_images_to_collection(target_id, self._collection_path_text(target_id))
+
+    def _pick_assignment_folder(self, title: str, source_id: int | None = None) -> int | None:
+        rows = self.store.list_collections_with_counts()
+        selectable = {
+            folder.id for folder, _count in rows
+            if folder.id != source_id and (folder.parent_id is not None or folder.name != TEMPORARY_IMPORT_COLLECTION_NAME)
+        }
+        if not selectable:
+            self.statusBar().showMessage("没有可选的目标文件夹")
+            return None
+        dialog = CollectionPickerDialog(
+            self, rows, title=title, instruction="展开文件夹，选择目标位置。",
+            selectable_ids=selectable,
         )
-        if not ok:
-            return
-        index = labels.index(selected_label)
-        collection_id = choices[index][1]
-        collection_name = self._collection_name(collection_id) or selected_label
-        self._assign_selected_images_to_collection(collection_id, collection_name)
+        return dialog.selected_id() if dialog.exec() == QDialog.DialogCode.Accepted else None
 
     def _move_selection_to_collection_dialog(self) -> None:
         images = self._selected_grid_images()
         if not images:
             self.statusBar().showMessage("没有选中图片")
             return
-        source_collection_id = self._selected_collection_id()
-        if source_collection_id is None:
+        source_id = self._selected_collection_id()
+        from_favorites = self._selected_virtual_filter() == TEMPORARY_FAVORITES_FILTER
+        if source_id is None and not from_favorites:
             self.statusBar().showMessage("请先选中一个 Eidory 文件夹")
             return
-        choices = [
-            (label, collection_id)
-            for label, collection_id in self._collection_choices()
-            if collection_id != source_collection_id
-        ]
-        if not choices:
-            self.statusBar().showMessage("没有可移动到的其他文件夹")
+        target_id = self._pick_assignment_folder("移动到文件夹", source_id)
+        if target_id is None:
             return
-        labels = [label for label, _collection_id in choices]
-        selected_label, ok = QInputDialog.getItem(
-            self,
-            "移动到文件夹",
-            "选择目标文件夹：",
-            labels,
-            0,
-            False,
+        target_name = self._collection_path_text(target_id)
+        operation = (
+            f"加入“{target_name}”并取消暂时收藏，保留原文件和其他归类"
+            if from_favorites else f"从当前文件夹移动到“{target_name}”"
         )
-        if not ok:
+        if not self._confirm_batch_operation("移动到文件夹", operation, images):
             return
-        target_collection_id = choices[labels.index(selected_label)][1]
-        target_name = self._collection_name(target_collection_id) or selected_label
-        if not self._confirm_batch_operation(
-            "移动到文件夹",
-            f"从当前文件夹移动到“{target_name}”",
-            images,
-        ):
+
+        image_ids = [image.id for image in images]
+        try:
+            if from_favorites:
+                self.store.assign_images_to_collection(image_ids, target_id, remove_temporary_favorites=True)
+            else:
+                inserted, removed_links, deleted_images, thumbnail_paths = self.store.move_images_to_collection(
+                    image_ids, source_collection_id=source_id, target_collection_id=target_id,
+                )
+        except ValueError:
+            self.statusBar().showMessage("文件夹已不存在，请重新选择")
             return
-        inserted, removed_links, deleted_images, thumbnail_paths = self.store.move_images_to_collection(
-            [image.id for image in images],
-            source_collection_id=source_collection_id,
-            target_collection_id=target_collection_id,
-        )
-        if deleted_images:
-            self._delete_thumbnail_files(thumbnail_paths)
-            self.vector_index.invalidate()
-        self._refresh_collections(select_collection_id=source_collection_id)
-        self._refresh_current_results_for_filters()
-        self._refresh_embedding_stats()
-        self._refresh_ai_vision_stats()
-        self._record_operation_history(
-            f"移动 {len(images)} 张到“{target_name}”：新增关联 {inserted}，移出关联 {removed_links}"
-        )
-        self.statusBar().showMessage(
-            f"已移动到“{target_name}”：新增关联 {inserted}，移出关联 {removed_links}"
-        )
+        self._refresh_collections(select_collection_id=source_id)
+        if from_favorites:
+            self._refresh_temporary_favorites_view()
+            message = f"已加入“{target_name}”并从暂时收藏移除 {len(images)} 项"
+        else:
+            if deleted_images:
+                self._delete_thumbnail_files(thumbnail_paths)
+                self.vector_index.invalidate()
+            self._refresh_current_results_for_filters()
+            self._refresh_embedding_stats()
+            self._refresh_ai_vision_stats()
+            message = f"已移动到“{target_name}”：新增关联 {inserted}，移出关联 {removed_links}"
+        self._record_operation_history(message)
+        self.statusBar().showMessage(message)
 
     def _remove_selection_from_current_collection(self) -> None:
         images = self._selected_grid_images()
@@ -17829,68 +17773,14 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
     def _select_project_board_drop_collection(self, source_label: str) -> int | None:
         storage_id = self._ensure_temporary_import_collection()
         default_collection_id = storage_id or self._selected_collection_id()
-        rows = self.store.list_collections_with_counts()
-        if not rows:
-            self.statusBar().showMessage("还没有可导入的 Eidory 文件夹")
-            return None
-
-        dialog = QDialog(self)
-        dialog.setWindowTitle("选择导入文件夹")
-        layout = QVBoxLayout(dialog)
-        label = QLabel(f"为“{source_label}”选择保存到图库里的文件夹。")
-        label.setWordWrap(True)
-        layout.addWidget(label)
-
-        tree = QTreeWidget()
-        tree.setHeaderLabels(["文件夹", "张"])
-        tree.setMinimumHeight(280)
-        tree.setAlternatingRowColors(True)
-        collection_by_id = {collection.id: collection for collection, _count in rows}
-        counts = {collection.id: count for collection, count in rows}
-        children_by_parent: dict[int | None, list[int]] = {}
-        for collection, _count in rows:
-            children_by_parent.setdefault(collection.parent_id, []).append(collection.id)
-        for children in children_by_parent.values():
-            children.sort(key=lambda collection_id: collection_by_id[collection_id].sort_order)
-
-        selected_item: QTreeWidgetItem | None = None
-
-        def add_items(parent_item: QTreeWidgetItem | None, parent_id: int | None) -> None:
-            nonlocal selected_item
-            for collection_id in children_by_parent.get(parent_id, []):
-                collection = collection_by_id[collection_id]
-                name = "暂时收藏" if collection_id == storage_id else collection.name
-                item = QTreeWidgetItem([name, str(counts.get(collection_id, 0))])
-                item.setData(0, Qt.ItemDataRole.UserRole, collection.id)
-                if parent_item is None:
-                    tree.addTopLevelItem(item)
-                else:
-                    parent_item.addChild(item)
-                if default_collection_id == collection.id:
-                    selected_item = item
-                add_items(item, collection.id)
-
-        add_items(None, None)
-        tree.expandAll()
-        if selected_item is not None:
-            tree.setCurrentItem(selected_item)
-        tree.resizeColumnToContents(0)
-        layout.addWidget(tree)
-
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        dialog = CollectionPickerDialog(
+            self,
+            self.store.list_collections_with_counts(),
+            title="选择导入文件夹",
+            instruction=f"选择“{source_label}”在图库中的保存位置。",
+            initial_id=default_collection_id,
         )
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return None
-        item = tree.currentItem()
-        if item is None:
-            return None
-        collection_id = item.data(0, Qt.ItemDataRole.UserRole)
-        return int(collection_id) if collection_id is not None else None
+        return dialog.selected_id() if dialog.exec() == QDialog.DialogCode.Accepted else None
 
     def _open_project_board_image_preview(self, image_id: int) -> None:
         image = self.store.get_image(int(image_id))
@@ -19465,30 +19355,6 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
                 return collection.name
         return None
 
-    def _collection_choices(self) -> list[tuple[str, int]]:
-        collections_with_counts = self.store.list_collections_with_counts()
-        by_id = {collection.id: collection for collection, _count in collections_with_counts}
-        count_by_id = {collection.id: count for collection, count in collections_with_counts}
-        path_cache: dict[int, str] = {}
-
-        def path_for(collection_id: int) -> str:
-            cached = path_cache.get(collection_id)
-            if cached is not None:
-                return cached
-            collection = by_id[collection_id]
-            if collection.parent_id is None or collection.parent_id not in by_id:
-                path = "暂时收藏" if collection.name == TEMPORARY_IMPORT_COLLECTION_NAME else collection.name
-            else:
-                path = f"{path_for(collection.parent_id)} / {collection.name}"
-            path_cache[collection_id] = path
-            return path
-
-        return [
-            (f"{path_for(collection.id)} ({count_by_id[collection.id]})", collection.id)
-            for collection, _count in collections_with_counts
-            if collection.parent_id is not None or collection.name != TEMPORARY_IMPORT_COLLECTION_NAME
-        ]
-
     def _selected_status_filter(self) -> str | None:
         value = self.status_filter_combo.currentData()
         return None if value == "all" else value
@@ -20388,29 +20254,40 @@ class MainWindow(LibraryBrowsingMixin, QMainWindow):
     @staticmethod
     def _update_vision_rule_stats(tree, rules) -> None:
         role = Qt.ItemDataRole.UserRole
-        selected = tree.currentItem()
-        selected_id = selected.data(0, role) if selected else None
-        rows = [(int(rule["collection_id"]), [
-            str(rule["path"]), str(rule["stats"]["ready"]), str(rule["stats"]["failed"]),
-            str(rule["stats"]["pending"] + rule["stats"]["stale"]), str(rule["stats"]["total"]),
-        ]) for rule in rules]
+        shape = tuple(tuple(rule["chain"]) for rule in rules)
+        items = getattr(tree, "_folder_rule_items", {})
         with QSignalBlocker(tree):
-            if (tree.topLevelItemCount() != len(rows) or any(
-                    tree.topLevelItem(i).data(0, role) != identifier
-                    for i, (identifier, _) in enumerate(rows))):
+            if getattr(tree, "_folder_rule_shape", None) != shape:
+                selected = tree.currentItem()
+                selected_id = selected.data(0, role) if selected else None
+                expanded = {folder_id for folder_id, item in items.items() if item.isExpanded()}
                 tree.clear()
-                for identifier, cells in rows:
-                    item = QTreeWidgetItem(cells)
-                    item.setData(0, role, identifier)
-                    tree.addTopLevelItem(item)
-                    if identifier == selected_id:
-                        tree.setCurrentItem(item)
-            else:
-                for i, (_, cells) in enumerate(rows):
-                    item = tree.topLevelItem(i)
-                    for column, text in enumerate(cells):
-                        if item.text(column) != text:
-                            item.setText(column, text)
+                items = {}
+                for chain in shape:
+                    parent = tree.invisibleRootItem()
+                    for folder_id, name in chain:
+                        item = items.get(folder_id)
+                        if item is None:
+                            item = QTreeWidgetItem([name])
+                            parent.addChild(item)
+                            item.setExpanded(folder_id in expanded)
+                            items[folder_id] = item
+                        parent = item
+                tree._folder_rule_shape = shape
+                tree._folder_rule_items = items
+                if selected_id in items:
+                    tree.setCurrentItem(items[selected_id])
+            for rule in rules:
+                folder_id = rule["collection_id"]
+                item = items[folder_id]
+                item.setData(0, role, folder_id)
+                item.setToolTip(0, rule["path"])
+                stats = rule["stats"]
+                cells = (stats["ready"], stats["failed"], stats["pending"] + stats["stale"], stats["total"])
+                for column, value in enumerate(cells, 1):
+                    text = str(value)
+                    if item.text(column) != text:
+                        item.setText(column, text)
 
     @staticmethod
     def _format_index_health_line(label: str, stats: Mapping[str, int]) -> str:

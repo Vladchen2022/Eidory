@@ -4,7 +4,8 @@ import threading
 from unittest.mock import patch
 
 import numpy as np
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QTimer, Qt
+from PySide6.QtWidgets import QTreeWidget
 import pytest
 
 from eidory.core.ai_vision import AI_VISION_ANALYSIS_CHARACTER, ai_vision_prompt_version
@@ -52,6 +53,26 @@ def test_invalid_embeddings_do_not_prevent_searching_valid_records(library):
     result = index.search(np.array([3,4], np.float32), 3)
     assert [i for i, _ in result] == [images[0].id]
     assert result[0][1] == pytest.approx(1)
+
+
+def test_vision_rule_view_keeps_folder_hierarchy_and_selection(app, library):
+    _, store, _images = library
+    root = store.create_collection("参考")
+    child = store.create_collection("环境", root)
+    leaf = store.create_collection("城市", child)
+    store.set_ai_vision_collection_rule(leaf, mode="include")
+    _, rules = store.ai_vision_stats_snapshot(provider_name="test", model_name="model")
+    tree = QTreeWidget()
+    tree.setColumnCount(5)
+    MainWindow._update_vision_rule_stats(tree, rules)
+    top = tree.topLevelItem(0)
+    selected = top.child(0).child(0)
+    assert top.text(0) == "参考" and top.data(0, Qt.ItemDataRole.UserRole) is None
+    assert selected.data(0, Qt.ItemDataRole.UserRole) == leaf
+    top.setExpanded(True)
+    tree.setCurrentItem(selected)
+    MainWindow._update_vision_rule_stats(tree, rules)
+    assert top.isExpanded() and tree.currentItem() is selected
 
 
 def test_idle_upscale_does_not_load_history_and_latest_retry_controls_notice(window, library):

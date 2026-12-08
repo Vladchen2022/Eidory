@@ -204,6 +204,35 @@ def test_single_generation_entry_and_context_guard(window, generation, graph):
     assert not c.entry.isEnabled()
 
 
+def test_generation_destination_uses_folder_tree(window, generation):
+    from eidory.ui.collection_picker import CollectionPickerDialog
+
+    repo, project, node = generation
+    root = repo.store.create_collection('参考图')
+    child = repo.store.create_collection('环境', root)
+    leaf = repo.store.create_collection('城市', child)
+    window._refresh_creative_projects(select_project_id=project)
+    window._load_creative_project(project, select_node_id=node)
+    controller = window.reference_generation
+    controller.open()
+    assert controller.panel.destination_id is None
+
+    def select_folder(dialog):
+        assert dialog.tree.currentItem().text(0).startswith('AI生成 / ')
+        dialog.items[root].setExpanded(True)
+        dialog.items[child].setExpanded(True)
+        assert dialog.items[leaf].parent() is dialog.items[child]
+        dialog.tree.setCurrentItem(dialog.items[leaf])
+        dialog.confirm.click()
+        return dialog.result()
+
+    with patch.object(CollectionPickerDialog, 'exec', select_folder):
+        controller.panel.destination.click()
+    assert controller.panel.destination_id == leaf
+    assert controller.choose_destination(project) == leaf
+    assert repo.store.get_setting(f'comfy.destination.{project}') == str(leaf)
+
+
 def test_turbo_is_upgrade_default_and_legacy_binding_is_preserved(library, graph):
     _, store, _ = library
     saved = json.dumps(prepare_template(graph))

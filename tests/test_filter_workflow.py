@@ -287,6 +287,68 @@ def test_importing_into_temporary_favorites_preserves_storage_and_source(window,
     assert w._selected_folder_path_prefix() == str(storage_dir)
     assert w.grid_view.current_image().id == image.id
 
+    parent = w.store.create_collection("创作参考")
+    first_branch = w.store.create_collection("一般参考", parent)
+    second_branch = w.store.create_collection("全局参考", parent)
+    target = w.store.create_collection("室外人文", first_branch)
+    other = w.store.create_collection("室外人文", second_branch)
+    w.store.add_temporary_favorites([image.id])
+    w._show_temporary_favorites(reveal_image_id=image.id)
+
+    def select_nested_folder(dialog):
+        parent_item = dialog.items[parent]
+        child_item = dialog.items[first_branch]
+        leaf = dialog.items[target]
+        assert not dialog.confirm.isEnabled()
+        assert not parent_item.isExpanded() and not child_item.isExpanded()
+        assert leaf.parent() is child_item and child_item.parent() is parent_item
+        assert dialog.items[other].text(0) == leaf.text(0)
+        parent_item.setExpanded(True)
+        child_item.setExpanded(True)
+        dialog.tree.setCurrentItem(leaf)
+        dialog.confirm.click()
+        return dialog.result()
+
+    with patch("eidory.ui.collection_picker.CollectionPickerDialog.exec", new=select_nested_folder):
+        w._add_selection_to_collection_dialog()
+    assert w.store.image_ids_for_collection(target) == {image.id}
+    assert w.store.image_ids_for_collection(other) == set()
+    assert w._selected_virtual_filter() == TEMPORARY_FAVORITES_FILTER
+    assert [item.id for item in w.grid_view.images()] == [image.id]
+
+    w.grid_view.select_image_id(image.id)
+    w._show_image_details(image)
+    assert w.delete_source_button.text() == "从暂时收藏移除"
+    with patch.object(w, "_ask_delete_or_remove_mode") as ask_delete:
+        w.delete_source_button.click()
+    ask_delete.assert_not_called()
+    assert w.grid_view.images() == []
+    assert w.store.get_image(image.id).file_path == str(saved_path)
+    assert w.store.image_ids_for_collection(target) == {image.id}
+    assert saved_path.read_bytes() == original.read_bytes()
+
+    w.store.add_temporary_favorites([image.id])
+    w._refresh_collections(select_collection_id=target)
+    w._reload_images(reveal_image_id=image.id)
+    menu = w._build_grid_context_menu(selected_images=[image], context_image=image)
+    action = next(action for action in menu.actions() if action.data() == "remove_from_temporary_favorites")
+    with patch.object(w, "_build_grid_context_menu", return_value=SimpleNamespace(exec=lambda _: action)):
+        w._show_grid_context_menu(image, QPoint())
+    assert w.store.temporary_favorite_ids([image.id]) == set()
+    assert w.store.image_ids_for_collection(target) == {image.id}
+
+    w.store.add_temporary_favorites([image.id])
+    w._show_temporary_favorites(reveal_image_id=image.id)
+    with (
+        patch("eidory.ui.collection_picker.CollectionPickerDialog.exec", new=select_nested_folder),
+        patch.object(w, "_confirm_batch_operation", return_value=True),
+    ):
+        w._move_selection_to_collection_dialog()
+    w.store.initialize()
+    assert w.store.temporary_favorite_ids([image.id]) == set()
+    assert w.store.image_ids_for_collection(target) == {image.id}
+    assert saved_path.read_bytes() == original.read_bytes()
+
 
 def test_saved_filename_search_stays_editable_as_filename(window):
     advanced = (FilterGroup((SearchFilter("keyword", "plane"), SearchFilter("keyword", "car")), "any"),)
